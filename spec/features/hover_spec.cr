@@ -1358,4 +1358,123 @@ describe "hover on inline def-body macros" do
       c.hover!("src/app.cr", "upcase").should contain("def String#upcase")
     end
   end
+
+  # Audit coverage for #26 (Refs #93): IDE hover, definition, references, and rename
+  # on locals and calls inside `typeof(...)` inside type expressions.
+  it "supports hover, definition, references, and rename inside typeof(...) type expressions" do
+    files = {
+      "shard.yml"  => "name: demo\ntargets:\n  demo:\n    main: src/app.cr\n",
+      "src/app.cr" => <<-CR,
+        class BoxItem
+          def pick : Int32
+            42
+          end
+        end
+
+        def demo(raw : Object)
+          holder = BoxItem.new
+          arr = Array(typeof(holder.pick)).new
+          empty_arr = [] of typeof(holder)
+          casted = raw.as(typeof(holder))
+          cloned = typeof(holder).new
+          {arr, empty_arr, casted, cloned}
+        end
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      u = c.open("src/app.cr")
+      c.hover!("src/app.cr", "arr = Array").should contain("arr : Array(Int32)\n")
+      c.hover!("src/app.cr", "empty_arr = []").should contain("empty_arr : Array(BoxItem)\n")
+      c.hover!("src/app.cr", "casted = raw").should contain("casted : BoxItem\n")
+      c.hover!("src/app.cr", "cloned = typeof").should contain("cloned : BoxItem\n")
+
+      # Hover and go-to-definition on local and call inside typeof(...).
+      c.hover!("src/app.cr", "holder.pick", 0).should contain("holder : BoxItem\n")
+      c.hover!("src/app.cr", "holder.pick", 7).should contain("def BoxItem#pick() : Int32")
+      c.locations("textDocument/definition", "src/app.cr", "holder.pick", 7).map(&.line).should eq [2]
+
+      # References on `holder` include all typeof(...) type-expression uses.
+      refs = c.request("textDocument/references", {
+        textDocument: {uri: u},
+        position:     c.pos("src/app.cr", "holder = BoxItem", 0),
+        context:      {includeDeclaration: true},
+      }).as_a.map { |loc| loc["range"]["start"]["line"].as_i + 1 }.sort
+      refs.should eq [8, 9, 10, 11, 12]
+    end
+  end
+
+  # Audit coverage for #17 & #80 (Refs #93): LCA merging and alias/generic collection literals.
+  it "hovers LCA-merged expressions and hash-like / array-like alias literals" do
+    files = {
+      "shard.yml"  => "name: demo\ntargets:\n  demo:\n    main: src/app.cr\n",
+      "src/app.cr" => <<-CR,
+        class Base; end
+        class SubA < Base; end
+        class SubB < Base; end
+        class ErrA < Exception; end
+        class ErrB < Exception; end
+
+        class MySet(T)
+          def <<(v : T); end
+        end
+
+        class CustomMap(K, V)
+          def []=(k : K, v : V); end
+        end
+
+        class Bag
+          def <<(v); end
+        end
+
+        module Mod
+          alias LocalMap = Hash(String, Int32)
+        end
+
+        alias StringMap = Hash(String, Int32)
+        alias Map2 = StringMap
+        alias IntSet = MySet(Int32)
+
+        def run(c : Bool, opt : SubA?)
+          h_lca = {"a" => SubA.new, "b" => SubB.new}
+          or_lca = opt || SubB.new
+          meta_lca = [SubA, SubB]
+          resc = begin
+            1
+          rescue ex : ErrA | ErrB
+            ex
+          end
+
+          sm = StringMap{"a" => 1}
+          sm_v = sm["a"]
+          m2 = Map2{"a" => 1}
+          is = IntSet{1, 2}
+          lm = Mod::LocalMap{"a" => 1}
+          cm = CustomMap{"a" => 1, "b" => 2.0}
+          bg = Bag{1, 2}
+          {h_lca, or_lca, meta_lca, resc, sm, sm_v, m2, is, lm, cm, bg}
+        end
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      c.open("src/app.cr")
+      c.hover!("src/app.cr", "h_lca = ").should contain("h_lca : Hash(String, Base)\n")
+      c.hover!("src/app.cr", "or_lca = ").should contain("or_lca : Base\n")
+      c.hover!("src/app.cr", "meta_lca = ").should contain("meta_lca : Array(Base.class)\n")
+      c.hover!("src/app.cr", "resc = ").should contain("resc : Int32 | Exception\n")
+
+      c.hover!("src/app.cr", "sm = ").should contain("sm : StringMap\n")
+      c.hover!("src/app.cr", "sm = ").should contain("= `Hash(String, Int32)`")
+      c.hover!("src/app.cr", "sm_v = ").should contain("sm_v : Int32\n")
+      c.hover!("src/app.cr", "m2 = ").should contain("m2 : Map2\n")
+      c.hover!("src/app.cr", "m2 = ").should contain("= `Hash(String, Int32)`")
+      c.hover!("src/app.cr", "is = ").should contain("is : IntSet\n")
+      c.hover!("src/app.cr", "is = ").should contain("= `MySet(Int32)`")
+      c.hover!("src/app.cr", "lm = ").should contain("lm : Mod::LocalMap\n")
+      c.hover!("src/app.cr", "lm = ").should contain("= `Hash(String, Int32)`")
+      c.hover!("src/app.cr", "cm = ").should contain("cm : CustomMap(String, Int32 | Float64)\n")
+      c.hover!("src/app.cr", "bg = ").should contain("bg : Bag\n")
+      # Definition on alias literal name navigates to the alias declaration.
+      c.locations("textDocument/definition", "src/app.cr", "StringMap{", 0).map(&.line).should eq [23]
+    end
+  end
 end

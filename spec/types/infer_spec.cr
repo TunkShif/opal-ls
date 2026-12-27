@@ -77,6 +77,11 @@ describe Types::TypeExprParser do
     p.call("UInt8*").should eq "Pointer(UInt8)"
     p.call("Missing::Type").should eq "?"
     p.call("(Int32 -> Nil)?").should eq "Proc(Int32, Nil)?"
+    # Union(...) collapses to member unions and unwraps single-arg / splat type params (#75).
+    p.call("Union(Int32, String)").should eq "Int32 | String"
+    p.call("Union(Int32)").should eq "Int32"
+    p.call("Union(*T)").should eq "T"
+    p.call("::Union(Int32, String)").should eq "Int32 | String"
     # Displayed types parse back to the same type.
     int, str = t.named!("Int32"), t.named!("String")
     [t.tuple([] of Types::TyId),
@@ -3224,5 +3229,545 @@ describe "Types::Infer heredocs" do
     type_of_local(r, "two").should eq "Int32"
     type_of_local(r, "three").should eq "String"
     type_of_local(r, "one_bad").should eq "?"
+  end
+end
+
+describe "Types::Infer generics, unions, structural receivers, and collection literals" do
+  # Audit coverage for Batch 1 (#5, #17, #22, #26, #50, #70, #75, #80; Refs #93).
+  it "joins union receiver block args across custom yields, shorthands, splats, with-yield, and nilables" do
+    r = infer(<<-CR, 10)
+      class Object
+        def tap(&)
+          yield self
+          self
+        end
+      end
+
+      class A
+        def each(&)
+          yield 1, "a"
+        end
+        def map_one(&)
+          yield 1
+        end
+        def with_ctx(&)
+          with self yield
+        end
+        def tag : Int32
+          1
+        end
+      end
+
+      class B
+        def each(&)
+          yield 2.0, :b
+        end
+        def map_one(&)
+          yield "x"
+        end
+        def with_ctx(&)
+          with self yield
+        end
+        def tag : String
+          "b"
+        end
+      end
+
+      class C
+        def each(&)
+          yield true, 3_i64
+        end
+      end
+
+      def run(
+        ab : A | B,
+        abc : A | B | C,
+        hs : Hash(String, Int32) | Hash(String, Bool),
+        opt : Int32?,
+      )
+        ab.each do |first, second|
+          f1 = first
+          f2 = second
+        end
+        abc.each do |x3, y3|
+          g1 = x3
+          g2 = y3
+        end
+        ret = ab.map_one { |v| v.to_s }
+        short_ret = ab.map_one(&.to_s)
+        hs.each do |*pair_args|
+          splat_p = pair_args
+        end
+        ab.with_ctx do
+          ctx_tag = tag
+        end
+        opt.tap do |tv|
+          tapped = tv
+        end
+        {ret, short_ret}
+      end
+      CR
+    type_of_local(r, "f1").should eq "Int32 | Float64"
+    type_of_local(r, "f2").should eq "String | Symbol"
+    type_of_local(r, "g1").split(" | ").sort.should eq ["Bool", "Float64", "Int32"]
+    type_of_local(r, "g2").split(" | ").sort.should eq ["Int64", "String", "Symbol"]
+    type_of_local(r, "ret").should eq "String"
+    type_of_local(r, "short_ret").should eq "String"
+    type_of_local(r, "splat_p").should eq "Tuple(Tuple(String, Int32 | Bool))"
+    type_of_local(r, "ctx_tag").split(" | ").sort.should eq ["Int32", "String"]
+    type_of_local(r, "tapped").should eq "Int32?"
+  end
+
+  it "combines types via LCA across concrete generic subclasses, structs, tuples, hashes, rescues, and >8 subclasses" do
+    r = infer(<<-CR, 0)
+      class Top; end
+      class GBase(T) < Top; end
+      class Sub1 < GBase(Int32); end
+      class Sub2 < GBase(Int32); end
+      class Sub3 < GBase(String); end
+
+      abstract struct AStruct; end
+      struct SA < AStruct; end
+      struct SB < AStruct; end
+
+      enum E1; A; end
+      enum E2; B; end
+
+      module GM(T); end
+      class GMImpl
+        include GM(Int32)
+      end
+
+      class ErrA < Exception; end
+      class ErrB < Exception; end
+
+      class ManyBase; end
+      class M1 < ManyBase; end
+      class M2 < ManyBase; end
+      class M3 < ManyBase; end
+      class M4 < ManyBase; end
+      class M5 < ManyBase; end
+      class M6 < ManyBase; end
+      class M7 < ManyBase; end
+      class M8 < ManyBase; end
+      class M9 < ManyBase; end
+
+      class U1; end
+      class U2; end
+      class U3; end
+      class U4; end
+      class U5; end
+      class U6; end
+      class U7; end
+      class U8; end
+      class U9; end
+
+      def f(c : Bool, n : Int32, gm : GM(Int32), sa : Sub1?, sb : Sub2)
+        same_g = c ? Sub1.new : Sub2.new
+        diff_g = c ? Sub1.new : Sub3.new
+        meta_g = [Sub1, Sub2]
+        above_g = c ? GBase(Int32).new : GBase(String).new
+        meta_s = [SA, SB]
+        meta_e = [E1, E2]
+        gm_match = c ? gm : GMImpl.new
+        h_lca = {"a" => Sub1.new, "b" => Sub2.new}
+        or_lca = sa || sb
+        case_lca = case n
+                   when 1 then Sub1.new
+                   else        Sub2.new
+                   end
+        tup_lca = c ? {Sub1.new, 1} : {Sub2.new, "a"}
+        nt_lca = c ? {a: Sub1.new, b: 1} : {a: Sub2.new, b: "a"}
+        many_sub = [M1.new, M2.new, M3.new, M4.new, M5.new, M6.new, M7.new, M8.new, M9.new]
+        many_unrel = [U1.new, U2.new, U3.new, U4.new, U5.new, U6.new, U7.new, U8.new, U9.new]
+        rescued = begin
+          1
+        rescue ex : ErrA | ErrB
+          ex
+        end
+        {same_g, diff_g, meta_g, above_g, meta_s, meta_e, gm_match, h_lca, or_lca, case_lca, tup_lca, nt_lca, many_sub, many_unrel, rescued}
+      end
+      CR
+    type_of_local(r, "same_g").should eq "GBase(Int32)"
+    type_of_local(r, "diff_g").should eq "Top"
+    type_of_local(r, "meta_g").should eq "Array(GBase(Int32).class)"
+    type_of_local(r, "above_g").should eq "Top"
+    type_of_local(r, "meta_s").should eq "Array(AStruct.class)"
+    type_of_local(r, "meta_e").should eq "Array(E1.class | E2.class)"
+    type_of_local(r, "gm_match").should eq "GM(Int32)"
+    type_of_local(r, "h_lca").should eq "Hash(String, GBase(Int32))"
+    type_of_local(r, "or_lca").should eq "GBase(Int32)"
+    type_of_local(r, "case_lca").should eq "GBase(Int32)"
+    type_of_local(r, "tup_lca").should eq "Tuple(GBase(Int32), Int32 | String)"
+    type_of_local(r, "nt_lca").should eq "NamedTuple(a: GBase(Int32), b: Int32 | String)"
+    type_of_local(r, "many_sub").should eq "Array(ManyBase)"
+    type_of_local(r, "many_unrel").should eq "Array(?)"
+    type_of_local(r, "rescued").should eq "Int32 | Exception"
+  end
+
+  it "types Tuple, NamedTuple, and Proc indexing, size, keys, values, and call variants" do
+    r = infer(<<-CR, 0)
+      def f(idx : Int32)
+        t = {1, "a", true}
+        t0 = t[0]
+        tneg = t[-1]
+        toob = t[99]?
+        tdyn = t[idx]
+        tsz = t.size
+        tfirst = t.first
+        tlast = t.last
+
+        nt = {a: 1, b: "x"}
+        nta = nt[:a]
+        ntstr = nt["b"]
+        ntopt = nt[:a]?
+        ntmiss = nt[:missing]?
+        ntsz = nt.size
+        ntk = nt.keys
+        ntv = nt.values
+
+        p0 = -> { 42 }
+        p0_res = p0.call
+        p0_arity = p0.arity
+        pnil = ->(x : Int32) : Nil { nil }
+        pnil_res = pnil.call(1)
+        p2 = ->(a : Int32, b : String) { b }
+        p2_idx = p2[1, "hi"]
+        {t0, tneg, toob, tdyn, tsz, tfirst, tlast, nta, ntstr, ntopt, ntmiss, ntsz, ntk, ntv, p0_res, p0_arity, pnil_res, p2_idx}
+      end
+      CR
+    type_of_local(r, "t0").should eq "Int32"
+    type_of_local(r, "tneg").should eq "Bool"
+    type_of_local(r, "toob").should eq "Nil"
+    type_of_local(r, "tdyn").should eq "Int32 | String | Bool"
+    type_of_local(r, "tsz").should eq "Int32"
+    type_of_local(r, "tfirst").should eq "Int32"
+    type_of_local(r, "tlast").should eq "Bool"
+    type_of_local(r, "nta").should eq "Int32"
+    type_of_local(r, "ntstr").should eq "String"
+    type_of_local(r, "ntopt").should eq "Int32"
+    type_of_local(r, "ntmiss").should eq "Nil"
+    type_of_local(r, "ntsz").should eq "Int32"
+    type_of_local(r, "ntk").should eq "Tuple(Symbol, Symbol)"
+    type_of_local(r, "ntv").should eq "Tuple(Int32, String)"
+    type_of_local(r, "p0_res").should eq "Int32"
+    type_of_local(r, "p0_arity").should eq "Int32"
+    type_of_local(r, "pnil_res").should eq "Nil"
+    type_of_local(r, "p2_idx").should eq "String"
+  end
+
+  it "resolves typeof(...) across nilable, union, tuple, named tuple, proc, as?, is_a?, uninitialized, and reassigned locals" do
+    r = infer(<<-CR, 0)
+      class Item
+      end
+
+      def f(u : Int32 | String)
+        x = 1
+        s = "hi"
+        nil_arr = [] of typeof(x)?
+        uni_arr = [] of typeof(x) | String
+        tup_arr = [] of {typeof(x), typeof(s)}
+        nt_arr = [] of {a: typeof(x)}
+        proc_arr = [] of typeof(x) -> typeof(s)
+        h_both = {} of typeof(s) => typeof(x)
+        cast_opt = u.as?(typeof(x))
+        narrowed = if u.is_a?(typeof(x))
+                     u
+                   else
+                     0
+                   end
+        item = Item.new
+        made = typeof(item).new
+        raw = uninitialized typeof(s)
+        nested = Array(typeof(Array(typeof(s)).new)).new
+        z = 1
+        u1 = Array(typeof(z)).new
+        z = "now"
+        u2 = Array(typeof(z)).new
+        {nil_arr, uni_arr, tup_arr, nt_arr, proc_arr, h_both, cast_opt, narrowed, made, raw, nested, u1, u2}
+      end
+      CR
+    type_of_local(r, "nil_arr").should eq "Array(Int32?)"
+    type_of_local(r, "uni_arr").should eq "Array(Int32 | String)"
+    type_of_local(r, "tup_arr").should eq "Array(Tuple(Int32, String))"
+    type_of_local(r, "nt_arr").should eq "Array(NamedTuple(a: Int32))"
+    type_of_local(r, "proc_arr").should eq "Array(Proc(Int32, String))"
+    type_of_local(r, "h_both").should eq "Hash(String, Int32)"
+    type_of_local(r, "cast_opt").should eq "Int32?"
+    type_of_local(r, "narrowed").should eq "Int32"
+    type_of_local(r, "made").should eq "Item"
+    type_of_local(r, "raw").should eq "String"
+    type_of_local(r, "nested").should eq "Array(Array(String))"
+    type_of_local(r, "u1").should eq "Array(Int32)"
+    type_of_local(r, "u2").should eq "Array(String)"
+  end
+
+  it "propagates scoped TypeParams across multi-level generic inheritance, chained modules, super overrides, and shadowed forall" do
+    r = infer(<<-CR, 7)
+      class A(Z)
+        @store : Z
+
+        def initialize(@store : Z)
+        end
+
+        def fetch : Z
+          @store
+        end
+      end
+
+      class B(Y) < A(Hash(String, Y))
+        def wrap(x : Y) : Array(Y)
+          [x]
+        end
+      end
+
+      class C(X) < B(Array(X))
+        def wrap(x : Array(X)) : Array(Array(X))
+          super
+        end
+      end
+
+      module M1(P)
+        def m1_val : P
+          raise ""
+        end
+      end
+
+      module M2(Q)
+        include M1(Array(Q))
+      end
+
+      class WithMod(R)
+        include M2(R)
+      end
+
+      class ShadowOwner(T)
+        def id_annot(x : T) : T forall T
+          x
+        end
+
+        def id_inferred(x : T) forall T
+          x
+        end
+      end
+
+      def run
+        c = C(Int32).new({"k" => [1]})
+        c_fetch = c.fetch
+        c_wrap = c.wrap([1])
+        m_val = WithMod(String).new.m1_val
+        so = ShadowOwner(Int32).new
+        sh1 = so.id_annot("ok")
+        sh2 = so.id_inferred(true)
+        {c_fetch, c_wrap, m_val, sh1, sh2}
+      end
+      CR
+    type_of_local(r, "c_fetch").should eq "Hash(String, Array(Int32))"
+    type_of_local(r, "c_wrap").should eq "Array(Array(Int32))"
+    type_of_local(r, "m_val").should eq "Array(String)"
+    type_of_local(r, "sh1").should eq "String"
+    type_of_local(r, "sh2").should eq "Bool"
+  end
+
+  it "unifies forall across class, explicit-receiver, top-level, extended-module defs, subclasses, and compound restrictions" do
+    r = infer(<<-CR, 11)
+      class Box(T)
+        @v : T
+        def initialize(@v : T); end
+        def val : T; @v; end
+      end
+
+      class IntBox < Box(Int32)
+      end
+
+      module ExtHelper
+        def unpack(b : Box(T)) : T forall T
+          b.val
+        end
+      end
+
+      class Helper
+        extend ExtHelper
+
+        def self.pair(a : T, b : U) : {T, U} forall T, U
+          {a, b}
+        end
+
+        def self.from_class(cls : T.class) : T forall T
+          raise ""
+        end
+      end
+
+      def Helper.explicit_box(b : Box(T)) : T forall T
+        b.val
+      end
+
+      def top_swap(t : {T, U}) : {U, T} forall T, U
+        {t[1], t[0]}
+      end
+
+      def top_opt(x : T?) : T forall T
+        raise ""
+      end
+
+      def top_proc(f : T -> U) : {T, U} forall T, U
+        raise ""
+      end
+
+      def top_block(x : Int32, & : Int32 -> U) : Array(U) forall U
+        [yield x]
+      end
+
+      def top_nested(a : Array(Box(T))) : T forall T
+        raise ""
+      end
+
+      def run(opt_s : String?)
+        sub_v = Helper.unpack(IntBox.new(1))
+        exp_v = Helper.explicit_box(IntBox.new(2))
+        pr_v = Helper.pair(1, "a")
+        cls_v = Helper.from_class(String)
+        sw = top_swap({1, "x"})
+        opt1 = top_opt("hi")
+        opt2 = top_opt(opt_s)
+        pf = top_proc(->(n : Int32) { n.to_s })
+        blk = top_block(1) { |n| n.to_s }
+        nst = top_nested([Box(Bool).new(true)])
+        {sub_v, exp_v, pr_v, cls_v, sw, opt1, opt2, pf, blk, nst}
+      end
+      CR
+    type_of_local(r, "sub_v").should eq "Int32"
+    type_of_local(r, "exp_v").should eq "Int32"
+    type_of_local(r, "pr_v").should eq "Tuple(Int32, String)"
+    type_of_local(r, "cls_v").should eq "String"
+    type_of_local(r, "sw").should eq "Tuple(String, Int32)"
+    type_of_local(r, "opt1").should eq "String"
+    type_of_local(r, "opt2").should eq "String"
+    type_of_local(r, "pf").should eq "Tuple(Int32, String)"
+    type_of_local(r, "blk").should eq "Array(String)"
+    type_of_local(r, "nst").should eq "Bool"
+  end
+
+  it "forwards mixed-type splats and splat-to-splat calls through Tuple#to_a and Enumerable methods" do
+    r = infer(<<-CR, 7)
+      module Indexable(T)
+        include Enumerable(T)
+        def to_a : Array(T)
+          [] of T
+        end
+        def select(& : T ->) : Array(T)
+          [] of T
+        end
+        def find(& : T ->) : T?
+          nil
+        end
+        def includes?(v) : Bool
+          true
+        end
+      end
+
+      struct Tuple
+        include Indexable(Union(*T))
+      end
+
+      class QuerySet(M)
+        def order_fwd(*fields : String | Symbol)
+          order(*fields)
+        end
+
+        def order(*fields : String | Symbol)
+          order(fields.to_a)
+        end
+
+        def order(fields : Array(String | Symbol))
+          self
+        end
+      end
+
+      def run
+        qs = QuerySet(Int32).new.order(:id, "name")
+        qs2 = QuerySet(Int32).new.order_fwd(:id, "name")
+        t = {1, "a"}
+        sel = t.select { |x| x.is_a?(Int32) }
+        found = t.find { |x| x.is_a?(String) }
+        inc = t.includes?(1)
+        {qs, qs2, sel, found, inc}
+      end
+      CR
+    type_of_local(r, "qs").should eq "QuerySet(Int32)"
+    type_of_local(r, "qs2").should eq "QuerySet(Int32)"
+    type_of_local(r, "sel").should eq "Array(Int32 | String)"
+    type_of_local(r, "found").should eq "Int32 | String | Nil"
+    type_of_local(r, "inc").should eq "Bool"
+  end
+
+  it "preserves generic args and infers elements across nested aliases, qualified paths, splats, LCA values, and non-generic literals" do
+    r = infer(<<-CR, 4)
+      class Base; end
+      class SubA < Base; end
+      class SubB < Base; end
+
+      class Set(T)
+        def <<(v : T); end
+      end
+
+      class CustomMap(K, V)
+        def []=(k : K, v : V); end
+      end
+
+      class Bag
+        def <<(v); end
+      end
+
+      module Mod
+        alias LocalMap = Hash(String, Int32)
+      end
+
+      alias StringMap = Hash(String, Int32)
+      alias Map2 = StringMap
+      alias MyHash = Hash
+      alias MySet = Set
+      alias IntArr = Array(Int32)
+
+      class GenericHolder(T)
+        def make(x : T)
+          s = Set(T){x}
+          h = Hash(String, T){"k" => x}
+          {s, h}
+        end
+      end
+
+      def run(arr : Array(Int32))
+        ia = IntArr{1, 2}
+        m2 = Map2{"a" => 1}
+        mh = MyHash{"a" => 1}
+        ms = MySet{1, 2}
+        es = Set(Int32){1, 2}
+        ea = Array(Int32){1, 2}
+        us = Set{1, 2.0}
+        um = CustomMap{"a" => 1, "b" => 2.0}
+        lca_m = CustomMap{"a" => SubA.new, "b" => SubB.new}
+        bag = Bag{1, 2}
+        splat_s = Set{*arr}
+        qual_m = Mod::LocalMap{"a" => 1}
+        glob_h = ::Hash(String, Int32){"a" => 1}
+        gh = GenericHolder(String).new.make("v")
+        {ia, m2, mh, ms, es, ea, us, um, lca_m, bag, splat_s, qual_m, glob_h, gh}
+      end
+      CR
+    type_of_local(r, "ia").should eq "Array(Int32)"
+    type_of_local(r, "m2").should eq "Hash(String, Int32)"
+    type_of_local(r, "mh").should eq "Hash(String, Int32)"
+    type_of_local(r, "ms").should eq "Set(Int32)"
+    type_of_local(r, "es").should eq "Set(Int32)"
+    type_of_local(r, "ea").should eq "Array(Int32)"
+    type_of_local(r, "us").should eq "Set(Int32 | Float64)"
+    type_of_local(r, "um").should eq "CustomMap(String, Int32 | Float64)"
+    type_of_local(r, "lca_m").should eq "CustomMap(String, Base)"
+    type_of_local(r, "bag").should eq "Bag"
+    type_of_local(r, "splat_s").should eq "Set(Int32)"
+    type_of_local(r, "qual_m").should eq "Hash(String, Int32)"
+    type_of_local(r, "glob_h").should eq "Hash(String, Int32)"
+    type_of_local(r, "gh").should eq "Tuple(Set(String), Hash(String, String))"
   end
 end

@@ -96,3 +96,41 @@ def exercise_file_private : String
 end
 
 _ = exercise_file_private
+
+# Least-common-ancestor type combining across branches, literals, metaclasses, and rescues (#17; Refs #93).
+module SharedMod
+end
+
+class ModA
+  include SharedMod
+end
+
+class ModB
+  include SharedMod
+end
+
+def exercise_lca(flag : Bool, opt_dog : Dog?) : Nil
+  pet = flag ? Dog.new : Cat.new
+  # ^ hover:Animal
+  pet_cls = [Dog, Cat]
+  # ^ hover:Array(Animal.class)
+  pet_map = {"a" => Dog.new, "b" => Cat.new}
+  # ^ hover:"Hash(String, Animal)"
+  pet_arr = [] of Dog | Cat
+  # ^ hover:Array(Animal)
+  pet_opt = flag ? opt_dog : Cat.new
+  # ^ hover:Animal?
+  pet_or = opt_dog || Cat.new
+  # ^ hover:Animal
+  shared_mod = flag ? ModA.new : ModB.new
+  # ^ hover:"ModA | ModB"
+  rescued = begin
+    # ^ hover:"Exception | Int32"
+    1
+  rescue ex : ArgumentError | KeyError
+    ex
+  end
+  _ = {pet, pet_cls, pet_map, pet_arr, pet_opt, pet_or, shared_mod, rescued}
+end
+
+exercise_lca(true, Dog.new)

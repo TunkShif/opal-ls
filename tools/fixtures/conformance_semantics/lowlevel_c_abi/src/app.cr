@@ -108,3 +108,31 @@ def exercise_lowlevel : Nil
 end
 
 exercise_lowlevel
+
+# `typeof(...)` inside type expressions with real stdlib types (#26; Refs #93).
+class TypeOfItem
+  def pick : Int32
+    7
+  end
+end
+
+def exercise_typeof_type_exprs(raw : Int32 | String) : Nil
+  item = TypeOfItem.new
+  items = [item]
+  arr_call = Array(typeof(items.first.pick)).new
+  # ^ hover:Array(Int32)
+  #                                   ^ def:src/app.cr:114
+  arr_multi = Array(typeof(1, "a")).new
+  # ^ hover:"Array(Int32 | String)"
+  arr_nilable = [] of typeof(item)?
+  # ^ hover:Array(TypeOfItem?)
+  hash_both = {} of typeof("k") => typeof(item.pick)
+  # ^ hover:"Hash(String, Int32)"
+  made = typeof(item).new
+  # ^ hover:TypeOfItem
+  narrowed = raw.is_a?(typeof(item.pick)) ? raw : 0
+  # ^ hover:Int32
+  _ = {arr_call, arr_multi, arr_nilable, hash_both, made, narrowed}
+end
+
+exercise_typeof_type_exprs(1)

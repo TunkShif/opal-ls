@@ -82,3 +82,52 @@ action = "edit_line"
 file = "src/app.cr"
 line = 227
 text = "  # scratch_completion"
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 292
+text = "  nt."
+
+[[steps]]
+action = "completion"
+name = "nt. completes NamedTuple#keys and excludes Tuple#first"
+file = "src/app.cr"
+line = 292
+col = 5
+expect_includes = ["keys", "values", "to_h"]
+expect_excludes = ["first"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 292
+text = "  tup."
+
+[[steps]]
+action = "completion"
+name = "tup. completes Tuple#first and Tuple#to_a"
+file = "src/app.cr"
+line = 292
+col = 6
+expect_includes = ["first", "last", "to_a"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 292
+text = "  pr."
+
+[[steps]]
+action = "completion"
+name = "pr. completes Proc#arity and Proc#pointer"
+file = "src/app.cr"
+line = 292
+col = 5
+expect_includes = ["arity", "pointer", "closure?"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 292
+text = "  # scratch_structural"

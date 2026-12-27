@@ -229,3 +229,72 @@ def exercise_all : Nil
 end
 
 exercise_all
+
+# Structural receivers: Tuple, NamedTuple, and Proc method dispatch, indexing, and completion (#22; Refs #93).
+def exercise_structural(idx : Int32) : Nil
+  tup = {1, "two"}
+  tup_json = tup.to_json
+  # ^ hover:String
+  tup_sz = tup.size
+  # ^ hover:Int32
+  tup_first = tup.first
+  # ^ hover:Int32
+  tup_last = tup.last
+  # ^ hover:String
+  tup_neg = tup[-1]
+  # ^ hover:String
+  tup_dyn = tup[idx]
+  # ^ hover:"Int32 | String"
+  tup_opt = tup[0]?
+  # ^ hover:Int32
+  tup_oob = tup[9]?
+  # ^ hover:Nil
+  tup_arr = tup.to_a
+  # ^ hover:"Array(Int32 | String)"
+  tup.each do |tup_el|
+    #          ^ hover:"Int32 | String"
+    _ = tup_el
+  end
+
+  nt = {label: "ok", count: 2}
+  nt_json = nt.to_json
+  # ^ hover:String
+  nt_sz = nt.size
+  # ^ hover:Int32
+  nt_keys = nt.keys
+  # ^ hover:"Tuple(Symbol, Symbol)"
+  nt_vals = nt.values
+  # ^ hover:"Tuple(String, Int32)"
+  nt_sym = nt[:label]
+  # ^ hover:String
+  nt_str = nt["count"]
+  # ^ hover:Int32
+  nt_miss = nt[:missing]?
+  # ^ hover:Nil
+  nt_arr = nt.to_a
+  # ^ hover:"Array(Tuple(Symbol, Int32 | String))"
+  nt_hash = nt.to_h
+  # ^ hover:"Hash(Symbol, Int32 | String)"
+
+  pr = ->(n : Int32, s : String) { s.size == n }
+  pr_call = pr.call(2, "ok")
+  # ^ hover:Bool
+  pr_idx = pr[2, "ok"]
+  # ^ hover:Bool
+  pr_arity = pr.arity
+  # ^ hover:Int32
+  pr_str = pr.to_s
+  # ^ hover:String
+  p0 = -> { 42 }
+  p0_val = p0.call
+  # ^ hover:Int32
+
+  # scratch_structural
+  _ = {
+    tup_json, tup_sz, tup_first, tup_last, tup_neg, tup_dyn, tup_opt, tup_oob, tup_arr,
+    nt_json, nt_sz, nt_keys, nt_vals, nt_sym, nt_str, nt_miss, nt_arr, nt_hash,
+    pr_call, pr_idx, pr_arity, pr_str, p0_val,
+  }
+end
+
+exercise_structural(0)

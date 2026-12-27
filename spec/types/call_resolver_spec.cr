@@ -267,4 +267,34 @@ describe Types::CallResolver do
     got_def["r.f(1, 2)"].should eq({Types::ResolutionKind::NameOnly, 0})
     got_def["r.f(1, 2) { }"].should eq({Types::ResolutionKind::Unique, 1})
   end
+
+  # Audit coverage for #70 (Refs #93): overload specificity with forall free vars.
+  it "ranks concrete restrictions ahead of generic and forall free-var overloads" do
+    r = resolutions(<<-CR, "pick")
+      class Box(T)
+      end
+
+      def pick(x : Int32) : Symbol
+        :int
+      end
+
+      def pick(x : Box(T)) : Symbol forall T
+        :box
+      end
+
+      def pick(x : T) : Symbol forall T
+        :any
+      end
+
+      def m
+        pick(1)
+        pick(Box(String).new)
+        pick("hi")
+      end
+      CR
+    got = r.to_h { |(t, k, c)| {t, {k, c}} }
+    got["pick(1)"].should eq({Types::ResolutionKind::Unique, ["(x : Int32) : Symbol"]})
+    got["pick(Box(String).new)"].should eq({Types::ResolutionKind::Unique, ["(x : Box(T)) : Symbol forall T"]})
+    got["pick(\"hi\")"].should eq({Types::ResolutionKind::Unique, ["(x : T) : Symbol forall T"]})
+  end
 end

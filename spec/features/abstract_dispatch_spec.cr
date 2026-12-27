@@ -150,7 +150,7 @@ private APP = {
     shp = sh
     ar = shp.area { |f| f }
     e = eb
-    e2 = e.each { |y| y }
+    e2 = e.each { |ey| ey }
     w = wd
     w.go { |z| z }
     Plain.new.go { |p| p }
@@ -203,9 +203,10 @@ describe "calls on an abstract receiver" do
   it "joins the implementations' block args when the abstract def has no restriction" do
     with_client(APP, PRELUDE_FILES) do |c|
       c.open("src/app.cr")
-      y = c.hover!("src/app.cr", "y }")
-      y.should contain "Int32"
-      y.should contain "String"
+      ey = c.hover!("src/app.cr", "ey }")
+      ey.should contain "Int32"
+      ey.should contain "String"
+      ey.should_not contain "Char"
     end
   end
 

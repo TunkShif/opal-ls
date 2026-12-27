@@ -209,3 +209,29 @@ def exercise_splats_and_comments : Nil
 end
 
 exercise_splats_and_comments
+
+# Mixed-type splat forwarding and Tuple Enumerable methods against real stdlib (#75; Refs #93).
+class OrderQuerySet(M)
+  def order_fwd(*fields : String | Symbol)
+    order(*fields)
+  end
+end
+
+def exercise_splat_matrix : Nil
+  qs_mix = OrderQuerySet(OrderPlayer).new.order(:id, "name")
+  # ^ hover:OrderQuerySet(OrderPlayer)
+  qs_fwd = OrderQuerySet(OrderPlayer).new.order_fwd(:id, "name")
+  # ^ hover:OrderQuerySet(OrderPlayer)
+  tup = {1, "a"}
+  tup_a = tup.to_a
+  # ^ hover:"Array(Int32 | String)"
+  tup_sel = tup.select { |el| el.is_a?(Int32) }
+  # ^ hover:"Array(Int32 | String)"
+  tup_fnd = tup.find { |el| el.is_a?(String) }
+  # ^ hover:"Int32 | String | Nil"
+  tup_inc = tup.includes?(1)
+  # ^ hover:Bool
+  _ = {qs_mix, qs_fwd, tup_a, tup_sel, tup_fnd, tup_inc}
+end
+
+exercise_splat_matrix

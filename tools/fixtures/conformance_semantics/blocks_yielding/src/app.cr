@@ -89,3 +89,75 @@ end
 hc = HookConfig.new
 hc.hook { |n| _ = n }
 run_hook_config(hc)
+
+# Union receiver block-arg joining across stdlib Hash, Array, Nilable, and custom yields (#5; Refs #93).
+class YieldSourceA
+  def each_pair(&)
+    yield 1, "a"
+  end
+
+  def with_ctx(&)
+    with self yield
+  end
+
+  def tag : Int32
+    1
+  end
+end
+
+class YieldSourceB
+  def each_pair(&)
+    yield 2.0, :b
+  end
+
+  def with_ctx(&)
+    with self yield
+  end
+
+  def tag : String
+    "b"
+  end
+end
+
+def run_union_blocks(
+  hs : Hash(String, Int32) | Hash(String, Bool),
+  arr : Array(Int32) | Array(String),
+  src : YieldSourceA | YieldSourceB,
+  opt : Int32?,
+) : Nil
+  hs.each do |hk, hv|
+    #         ^ hover:String
+    #             ^ hover:"Bool | Int32"
+    _ = {hk, hv}
+  end
+
+  hs.each do |hkv|
+    #         ^ hover:"Tuple(String, Bool | Int32)"
+    _ = hkv
+  end
+
+  short_mapped = arr.map(&.to_s)
+  # ^ hover:Array(String)
+
+  src.each_pair do |first_p, second_p|
+    #               ^ hover:"Float64 | Int32"
+    #                        ^ hover:"String | Symbol"
+    _ = {first_p, second_p}
+  end
+
+  src.with_ctx do
+    ctx_tag = tag
+    # ^ hover:"Int32 | String"
+    _ = ctx_tag
+  end
+
+  opt.tap do |t_val|
+    #         ^ hover:Int32?
+    _ = t_val
+  end
+
+  _ = short_mapped
+end
+
+run_union_blocks({"a" => 1}, [1], YieldSourceA.new, 1)
+run_union_blocks({"a" => true}, ["a"], YieldSourceB.new, nil)

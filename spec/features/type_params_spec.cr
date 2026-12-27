@@ -664,4 +664,212 @@ describe "phantom generic units, metatype overloads, and forall block results" d
       c.hover!("src/a.cr", "p2 = pair_only").should contain("p2 : Symbol\n")
     end
   end
+
+  # Audit coverage for #12 (Refs #93): modules, abstract defs, multiple forall vars,
+  # type-expr reference positions, nested/subclass isolation, collisions, and macro guards.
+  it "handles references and rename for module params, abstract forall defs, multi-forall, isolation, and guards" do
+    files = {
+      "shard.yml" => "name: demo\ntargets:\n  demo:\n    main: src/a.cr\n",
+      "src/a.cr"  => <<-CR,
+        module ModBox(T)
+          abstract def map_elem(x : U, y : V) : {U, V} forall U, V
+
+          def inspect_val(v : Object)
+            arr = [] of T
+            raw = uninitialized T
+            made = T.new
+            ok = v.is_a?(T)
+            casted = v.as(T)
+            {arr, raw, made, ok, casted}
+          end
+        end
+
+        class Base(T)
+          @base_v : T? = nil
+        end
+
+        class Sub(T) < Base(T)
+          include ModBox(T)
+
+          class Inner(T)
+            @inner_v : T? = nil
+          end
+
+          def self.shadow_cls(x : T) : T forall T
+            x
+          end
+
+          def use_global : ::String
+            "ok"
+          end
+        end
+
+        macro make_gen
+          class MacroBox(T)
+            @v : T? = nil
+          end
+        end
+
+        make_gen
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      u = c.open("src/a.cr")
+
+      # Module type param references cover declaration and all body type-expression uses.
+      mod_refs = tp_refs(c, "src/a.cr", c.pos("src/a.cr", "module ModBox(T)", 14)).sort
+      mod_refs.should eq [
+        "a.cr:1:14",
+        "a.cr:5:16",
+        "a.cr:6:24",
+        "a.cr:7:11",
+        "a.cr:8:17",
+        "a.cr:9:18",
+      ]
+
+      # Renaming module type param T -> Elem updates only ModBox's own T (not Sub/Base/Inner).
+      mod_edits = tp_rename_edits(c, "src/a.cr", c.pos("src/a.cr", "module ModBox(T)", 14), "Elem")
+      mod_edits.should eq [
+        "a.cr:1:14-15=Elem",
+        "a.cr:5:16-17=Elem",
+        "a.cr:6:24-25=Elem",
+        "a.cr:7:11-12=Elem",
+        "a.cr:8:17-18=Elem",
+        "a.cr:9:18-19=Elem",
+      ]
+
+      # abstract def with multiple forall vars U, V: refs + rename + duplicate collision.
+      u_refs = tp_refs(c, "src/a.cr", c.pos("src/a.cr", "forall U, V", 7)).sort
+      u_refs.size.should eq 3
+      u_edits = tp_rename_edits(c, "src/a.cr", c.pos("src/a.cr", "forall U, V", 7), "First")
+      u_edits.size.should eq 3
+      u_edits.all?(&.ends_with?("=First")).should be_true
+
+      expect_raises(Exception, /already has free variable/) do
+        c.request("textDocument/rename", {
+          textDocument: {uri: u},
+          position:     c.pos("src/a.cr", "forall U, V", 7),
+          newName:      "V",
+        })
+      end
+
+      # Sub(T) rename includes header, superclass arg Base(T), and include ModBox(T),
+      # without touching Base(T)'s own T, Inner(T)'s T, or def self.shadow_cls's forall T.
+      sub_edits = tp_rename_edits(c, "src/a.cr", c.pos("src/a.cr", "class Sub(T)", 10), "Item")
+      sub_edits.should eq [
+        "a.cr:18:10-11=Item",
+        "a.cr:18:20-21=Item",
+        "a.cr:19:17-18=Item",
+      ]
+
+      # Collision with superclass name `Base` is rejected, while global `::String` does not collide.
+      expect_raises(Exception, /already used in/) do
+        c.request("textDocument/rename", {
+          textDocument: {uri: u},
+          position:     c.pos("src/a.cr", "class Sub(T)", 10),
+          newName:      "Base",
+        })
+      end
+      str_edits = tp_rename_edits(c, "src/a.cr", c.pos("src/a.cr", "class Sub(T)", 10), "String")
+      str_edits.size.should eq 3
+
+      # def self.shadow_cls's forall T renames independently of Sub(T).
+      cls_edits = tp_rename_edits(c, "src/a.cr", c.pos("src/a.cr", "shadow_cls(x : T)", 15), "Arg")
+      cls_edits.size.should eq 3
+      cls_edits.all?(&.starts_with?("a.cr:25:")).should be_true
+    end
+  end
+
+  # Audit coverage for #70 (Refs #93): forall shadowing inherited owner bindings
+  # and unifying via as_ancestor across instance, class, explicit-receiver, and extended defs.
+  it "shadows inherited generic bindings on forall vars and unifies via as_ancestor" do
+    files = {
+      "shard.yml" => "name: demo\ntargets:\n  demo:\n    main: src/a.cr\n",
+      "src/a.cr"  => <<-CR,
+        module AuthHelpers(T)
+          def current_user : T?
+            nil
+          end
+        end
+
+        module Queryable(T)
+          def results : Array(T)
+            [] of T
+          end
+        end
+
+        class User; end
+        class Follow
+          def owner : User
+            User.new
+          end
+        end
+
+        class FollowQuery
+          include Queryable(Follow)
+        end
+
+        class Box(T)
+          @v : T
+          def initialize(@v : T); end
+          def val : T; @v; end
+        end
+
+        class IntBox < Box(Int32)
+        end
+
+        module Paginator
+          def paginate(q : Queryable(T)) : Tuple(Int32, Queryable(T)) forall T
+            {1, q}
+          end
+
+          def unwrap_cls(cls : Queryable(T).class) : T forall T
+            raise ""
+          end
+        end
+
+        module ExtUnpack
+          def ext_box(b : Box(T)) : T forall T
+            b.val
+          end
+        end
+
+        class Action
+          include AuthHelpers(User)
+          include Paginator
+          extend ExtUnpack
+
+          def self.make_pair(a : T, b : U) : {T, U} forall T, U
+            {a, b}
+          end
+
+          def run(unk)
+            page, follows = paginate(FollowQuery.new)
+            owners = follows.results.map(&.owner)
+            from_cls = unwrap_cls(FollowQuery)
+            bad = paginate(unk)
+            from_ext = Action.ext_box(IntBox.new(1))
+            from_exp = Action.exp_box(IntBox.new(2))
+            from_self = Action.make_pair(1, "ok")
+            {page, follows, owners, from_cls, bad, from_ext, from_exp, from_self}
+          end
+        end
+
+        def Action.exp_box(b : Box(T)) : T forall T
+          b.val
+        end
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      c.open("src/a.cr")
+      c.hover!("src/a.cr", "follows = paginate").should contain("follows : Queryable(Follow)\n")
+      c.hover!("src/a.cr", "owners = follows").should contain("owners : Array(User)\n")
+      c.hover!("src/a.cr", "from_cls = unwrap_cls").should contain("from_cls : Follow\n")
+      # Failed/unknown unification must NOT leak inherited T => User.
+      c.hover!("src/a.cr", "bad = paginate").should_not contain("User")
+      c.hover!("src/a.cr", "from_ext = Action").should contain("from_ext : Int32\n")
+      c.hover!("src/a.cr", "from_exp = Action").should contain("from_exp : Int32\n")
+      c.hover!("src/a.cr", "from_self = Action").should contain("from_self : Tuple(Int32, String)\n")
+    end
+  end
 end

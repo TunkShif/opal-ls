@@ -335,3 +335,107 @@ _ = {
   ForallYieldCaller(Int32, String).new,
   check_tuple_splats,
 }
+
+# Additional #70 (forall unification + as_ancestor) & #80 (alias/generic collection literals) coverage (Refs #93).
+require "deque"
+
+class BoxedInt < GenericBase(Int32)
+end
+
+module ExtForallHelper
+  def unwrap_base(b : GenericBase(T)) : T forall T
+    b.value
+  end
+end
+
+class ForallHost
+  extend ExtForallHelper
+
+  def self.make_pair(a : T, b : U) : {T, U} forall T, U
+    {a, b}
+  end
+
+  def self.unwrap_query_cls(cls : Queryable(T).class) : T forall T
+    raise ""
+  end
+end
+
+def ForallHost.explicit_unwrap(b : GenericBase(T)) : T forall T
+  b.value
+end
+
+def swap_tuple(t : {T, U}) : {U, T} forall T, U
+  {t[1], t[0]}
+end
+
+def unwrap_opt_forall(x : T?) : T forall T
+  x || raise ""
+end
+
+def inspect_proc_forall(f : T -> U) : {T, U} forall T, U
+  raise ""
+end
+
+def exercise_forall_matrix(opt_str : String?) : Nil
+  from_ext = ForallHost.unwrap_base(BoxedInt.new(1))
+  # ^ hover:Int32
+  from_exp = ForallHost.explicit_unwrap(BoxedInt.new(2))
+  # ^ hover:Int32
+  from_self = ForallHost.make_pair(1, "hi")
+  # ^ hover:"Tuple(Int32, String)"
+  swapped = swap_tuple({1, "x"})
+  # ^ hover:"Tuple(String, Int32)"
+  unwrapped_s = unwrap_opt_forall(opt_str)
+  # ^ hover:String
+  if false
+    from_qcls = ForallHost.unwrap_query_cls(UserFollowQuery)
+    # ^ hover:UserFollow
+    from_proc = inspect_proc_forall(->(n : Int32) { n.to_s })
+    # ^ hover:"Tuple(Int32, String)"
+    _ = {from_qcls, from_proc}
+  end
+  _ = {from_ext, from_exp, from_self, swapped, unwrapped_s}
+end
+
+class CustomKV(K, V)
+  def []=(k : K, v : V)
+  end
+end
+
+class SimpleBag
+  def <<(v)
+  end
+end
+
+module AliasScope
+  alias LocalMap = Hash(String, Int32)
+end
+
+alias NestedMap = StringMap
+
+def exercise_collection_literals : Nil
+  set_explicit = Set(Int32){1, 2}
+  # ^ hover:Set(Int32)
+  set_inferred = Set{1, 2}
+  # ^ hover:Set(Int32)
+  deque_explicit = Deque(Int32){1, 2}
+  # ^ hover:Deque(Int32)
+  arr_explicit = Array(Int32){1, 2}
+  # ^ hover:Array(Int32)
+  hash_inferred = Hash{"a" => 1, "b" => 2.0}
+  # ^ hover:"Hash(String, Float64 | Int32)"
+  hash_global = ::Hash(String, Int32){"a" => 1}
+  # ^ hover:"Hash(String, Int32)"
+  nested_map = NestedMap{"a" => 1}
+  # ^ hover:"Hash(String, Int32)"
+  qual_map = AliasScope::LocalMap{"a" => 1}
+  # ^ hover:"Hash(String, Int32)"
+  custom_kv = CustomKV{"a" => 1, "b" => 2.0}
+  # ^ hover:"CustomKV(String, Float64 | Int32)"
+  bag = SimpleBag{1, 2}
+  # ^ hover:SimpleBag
+  _ = {set_explicit, set_inferred, deque_explicit, arr_explicit, hash_inferred, hash_global, nested_map, qual_map, custom_kv, bag}
+end
+
+exercise_forall_matrix("ok")
+exercise_collection_literals
