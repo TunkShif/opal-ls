@@ -282,6 +282,19 @@ changing it. Grammar quirks are in
   cached path segment (`Leaf::Nested`) or lookup scope. `add_extend` affects
   only metaclass lookups and does not invalidate `@ancestors_cache`,
   `@path_cache`, or `@subtypes_index`.
+- **File-private vs namespace-private scoping in `DefMap` (#63).** Top-level
+  single-segment non-global `private` types live in `DefMap#@file_types[file]`
+  (`TypeInfo#private_file = file`), never in `PROGRAM.types`, and take
+  precedence over `PROGRAM` on non-global `lookup_path(..., file: f)` calls
+  (global `::Foo` skips them). Namespace-private types and constants
+  (`module Outer; private class Inner; end`) stay on `Outer` with
+  `private_type = true`: visible unqualified (`i == 0`), hidden via qualified
+  `Outer::Inner` (`i > 0`). Any internal caller that resolves compiler-exported
+  or stored full names (`CompilerFacts#owner_type`, `HintFormat`, `References`,
+  type hierarchy) must pass `include_private: true` and/or the owner's
+  `file_private_owner(id)`. `PathRead`/`TypeMetaRead` also carry
+  `scope_file`/`type_file`/`arg_file` so `ExpansionCache` validation never
+  collides across files defining same-named private types.
 - `String#hash` / `Object#hash` are seeded per process: never persist
   them or compare them across processes (Phase 11 cache, compiler fact
   digests). Use `Opal::StableHash`.

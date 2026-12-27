@@ -193,15 +193,21 @@ module Opal::IDE
       if ctx.qualifier.empty?
         cur = map.namespace_at(@state.id, ctx.start).as(Semantics::TypeId?)
         while c = cur
+          if c == Semantics::DefMap::PROGRAM
+            map.file_types(@state.id).try &.each do |name, id|
+              add_annotation_name(items, seen, range, name, id, include_private: true) if name.starts_with?(ctx.prefix)
+            end
+          end
+          include_priv = c != Semantics::DefMap::PROGRAM
           map.ancestors(c).each do |anc|
-            map[anc].types.each { |name, id| add_annotation_name(items, seen, range, name, id) if name.starts_with?(ctx.prefix) }
+            map[anc].types.each { |name, id| add_annotation_name(items, seen, range, name, id, include_private: include_priv) if name.starts_with?(ctx.prefix) }
           end
           cur = map[c].namespace
         end
       end
       if !ctx.qualifier.empty?
-        target = ctx.qualifier == "::" ? Semantics::DefMap::PROGRAM : (map.lookup_path(ctx.qualifier, map.namespace_at(@state.id, ctx.start)) || return items)
-        map[target].types.each { |name, id| add_annotation_name(items, seen, range, name, id) if name.starts_with?(ctx.prefix) }
+        target = ctx.qualifier == "::" ? Semantics::DefMap::PROGRAM : (map.lookup_path(ctx.qualifier, map.namespace_at(@state.id, ctx.start), file: @state.id) || return items)
+        map[target].types.each { |name, id| add_annotation_name(items, seen, range, name, id, include_private: false) if name.starts_with?(ctx.prefix) }
       end
       if ctx.qualifier.empty? || ctx.qualifier == "::"
         Annotations::BUILTINS.each do |b|
@@ -212,10 +218,18 @@ module Opal::IDE
       items.first(MAX_ITEMS)
     end
 
-    private def add_annotation_name(items : Array(CompletionItem), seen : Set(String), range : TextRange, name : String, id : Semantics::TypeId) : Nil
+    private def add_annotation_name(
+      items : Array(CompletionItem),
+      seen : Set(String),
+      range : TextRange,
+      name : String,
+      id : Semantics::TypeId,
+      *,
+      include_private : Bool = false,
+    ) : Nil
       map = @typing.def_map
       t = map[id]
-      return if t.private_type? || seen.includes?(name)
+      return if (!include_private && t.private_type?) || seen.includes?(name)
       if t.kind.annotation?
         doc = t.doc
         if b = Annotations.builtin?(t.full_name)
@@ -251,7 +265,7 @@ module Opal::IDE
       map = @typing.def_map
       ns = map.namespace_at(@state.id, ctx.start)
       std = ->(f : FileId) { @index.stdlib_file?(f) }
-      full, args = AnnotationArgs.for_path(map, ns, ctx.name, std) || return nil
+      full, args = AnnotationArgs.for_path(map, ns, ctx.name, std, file: @state.id) || return nil
       return nil if args.empty?
       range = TextRange.new(ctx.start, ctx.start + ctx.prefix.bytesize)
       args.compact_map do |a|
@@ -635,30 +649,56 @@ module Opal::IDE
       path = text.byte_slice(path_start, path_end - path_start)
       map = @typing.def_map
       ns = map.namespace_at(@state.id, start)
-      target = path.empty? ? Semantics::DefMap::PROGRAM : (map.lookup_path(path, ns) || return [] of CompletionItem)
-      type_items(target, prefix, own_only: true)
+      target = path.empty? ? Semantics::DefMap::PROGRAM : (map.lookup_path(path, ns, file: @state.id) || return [] of CompletionItem)
+      type_items(target, prefix, own_only: true, include_private: false, file: nil)
     end
 
-    private def type_items(target : Semantics::TypeId, prefix : String, own_only : Bool) : Array(CompletionItem)
+    private def type_items(
+      target : Semantics::TypeId,
+      prefix : String,
+      own_only : Bool,
+      *,
+      include_private : Bool = false,
+      file : FileId? = nil,
+    ) : Array(CompletionItem)
       map = @typing.def_map
       info = map[target]
       items = [] of CompletionItem
+      seen = Set(String).new
+      if target == Semantics::DefMap::PROGRAM && file
+        # File-private top-level types and constants of the current file take
+        # precedence over public PROGRAM entries.
+        map.file_types(file).try &.each do |name, id|
+          next unless name.starts_with?(prefix) && seen.add?(name)
+          t = map[id]
+          items << CompletionItem.new(name, type_kind(t.kind), detail: t.full_name, documentation: t.doc, sort_text: "0#{name}")
+        end
+        info.members.each do |name, sites|
+          next unless name.starts_with?(prefix)
+          if c = sites.find { |s| s.item.kind.constant? && s.item.visibility.private? && s.file == file }
+            next unless seen.add?(name)
+            items << CompletionItem.new(name, CompletionKind::Constant, detail: c.item.detail.try { |d| "= #{d}" }, documentation: Docs.for(map, c), sort_text: "1#{name}")
+          end
+        end
+      end
       info.types.each do |name, id|
         next unless name.starts_with?(prefix)
         t = map[id]
-        next if t.private_type?
+        next if t.private_type? && !include_private
+        next unless seen.add?(name)
         items << CompletionItem.new(name, type_kind(t.kind), detail: t.full_name, documentation: t.doc, sort_text: "0#{name}")
       end
-      info.members.each do |name, sites|
+      info.members.each do |name, _|
         next unless name.starts_with?(prefix)
-        if c = sites.find(&.item.kind.constant?)
+        if c = map.direct_constant_site(target, name, file: target == Semantics::DefMap::PROGRAM ? file : nil, include_private: include_private)
+          next unless seen.add?(name)
           kind = info.kind.enum? ? CompletionKind::EnumMember : CompletionKind::Constant
           items << CompletionItem.new(name, kind, detail: c.item.detail.try { |d| "= #{d}" }, documentation: Docs.for(map, c), sort_text: "1#{name}")
         end
       end
       # Defined by the compiler (`Crystal::VERSION`); a source one wins.
       Types::CompilerConstants.of(info.full_name).each do |e|
-        next unless e.name.starts_with?(prefix) && !info.members.has_key?(e.name)
+        next unless e.name.starts_with?(prefix) && !seen.includes?(e.name)
         items << CompletionItem.new(e.name, CompletionKind::Constant, detail: e.type, documentation: e.doc, sort_text: "1#{e.name}")
       end
       items.first(MAX_ITEMS)
@@ -682,8 +722,10 @@ module Opal::IDE
       items = [] of CompletionItem
       cur = map.namespace_at(@state.id, start).as(Semantics::TypeId?)
       while c = cur
+        include_priv = c != Semantics::DefMap::PROGRAM
         map.ancestors(c).each do |anc|
-          type_items(anc, prefix, own_only: true).each { |i| items << i if seen.add?(i.label) }
+          anc_file = anc == Semantics::DefMap::PROGRAM ? @state.id : nil
+          type_items(anc, prefix, own_only: true, include_private: include_priv, file: anc_file).each { |i| items << i if seen.add?(i.label) }
         end
         cur = map[c].namespace
       end

@@ -66,6 +66,10 @@ module Opal::IDE
       info = map[ns]
       found << info.id if owns_member?(info, site)
       return if found.size > 1
+      if ns == Semantics::DefMap::PROGRAM
+        map.file_types(site.file).try &.each_value { |child| collect_member_owners(map, child, site, found) }
+        return if found.size > 1
+      end
       info.types.each_value { |child| collect_member_owners(map, child, site, found) }
     end
 

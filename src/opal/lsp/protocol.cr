@@ -407,8 +407,10 @@ module Opal::LSP
 
     getter name : String
     getter file : UInt32
+    @[JSON::Field(emit_null: false)]
+    getter private_file : UInt32?
 
-    def initialize(@name : String, @file : UInt32)
+    def initialize(@name : String, @file : UInt32, @private_file : UInt32? = nil)
     end
   end
 

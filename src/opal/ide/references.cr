@@ -47,8 +47,9 @@ module Opal::IDE
   class IvarTarget < RefTarget
     getter owner_name : String
     getter? class_var : Bool
+    getter owner_file : FileId?
 
-    def initialize(name, @owner_name, @class_var)
+    def initialize(name, @owner_name, @class_var, @owner_file = nil)
       super(name)
     end
   end
@@ -153,7 +154,7 @@ module Opal::IDE
              when MethodTarget
                t.sites.find { |s| accessor_macro_item?(s.item) && s.item.kind.def? }
              when IvarTarget
-               owner = map.lookup_path("::" + t.owner_name)
+               owner = resolve_owner_id(map, t.owner_name, t.owner_file)
                owner.try { |o| map[o].members[t.name]?.try &.find { |s| accessor_macro_item?(s.item) } }
              else
                # On the name in `property name = "x"` (a class-body local
@@ -183,7 +184,7 @@ module Opal::IDE
         if s.item.kind.def?
           methods << s
         elsif s.item.kind.instance_var? || s.item.kind.class_var?
-          ivar = IvarTarget.new(s.item.name, map[owner].full_name, s.item.kind.class_var?)
+          ivar = IvarTarget.new(s.item.name, map[owner].full_name, s.item.kind.class_var?, map.file_private_owner(owner))
         end
       end
       return nil if methods.empty?
@@ -460,11 +461,19 @@ module Opal::IDE
       RenamePlan.new(nil, msg, nil)
     end
 
+    private def resolve_owner_id(map : Semantics::DefMap, owner_name : String, owner_file : FileId?) : Semantics::TypeId?
+      if owner_file
+        map.lookup_path(owner_name, Semantics::DefMap::PROGRAM, file: owner_file, include_private: true)
+      else
+        map.lookup_path("::" + owner_name, include_private: true)
+      end
+    end
+
     # Ivars of an accessor macro (`property x`) are renamed by renaming
     # the accessor; refuse here rather than leave `x` behind.
     private def ivar_generated?(ctx : Context, target : IvarTarget) : String?
       map = ctx.typing.def_map
-      owner = map.lookup_path("::" + target.owner_name) || return nil
+      owner = resolve_owner_id(map, target.owner_name, target.owner_file) || return nil
       sites = map[owner].members[target.name]? || return nil
       if sites.any? { |s| accessor_macro_item?(s.item) }
         "`#{target.name}` comes from an accessor macro; rename the accessor instead"
@@ -518,7 +527,8 @@ module Opal::IDE
       node = ctx.state.tree.node_at(offset, offset, named: true) || return nil
       return nil unless node.kind.instance_var? || node.kind.class_var?
       owner = ivar_owner(ctx, node.text, node.kind.class_var?, offset) || return nil
-      IvarTarget.new(node.text, ctx.typing.def_map[owner].full_name, node.kind.class_var?)
+      map = ctx.typing.def_map
+      IvarTarget.new(node.text, map[owner].full_name, node.kind.class_var?, map.file_private_owner(owner))
     end
 
     private def type_param_target(ctx : Context, offset : UInt32) : TypeParamTarget?
@@ -620,7 +630,8 @@ module Opal::IDE
         return free_var_collision(target, new_name)
       end
       map = ctx.typing.def_map
-      if (owner_id = map.lookup_path("::" + target.owner_name)) && map[owner_id].type_params.includes?(new_name)
+      owner_file = target.owner_sites.first?.try { |s| map.file_private_owner(map.namespace_at(s.file, s.item.name_range.start)) }
+      if (owner_id = resolve_owner_id(map, target.owner_name, owner_file)) && map[owner_id].type_params.includes?(new_name)
         return "`#{target.owner_name}` already has a type parameter `#{new_name}`"
       end
       refs.each do |r|
@@ -714,7 +725,8 @@ module Opal::IDE
         next !node.kind.comment? unless node.kind.instance_var? || node.kind.class_var?
         next false unless node.text == target.name && node.kind.class_var? == target.class_var?
         owner = ivar_owner(ctx, target.name, target.class_var?, node.start_byte) || next false
-        if ctx.typing.def_map[owner].full_name == target.owner_name
+        map = ctx.typing.def_map
+        if map[owner].full_name == target.owner_name && map.file_private_owner(owner) == target.owner_file
           found << Reference.new(ctx.state.id, node.range, true, ivar_declaration?(node))
         end
         false

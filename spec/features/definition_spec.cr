@@ -416,3 +416,60 @@ describe "typeDefinition on lazily initialized ivars" do
     end
   end
 end
+
+describe "file-private types and constants" do
+  # Regression coverage for #63.
+  it "isolates same-named file-private classes across grouped spec files" do
+    files = {
+      "shard.yml"           => "name: demo\nversion: 0.1.0\n",
+      "spec/spec_helper.cr" => "class Example\n  def from_public : Bool\n    true\n  end\nend\n",
+      "spec/a_spec.cr"      => <<-CR,
+        require "./spec_helper"
+
+        private class Example
+          VAL = 1
+
+          def shared : Int32
+            VAL
+          end
+        end
+        CR
+      "spec/b_spec.cr" => <<-CR,
+        require "./spec_helper"
+
+        private class Example
+          VAL = "b"
+
+          def shared : String
+            VAL
+          end
+        end
+
+        ex = Example.new
+        s = ex.shared
+        v = Example::VAL
+        pub = ::Example.new.from_public
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      c.open("spec/a_spec.cr")
+      u = c.open("spec/b_spec.cr")
+
+      # Definition on `ex.shared` and `Example` stay in b_spec.cr.
+      shared_defs = c.locations("textDocument/definition", "spec/b_spec.cr", "ex.shared", 3)
+      shared_defs.map { |l| "#{File.basename(l.path)}:#{l.line}" }.should eq ["b_spec.cr:6"]
+
+      type_defs = c.locations("textDocument/definition", "spec/b_spec.cr", "Example.new", 0)
+      type_defs.map { |l| "#{File.basename(l.path)}:#{l.line}" }.should eq ["b_spec.cr:3"]
+
+      # Global `::Example` resolves to the public class in spec_helper.cr.
+      pub_defs = c.locations("textDocument/definition", "spec/b_spec.cr", "::Example.new", 2)
+      pub_defs.map { |l| "#{File.basename(l.path)}:#{l.line}" }.should eq ["spec_helper.cr:1"]
+
+      # Hover on locals and constants inside file-private Example reflect b_spec.cr's types.
+      c.hover!("spec/b_spec.cr", "s = ex.shared").should contain("s : String\n")
+      c.hover!("spec/b_spec.cr", "Example::VAL", 9).should contain("Example::VAL : String\n")
+      c.hover!("spec/b_spec.cr", "pub = ::Example").should contain("pub : Bool\n")
+    end
+  end
+end

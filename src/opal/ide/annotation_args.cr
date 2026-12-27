@@ -12,9 +12,9 @@ module Opal::IDE
     # arguments are unknown. *library_file*: whether a file is in the
     # stdlib (a stdlib table entry applies only to the stdlib's
     # declaration, not to a user's `module JSON; annotation Field`).
-    def self.for_path(map : Semantics::DefMap, ns : Semantics::TypeId, path : String, stdlib_file : FileId -> Bool) : {String, Array(Annotations::Arg)}?
+    def self.for_path(map : Semantics::DefMap, ns : Semantics::TypeId, path : String, stdlib_file : FileId -> Bool, *, file : FileId? = nil) : {String, Array(Annotations::Arg)}?
       from = Annotations::TOP_LEVEL.includes?(path) ? Semantics::DefMap::PROGRAM : ns
-      if id = map.lookup_path(path, from)
+      if id = map.lookup_path(path, from, file: file)
         info = map[id]
         return nil unless info.kind.annotation?
         full = info.full_name

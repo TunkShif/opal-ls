@@ -169,7 +169,8 @@ module Opal
                        owner_ns : Semantics::TypeId? = nil,
                        bindings : Hash(String, TId)? = nil,
                        staged : Hash({Semantics::TypeId, String}, Macros::Value)? = nil,
-                       file_path : FileId -> String? = ->(_f : FileId) { nil.as(String?) }) : Macros::TypeRef | Macros::Value | Syntax::Node | Nil
+                       file_path : FileId -> String? = ->(_f : FileId) { nil.as(String?) },
+                       file : FileId? = nil) : Macros::TypeRef | Macros::Value | Syntax::Node | Nil
         if text == "T"
           st = table[scope_t]
           owner_name = owner_ns.try { |ns| def_map[ns].full_name }
@@ -214,11 +215,11 @@ module Opal
                      else
                        params
                      end
-        if res = resolve_in_ns(table, def_map, node_loader, text, scope_def, all_params, bindings, staged, file_path)
+        if res = resolve_in_ns(table, def_map, node_loader, text, scope_def, all_params, bindings, staged, file_path, file)
           return res
         end
         if owner_ns && owner_ns != scope_def
-          return resolve_in_ns(table, def_map, node_loader, text, owner_ns, all_params, bindings, staged, file_path)
+          return resolve_in_ns(table, def_map, node_loader, text, owner_ns, all_params, bindings, staged, file_path, file)
         end
         nil
       end
@@ -233,16 +234,17 @@ module Opal
         bindings : Hash(String, TId)?,
         staged : Hash({Semantics::TypeId, String}, Macros::Value)?,
         file_path : FileId -> String?,
+        file : FileId?,
       ) : Macros::TypeRef | Macros::Value | Syntax::Node | Nil
-        if owner = def_map.shadowing_constant_owner(text, ns)
-          return resolve_constant_in(table, def_map, node_loader, owner, text, staged, file_path)
+        if owner = def_map.shadowing_constant_owner(text, ns, file: file)
+          return resolve_constant_in(table, def_map, node_loader, owner, text, staged, file_path, file: owner == Semantics::DefMap::PROGRAM ? file : nil, include_private: true)
         end
-        ty = Types::TypeExprParser.parse(text, table, ns, all_params)
+        ty = Types::TypeExprParser.parse(text, table, ns, all_params, file: file)
         ty = Types::Subst.apply(table, ty, bindings) if bindings && !bindings.empty?
         unless deep_unknown?(table, ty)
           return new(table, def_map, node_loader, ty, file_path: file_path)
         end
-        resolve_constant(table, def_map, node_loader, text, ns, staged, file_path)
+        resolve_constant(table, def_map, node_loader, text, ns, staged, file_path, file)
       end
 
       # Rebinds stored `DeclTypeRef`/`ParamTypeRef` nodes inside a committed
@@ -398,18 +400,19 @@ module Opal
         scope_def : Semantics::TypeId,
         staged : Hash({Semantics::TypeId, String}, Macros::Value)?,
         file_path : FileId -> String?,
+        file : FileId?,
       ) : Macros::Value | Syntax::Node | Nil
         if idx = text.rindex("::")
           prefix = text[0, idx]
           name = text[idx + 2..]
           return nil if name.empty?
-          owner = prefix.empty? ? Semantics::DefMap::PROGRAM : def_map.lookup_path(prefix, scope_def)
+          owner = prefix.empty? ? Semantics::DefMap::PROGRAM : def_map.lookup_path(prefix, scope_def, file: file)
           return nil unless owner
-          resolve_constant_in(table, def_map, node_loader, owner, name, staged, file_path)
+          resolve_constant_in(table, def_map, node_loader, owner, name, staged, file_path, file: nil, include_private: false)
         else
           cur = scope_def.as(Semantics::TypeId?)
           while c = cur
-            if res = resolve_constant_in(table, def_map, node_loader, c, text, staged, file_path)
+            if res = resolve_constant_in(table, def_map, node_loader, c, text, staged, file_path, file: c == Semantics::DefMap::PROGRAM ? file : nil, include_private: true)
               return res
             end
             cur = def_map[c].namespace
@@ -426,8 +429,11 @@ module Opal
         name : String,
         staged : Hash({Semantics::TypeId, String}, Macros::Value)?,
         file_path : FileId -> String?,
+        *,
+        file : FileId? = nil,
+        include_private : Bool = true,
       ) : Macros::Value | Syntax::Node | Nil
-        declaring_owner, site = def_map.lookup_constant_site(owner, name) || return nil
+        declaring_owner, site = def_map.lookup_constant_site(owner, name, file: file, include_private: include_private) || return nil
         committed = def_map.constant_values[{declaring_owner, name}]?
         val_node = committed ? nil : node_loader.call(site).try { |n| constant_value_node(n) }
         stage_constant(declaring_owner, name, site, committed, val_node, table, def_map, node_loader, staged, file_path: file_path)

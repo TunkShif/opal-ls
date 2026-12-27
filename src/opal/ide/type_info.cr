@@ -23,7 +23,7 @@ module Opal::IDE
 
     private def alias_display(body : HIR::Body, inf : Types::InferResult) : AliasDisplay?
       return nil unless @aliases
-      AliasDisplay.new(body, inf, @typing, inf.ctx.ns)
+      AliasDisplay.new(body, inf, @typing, inf.ctx.ns, @state.id)
     end
 
     private def table : Types::TypeTable
@@ -46,7 +46,7 @@ module Opal::IDE
       full_name = hit[:full_name]
       owner_path = full_name.rpartition("::")[0]
       map = @typing.def_map
-      owner = owner_path.empty? ? Semantics::DefMap::PROGRAM : (map.lookup_path("::" + owner_path) || return nil)
+      owner = owner_path.empty? ? Semantics::DefMap::PROGRAM : map.owner_of(site)
       t = @typing.constant_type(site, owner)
       return nil if table.unknown?(t)
       md = String.build do |io|
@@ -727,7 +727,7 @@ class method: `self` is `" << owner << ".class`"
     end
 
     private def format_hint_type(raw : String, ns : Semantics::TypeId, kinds : InlayHintKinds) : String
-      shortened = kinds.shorten_types ? HintFormat.shorten(raw, @typing.def_map, ns) : raw
+      shortened = kinds.shorten_types ? HintFormat.shorten(raw, @typing.def_map, ns, file: @state.id) : raw
       HintFormat.cap(shortened, kinds.max_type_length)
     end
 

@@ -331,7 +331,7 @@ module Opal::IDE
             n.field(Syntax::Field::Forall).try { |f| free.concat(f.named_children.map(&.text)) }
             if recv = n.fields(Syntax::Field::ClassNode).find(&.named?)
               if recv.text != "self"
-                if resolved = @def_map.lookup_path(recv.text, ns)
+                if resolved = @def_map.lookup_path(recv.text, ns, file: state.id)
                   ns = resolved
                   info = @def_map[ns]
                   self_t = self_type(ns)
@@ -383,6 +383,7 @@ module Opal::IDE
         @owner_ns : Semantics::TypeId? = nil,
         @def_node : Syntax::Node? = nil,
         @bindings : Hash(String, Types::TyId)? = nil,
+        @file : FileId? = nil,
       )
       end
 
@@ -415,7 +416,7 @@ module Opal::IDE
       def resolve_path(text : String) : Macros::TypeRef | Macros::Value | Syntax::Node | Nil
         return nil if @typing.table[@scope].kind.unknown?
         MacroTypeRef.resolve(@typing.table, @typing.def_map, node_loader, text, @scope,
-          owner_ns: @owner_ns, bindings: @bindings, staged: @staged_constants, file_path: file_path_loader)
+          owner_ns: @owner_ns, bindings: @bindings, staged: @staged_constants, file_path: file_path_loader, file: @file)
       end
 
       private def type_ref(ty : Types::TyId) : Macros::TypeRef
@@ -464,7 +465,7 @@ module Opal::IDE
     private def run_expansion(site : Semantics::Site, call : Syntax::Node, file : FileId?, locals : Set(String), scope : Types::TyId) : Macros::Result
       node = macro_node(site) ||
              return Macros::Result.new(nil, Macros::Failure.new("macro def not found", nil, false))
-      host = MacroHost.new(self, locals, scope)
+      host = MacroHost.new(self, locals, scope, file: file)
       path = file.try { |f| VFS.path_for(@vfs.uri(f)) } || ""
       Macros::Expander.new(host).expand(node, call, path)
     end
@@ -493,7 +494,7 @@ module Opal::IDE
       key = {site.file.value.to_i32, site.item.object_id, rev, scope.value, bkey}
       @def_body_expansions.fetch(key) do
         @def_body_expansions.shift if @def_body_expansions.size >= MAX_DEF_BODY_EXPANSIONS
-        host = MacroHost.new(self, Set(String).new, scope, owner_ns: owner_ns, def_node: def_node, bindings: bindings)
+        host = MacroHost.new(self, Set(String).new, scope, owner_ns: owner_ns, def_node: def_node, bindings: bindings, file: site.file)
         path = VFS.path_for(@vfs.uri(site.file)) || ""
         res = Macros::Expander.new(host, step_limit: DEF_BODY_STEP_LIMIT, max_output: DEF_BODY_MAX_OUTPUT)
           .expand_def_body(def_node, path)

@@ -75,3 +75,24 @@ class VisibilityDemo
 end
 
 _ = {MemoryStore.new.save, VisibilityDemo.new.render_public}
+
+require "./private_peer"
+
+private class FileLocalHelper
+  def label : String
+    "app"
+  end
+end
+
+def exercise_file_private : String
+  helper = FileLocalHelper.new
+  # ^ hover:FileLocalHelper
+  #        ^ def:src/app.cr:81
+  tag = helper.label
+  # ^ hover:String
+  #            ^ def:src/app.cr:82
+  # scratch_priv
+  tag
+end
+
+_ = exercise_file_private

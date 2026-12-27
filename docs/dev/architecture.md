@@ -627,13 +627,17 @@ big tables via `truncated_value`.
 Not tied to a phase (phase-specific gaps are listed under each phase in
 the archived [roadmap](../archive/roadmap.md)):
 
-- Items: file-private types not scoped. `delegate` and `def_equals*` expand
+- Items: `delegate` and `def_equals*` expand
   through declaration macro expansion when stdlib macros are in scope (with
   `delegate`'s unemitted/yielding forwarding overload still aided by
   `fact_yields?` / compiler facts where needed). `@x = v` in def bodies and
   `def f(@x)` params become `Origin::Assigned` / `Origin::Param` ivar items
   (typed by `Infer.assigned_ivar_type`), so editing such a line rebuilds the
-  DefMap.
+  DefMap. Top-level file-private types (`private class/struct/module/enum/alias/lib`
+  at `PROGRAM`) live in `DefMap#@file_types[file]` (`TypeInfo#private_file`,
+  mirroring Crystal's `FileModule`) and stay isolated across files, while
+  namespace-private types/constants live on their enclosing owner with
+  unqualified-only visibility.
 - Inside method bodies being edited directly (`Typing#infer_body`), macro
   code is analysed only in plain `{% if/unless/elsif/else %}` branches (a
   branch with `{{ }}`, `{% for %}` or `{% %}` inside, `{% for %}`,

@@ -96,3 +96,38 @@ action = "edit_line"
 file = "src/app.cr"
 line = 72
 text = "    # scratch_vis"
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 94
+text = "  helper."
+
+[[steps]]
+action = "completion"
+name = "file-private receiver completion isolates same-named peer class"
+file = "src/app.cr"
+line = 94
+col = 9
+expect_includes = ["label"]
+expect_excludes = ["only_in_peer"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 94
+text = "  _ = FileLocal"
+
+[[steps]]
+action = "completion"
+name = "same-file completion includes file-private FileLocalHelper"
+file = "src/app.cr"
+line = 94
+col = 15
+expect_includes = ["FileLocalHelper"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 94
+text = "  # scratch_priv"

@@ -403,3 +403,51 @@ describe "calls in parameter defaults" do
     end
   end
 end
+
+describe "file-private references" do
+  # Regression coverage for #63.
+  it "keeps type and ivar references isolated per file for same-named file-private classes" do
+    files = {
+      "shard.yml"           => "name: demo\nversion: 0.1.0\n",
+      "spec/spec_helper.cr" => "",
+      "spec/a_spec.cr"      => <<-CR,
+        require "./spec_helper"
+
+        private class Example
+          @value : Int32 = 1
+
+          def get : Int32
+            @value
+          end
+        end
+
+        a = Example.new
+        CR
+      "spec/b_spec.cr" => <<-CR,
+        require "./spec_helper"
+
+        private class Example
+          @value : String = "b"
+
+          def get : String
+            @value
+          end
+        end
+
+        b = Example.new
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      c.open("spec/a_spec.cr")
+      c.open("spec/b_spec.cr")
+
+      # Type references for b_spec.cr's private Example never include a_spec.cr.
+      type_refs = refs(c, "spec/b_spec.cr", "b = Example.new", 4, decl: true)
+      type_refs.should eq ["b_spec.cr:3:14", "b_spec.cr:11:4"]
+
+      # Ivar references for b_spec.cr's @value never include a_spec.cr's @value.
+      ivar_refs = refs(c, "spec/b_spec.cr", "    @value", 4, decl: true)
+      ivar_refs.should eq ["b_spec.cr:4:2", "b_spec.cr:7:4"]
+    end
+  end
+end

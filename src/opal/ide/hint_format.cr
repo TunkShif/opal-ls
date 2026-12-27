@@ -205,13 +205,13 @@ module Opal::IDE
     # when `def_map.lookup_path_raw(candidate, scope)` still resolves to the
     # exact same type or alias without being shadowed by a constant or type
     # parameter in scope. Leaves unparseable text or top-level scopes unchanged.
-    def self.shorten(text : String, def_map : Semantics::DefMap, scope : Semantics::TypeId) : String
+    def self.shorten(text : String, def_map : Semantics::DefMap, scope : Semantics::TypeId, *, file : FileId? = nil) : String
       return text if scope == Semantics::DefMap::PROGRAM || !text.includes?("::")
       scope_name = def_map[scope].full_name
       return text if scope_name.empty?
       node = Parser.new(text).parse || return text
       scope_parts = scope_name.split("::")
-      render_shortened(node, def_map, scope, scope_parts)
+      render_shortened(node, def_map, scope, scope_parts, file)
     end
 
     private def self.render_shortened(
@@ -219,23 +219,24 @@ module Opal::IDE
       def_map : Semantics::DefMap,
       scope : Semantics::TypeId,
       scope_parts : Array(String),
+      file : FileId?,
     ) : String
       case node.kind
       in .leaf?
-        shorten_name(node.raw, def_map, scope, scope_parts)
+        shorten_name(node.raw, def_map, scope, scope_parts, file)
       in .nilable?
-        "#{render_shortened(node.inner, def_map, scope, scope_parts)}?"
+        "#{render_shortened(node.inner, def_map, scope, scope_parts, file)}?"
       in .metaclass?
-        "#{render_shortened(node.inner, def_map, scope, scope_parts)}.class"
+        "#{render_shortened(node.inner, def_map, scope, scope_parts, file)}.class"
       in .paren?
-        "(#{render_shortened(node.inner, def_map, scope, scope_parts)})"
+        "(#{render_shortened(node.inner, def_map, scope, scope_parts, file)})"
       in .union?
-        node.children.map { |c| render_shortened(c, def_map, scope, scope_parts) }.join(" | ")
+        node.children.map { |c| render_shortened(c, def_map, scope, scope_parts, file) }.join(" | ")
       in .field?
-        "#{node.name}: #{render_shortened(node.inner, def_map, scope, scope_parts)}"
+        "#{node.name}: #{render_shortened(node.inner, def_map, scope, scope_parts, file)}"
       in .call?
-        head = shorten_name(node.name, def_map, scope, scope_parts)
-        args = node.children.map { |c| render_shortened(c, def_map, scope, scope_parts) }.join(", ")
+        head = shorten_name(node.name, def_map, scope, scope_parts, file)
+        args = node.children.map { |c| render_shortened(c, def_map, scope, scope_parts, file) }.join(", ")
         "#{head}(#{args})"
       end
     end
@@ -245,6 +246,7 @@ module Opal::IDE
       def_map : Semantics::DefMap,
       scope : Semantics::TypeId,
       scope_parts : Array(String),
+      file : FileId?,
     ) : String
       return name if !name.includes?("::") || name.starts_with?("::")
       parts = name.split("::")
@@ -254,13 +256,18 @@ module Opal::IDE
         common += 1
       end
       return name if common == 0
-      target = def_map.lookup_path_raw("::" + name) || return name
+      scope_file = def_map.file_private_owner(scope)
+      target = if scope_file
+                 def_map.lookup_path_raw(name, Semantics::DefMap::PROGRAM, file: scope_file, include_private: true)
+               else
+                 def_map.lookup_path_raw("::" + name, include_private: true)
+               end || return name
       common.downto(1) do |k|
         head = parts[k]
         next if shadowed_by_type_param?(head, def_map, scope)
-        next if def_map.shadowing_constant_owner(head, scope)
+        next if def_map.shadowing_constant_owner(head, scope, file: file)
         candidate = parts[k..].join("::")
-        return candidate if def_map.lookup_path_raw(candidate, scope) == target
+        return candidate if def_map.lookup_path_raw(candidate, scope, file: file) == target
       end
       name
     end

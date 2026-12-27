@@ -510,7 +510,12 @@ module Opal::LSP
       target = references_finder.target_at(IDE::References::Context.new(state, bodies(state), typing(state)), off)
       return nil unless target.is_a?(IDE::PathTarget) && target.type?
       map = index.def_map_for(state.id)
-      id = map.lookup_path("::" + target.full_name) || return nil
+      priv_file = target.sites.first?.try { |s| map.file_private_owner(map.namespace_at(s.file, s.item.name_range.start)) }
+      id = if priv_file
+             map.lookup_path(target.full_name, Semantics::DefMap::PROGRAM, file: priv_file, include_private: true)
+           else
+             map.lookup_path("::" + target.full_name, include_private: true)
+           end || return nil
       [type_item_json(map, id, state.id)].compact
     end
 
@@ -518,7 +523,11 @@ module Opal::LSP
       data = params["item"]["data"]
       file = FileId.new(data["file"].as_i.to_u32)
       map = index.def_map_for(file)
-      id = map.lookup_path("::" + data["name"].as_s) || return [] of TypeHierarchyItem
+      id = if pf = data["private_file"]?.try(&.as_i?)
+             map.lookup_path(data["name"].as_s, Semantics::DefMap::PROGRAM, file: FileId.new(pf.to_u32), include_private: true)
+           else
+             map.lookup_path("::" + data["name"].as_s, include_private: true)
+           end || return [] of TypeHierarchyItem
       related = if is_super
                   (map.includes(id) + [map.superclass(id)].compact).uniq
                 else
@@ -548,7 +557,7 @@ module Opal::LSP
         uri: loc.uri,
         range: whole.range,
         selection_range: loc.range,
-        data: TypeHierarchyItemData.new(info.full_name, view_file.value),
+        data: TypeHierarchyItemData.new(info.full_name, view_file.value, map.file_private_owner(id).try(&.value)),
       )
     end
 

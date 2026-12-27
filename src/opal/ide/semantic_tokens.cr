@@ -172,7 +172,7 @@ module Opal::IDE
       map = @def_map
       unknown = path.split("::").last.matches?(/\A[A-Z][A-Z0-9_]+\z/) ? {TokenType::Variable, TokenModifier::Readonly} : {TokenType::Type, TokenModifier::None}
       return unknown unless map && ns
-      id = map.lookup_path(path, ns) || return unknown
+      id = map.lookup_path(path, ns, file: @state.id) || return unknown
       info = map[id]
       mods = TokenModifier::None
       if !info.sites.empty? && info.sites.all? { |s| stdlib_file?(s.file) }

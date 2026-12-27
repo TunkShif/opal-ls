@@ -915,4 +915,81 @@ describe "completion lookahead and named argument context" do
     with_items.should contain("other_public")
     with_items.should_not contain("other_secret")
   end
+
+  # Regression coverage for #63.
+  it "completes same-file file-private types and constants while isolating them across files" do
+    files = {
+      "shard.yml"           => "name: demo\nversion: 0.1.0\n",
+      "spec/spec_helper.cr" => "require \"./support\"\n",
+      "spec/support.cr"     => "private class HiddenOther; end\nprivate OTHER_CONST = 1\n",
+      "spec/a_spec.cr"      => <<-CR,
+        require "./spec_helper"
+
+        private class Example
+          def only_in_a : Int32
+            1
+          end
+
+          def shared : String
+            "a"
+          end
+        end
+        CR
+      "spec/b_spec.cr" => <<-CR,
+        require "./spec_helper"
+
+        private class Example
+          def shared : String
+            "b"
+          end
+        end
+
+        private class LocalHelper
+        end
+
+        private LOCAL_CONST = 2
+
+        module Outer
+          private class SecretInner; end
+          private SECRET_CONST = 3
+          class PublicInner; end
+
+          def check
+            x = Sec
+          end
+        end
+
+        ex = Example.new
+        ex.
+        y = Loc
+        z = ::Loc
+        w = Outer::Sec
+        c = LOC
+        o = Hid
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      c.open("spec/a_spec.cr")
+      c.open("spec/b_spec.cr")
+
+      # Dot-completion on b_spec.cr's file-private Example does not leak a_spec.cr's members.
+      ex_labels = c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "ex.\n", 3)).map(&.["label"].as_s)
+      ex_labels.should contain("shared")
+      ex_labels.should_not contain("only_in_a")
+
+      # Same-file private type and constant appear in unqualified completion.
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "y = Loc", 7)).map(&.["label"].as_s).should contain("LocalHelper")
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "c = LOC", 7)).map(&.["label"].as_s).should contain("LOCAL_CONST")
+
+      # Global `::` skips file-private types, and another file's private type stays hidden.
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "z = ::Loc", 9)).map(&.["label"].as_s).should_not contain("LocalHelper")
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "o = Hid", 7)).map(&.["label"].as_s).should_not contain("HiddenOther")
+
+      # Namespace-private items appear unqualified inside Outer, hidden via Outer::.
+      inner_labels = c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "x = Sec", 7)).map(&.["label"].as_s)
+      inner_labels.should contain("SecretInner")
+      qual_labels = c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "w = Outer::Sec", 14)).map(&.["label"].as_s)
+      qual_labels.should_not contain("SecretInner")
+    end
+  end
 end

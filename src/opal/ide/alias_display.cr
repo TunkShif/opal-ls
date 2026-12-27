@@ -29,7 +29,7 @@ module Opal::IDE
     @in_progress = Set(HIR::ExprId).new
     @binding_in_progress = Set(HIR::BindingId).new
 
-    def initialize(@body : HIR::Body, @inf : Types::InferResult, @typing : Typing, @ns : Semantics::TypeId)
+    def initialize(@body : HIR::Body, @inf : Types::InferResult, @typing : Typing, @ns : Semantics::TypeId, @file : FileId? = nil)
     end
 
     # One pass over the body: assigned values per local, the assignment
@@ -371,9 +371,9 @@ module Opal::IDE
       text.scan(NAME) do |m|
         path = m[0]
         next if tparams.includes?(path)
-        id = @typing.def_map.lookup_path_raw(path, ns) || next
+        id = @typing.def_map.lookup_path_raw(path, ns, file: @file) || next
         next unless @typing.def_map[id].kind.alias?
-        t = Types::TypeExprParser.parse(path, table, ns, tparams)
+        t = Types::TypeExprParser.parse(path, table, ns, tparams, file: @file)
         next if table.unknown?(t)
         tags[t] = path.lchop("::")
       end

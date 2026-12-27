@@ -396,7 +396,7 @@ module Opal::IDE
       map = def_map
       ns = map.namespace_at(@state.id, ann.start_byte)
       std = ->(f : FileId) { @index.stdlib_file?(f) }
-      full, args = AnnotationArgs.for_path(map, ns, name_node.text, std) || return nil
+      full, args = AnnotationArgs.for_path(map, ns, name_node.text, std, file: @state.id) || return nil
       if arg.kind.named_expr?
         key = arg.field(Syntax::Field::Name) || return nil
         return nil unless key.range.touches?(offset)
@@ -481,24 +481,35 @@ module Opal::IDE
       # Aliases are not followed: definition and hover of `Env` go to
       # `alias Env = ...`, and its references are the alias's (the target
       # is one more definition away).
-      if map.shadowing_constant_owner(prefix, ns).nil? && (id = map.lookup_path_raw(prefix, ns))
+      if map.shadowing_constant_owner(prefix, ns, file: @state.id).nil? && (id = map.lookup_path_raw(prefix, ns, file: @state.id))
         info = map[id]
         sites = info.declaration_sites
         sites = map[map.resolve_alias(id)].declaration_sites if sites.empty?
         return [{full_name: info.full_name, sites: sites, range: range}]
       end
       # Constant member: `Foo::BAR` or plain `BAR` in scope.
-      owner_path, _, name = prefix.rpartition("::")
-      owners = if owner_path.empty? && !prefix.starts_with?("::")
+      owner_path, sep, name = prefix.rpartition("::")
+      owners = if sep.empty?
                  scope_chain(ns)
+               elsif owner_path.empty?
+                 [Semantics::DefMap::PROGRAM]
                else
-                 [map.lookup_path(owner_path.empty? ? "::" : owner_path, ns) || Semantics::DefMap::PROGRAM].compact
+                 [map.lookup_path(owner_path, ns, file: @state.id)].compact
                end
       owners.each do |owner|
-        sites = map.lookup_member(owner, name).select(&.item.kind.constant?)
-        unless sites.empty?
-          # Through an ancestor (`include Outer`): name it by its declarer.
-          declarer = map.ancestors(owner).find { |a| map[a].members[name]?.try { |ms| ms.includes?(sites.first) } } || owner
+        const_file = sep.empty? && owner == Semantics::DefMap::PROGRAM ? @state.id : nil
+        if found = map.lookup_constant_site(owner, name, file: const_file, include_private: sep.empty?)
+          declarer, first_site = found
+          sites = map[declarer].members[name]?.try do |ms|
+            ms.select do |s|
+              next false unless s.item.kind.constant?
+              if declarer == Semantics::DefMap::PROGRAM
+                first_site.item.visibility.private? ? (s.item.visibility.private? && s.file == @state.id) : !s.item.visibility.private?
+              else
+                true
+              end
+            end
+          end || [first_site]
           full = map[declarer].full_name
           return [{full_name: full.empty? ? name : "#{full}::#{name}", sites: sites, range: range}]
         end
@@ -551,11 +562,13 @@ module Opal::IDE
       return nil unless resolve_path_at(offset).empty?
       prefix, range, ns = path_segment_at(offset) || return nil
       map = def_map
-      owner_path, _, name = prefix.rpartition("::")
-      owners = if owner_path.empty? && !prefix.starts_with?("::")
+      owner_path, sep, name = prefix.rpartition("::")
+      owners = if sep.empty?
                  scope_chain(ns)
+               elsif owner_path.empty?
+                 [Semantics::DefMap::PROGRAM]
                else
-                 [map.lookup_path(owner_path.empty? ? "::" : owner_path, ns)].compact
+                 [map.lookup_path(owner_path, ns, file: @state.id)].compact
                end
       owners.each do |o|
         if entry = Types::CompilerConstants.find(map[o].full_name, name)
