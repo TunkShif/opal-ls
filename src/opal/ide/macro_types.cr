@@ -473,7 +473,7 @@ module Opal
         return false unless t.args.size == params.size
         t.args.zip(params).all? do |a, p|
           at = @table[a]
-          at.kind.type_param? && at.param == p
+          at.kind.type_param? && at.def_id == id && at.def_scope == 0_u64 && at.param == p
         end
       end
 

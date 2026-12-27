@@ -106,8 +106,8 @@ module Opal::Types
     end
 
     @aliases = {} of Semantics::TypeId => TyId
-    @generic_bindings_cache = {} of {Semantics::TypeId, Array(TyId)} => {Hash(TyId, TyId), Hash(Semantics::TypeId, Hash(TyId, TyId))}
-    @class_generic_bindings_cache = {} of {Semantics::TypeId, Array(TyId)} => {Hash(TyId, TyId), Hash(Semantics::TypeId, Hash(TyId, TyId))}
+    @generic_bindings_cache = {} of {Semantics::TypeId, Array(TyId)} => {Hash(TyId, TyId), Hash(Semantics::TypeId, Array(TyId))}
+    @class_generic_bindings_cache = {} of {Semantics::TypeId, Array(TyId)} => Hash(Semantics::TypeId, Array(TyId))
 
     # Expansion of an alias, computed once; while computing (recursive
     # aliases) the alias stays a nominal type.
@@ -336,38 +336,41 @@ module Opal::Types
       cached_generic_bindings(def_id, args)[0]
     end
 
-    # Generic bindings specific to *ancestor* as inherited by *def_id*(*args*).
-    # Preserves ancestor-specific bindings even when a type parameter name is
-    # shadowed (e.g. `class Outer(T); include Parent(Array(T))`).
+    # Generic bindings specific to *ancestor* as inherited by *def_id*(*args*),
+    # scoped strictly to *ancestor*'s own hierarchy (never leaking child or
+    # sibling mixin bindings into *ancestor*).
     def generic_bindings_for(def_id : Semantics::TypeId, args : Array(TyId), ancestor : Semantics::TypeId) : Hash(TyId, TyId)
-      flat, by_anc = cached_generic_bindings(def_id, args)
-      anc = by_anc[ancestor]? || return flat
-      return flat if anc.all? { |k, v| flat[k]? == v }
-      flat.merge(anc)
+      return cached_generic_bindings(def_id, args)[0] if ancestor == def_id
+      _, anc_args = cached_generic_bindings(def_id, args)
+      if a_args = anc_args[ancestor]?
+        return cached_generic_bindings(ancestor, a_args)[0]
+      end
+      Subst::EMPTY
     end
 
     # Generic bindings specific to *ancestor* for metaclass dispatch on
     # *def_id*(*args*), walking `superclass_chain` and `extend_refs` (plus
     # each extended module's `include_refs`) without polluting instance bindings.
     def class_generic_bindings_for(def_id : Semantics::TypeId, args : Array(TyId), ancestor : Semantics::TypeId) : Hash(TyId, TyId)
-      flat, by_anc = cached_class_generic_bindings(def_id, args)
-      anc = by_anc[ancestor]? || return flat
-      return flat if anc.all? { |k, v| flat[k]? == v }
-      flat.merge(anc)
+      anc_args = cached_class_generic_bindings(def_id, args)
+      if a_args = anc_args[ancestor]?
+        return cached_generic_bindings(ancestor, a_args)[0]
+      end
+      Subst::EMPTY
     end
 
     private def cached_class_generic_bindings(
       def_id : Semantics::TypeId,
       args : Array(TyId),
-    ) : {Hash(TyId, TyId), Hash(Semantics::TypeId, Hash(TyId, TyId))}
+    ) : Hash(Semantics::TypeId, Array(TyId))
       key = {def_id, args}
       if cached = @class_generic_bindings_cache[key]?
         return cached
       end
-      flat, by_anc = cached_generic_bindings(def_id, args)
-      ext_flat = flat.dup
-      ext_by_anc = by_anc.dup
+      _, base_anc_args = cached_generic_bindings(def_id, args)
+      ext_anc_args = {} of Semantics::TypeId => Array(TyId)
       visited = Set(Semantics::TypeId).new
+      dummy_flat = {} of TyId => TyId
       instantiated_chain(def_id, args).each do |(tid, targs)|
         info = @def_map[tid]
         local = {} of TyId => TyId
@@ -385,29 +388,34 @@ module Opal::Types
                    elsif text.includes?('(')
                      resolve_generic_ref(text, tid, ns, scope, local, self_type: self_t, file: site.file)
                    elsif resolved
-                     {resolved, [] of TyId}
+                     {resolved, EMPTY_ARGS}
                    else
                      resolve_generic_ref(text, tid, ns, scope, local, self_type: self_t, file: site.file)
                    end
-          walk_generic_bindings(parent[0], parent[1], visited, ext_flat, ext_by_anc) if parent
+          walk_generic_bindings(parent[0], parent[1], visited, dummy_flat, ext_anc_args) if parent
         end
       end
-      @class_generic_bindings_cache[key] = {ext_flat, ext_by_anc}
+      # Extended modules take precedence over instance-side entries when a
+      # module is both included and extended with different type args;
+      # superclass chain entries remain available for `def self.x` methods.
+      result = base_anc_args.dup
+      ext_anc_args.each { |k, v| result[k] = v }
+      @class_generic_bindings_cache[key] = result
     end
 
     private def cached_generic_bindings(
       def_id : Semantics::TypeId,
       args : Array(TyId),
-    ) : {Hash(TyId, TyId), Hash(Semantics::TypeId, Hash(TyId, TyId))}
+    ) : {Hash(TyId, TyId), Hash(Semantics::TypeId, Array(TyId))}
       key = {def_id, args}
       if cached = @generic_bindings_cache[key]?
         return cached
       end
       flat = {} of TyId => TyId
-      by_anc = {} of Semantics::TypeId => Hash(TyId, TyId)
+      anc_args = {} of Semantics::TypeId => Array(TyId)
       visited = Set(Semantics::TypeId).new
-      walk_generic_bindings(def_id, args, visited, flat, by_anc)
-      @generic_bindings_cache[key] = {flat, by_anc}
+      walk_generic_bindings(def_id, args, visited, flat, anc_args)
+      @generic_bindings_cache[key] = {flat, anc_args}
     end
 
     private def walk_generic_bindings(
@@ -415,9 +423,10 @@ module Opal::Types
       cur_args : Array(TyId),
       visited : Set(Semantics::TypeId),
       flat : Hash(TyId, TyId),
-      by_anc : Hash(Semantics::TypeId, Hash(TyId, TyId)),
+      anc_args : Hash(Semantics::TypeId, Array(TyId)),
     ) : Nil
       return unless visited.add?(cur_id)
+      anc_args[cur_id] = cur_args
       info = @def_map[cur_id]
       local = {} of TyId => TyId
       scope = {} of String => TyId
@@ -428,17 +437,16 @@ module Opal::Types
         local[tp] = val
         flat[tp] = val unless flat.has_key?(tp)
       end
-      by_anc[cur_id] = local unless local.empty?
 
       ns = info.namespace || Semantics::DefMap::PROGRAM
-      info.include_refs.each do |(text, site)|
+      info.include_refs.reverse_each do |(text, site)|
         if parent = resolve_generic_ref(text, cur_id, ns, scope, local, file: site.file)
-          walk_generic_bindings(parent[0], parent[1], visited, flat, by_anc)
+          walk_generic_bindings(parent[0], parent[1], visited, flat, anc_args)
         end
       end
       info.superclass_refs.each do |(text, site)|
         if parent = resolve_generic_ref(text, ns, ns, scope, local, file: site.file)
-          walk_generic_bindings(parent[0], parent[1], visited, flat, by_anc)
+          walk_generic_bindings(parent[0], parent[1], visited, flat, anc_args)
         end
       end
     end
