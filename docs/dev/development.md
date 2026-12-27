@@ -51,7 +51,14 @@ Every change starts from a [GitHub issue](https://github.com/TunkShif/opal-ls/is
    `enhancement` for features, or `question` for design decisions —
    those must be settled in the issue before implementing.
 2. **Before code:** measure or probe what is involved, then post the
-   plan (the steps) as a comment on the issue.
+   plan (the steps) as a comment on the issue. For bug fixes and
+   Crystal semantic conformance work, do **not** stop at a point-patch
+   for the reported snippet: inspect the installed Crystal compiler
+   (`crystal env CRYSTAL_PATH` → `compiler/crystal/semantic/`) and run
+   the two-level zoom-out check (intra-construct matrix + sibling
+   constructs in the same language family, e.g. `#63` `private` →
+   `#92` `protected`, `#50` type-parameter scoping). Full runbook:
+   [investigate-issue](../../.agents/skills/investigate-issue/SKILL.md).
 3. **Each step is one commit.** Use conventional commits: a short subject,
    and a body that says *why* (e.g. `feat(lsp): async compiler
    diagnostics`). Reference the issue in the body (`Refs #N`; the
@@ -59,11 +66,12 @@ Every change starts from a [GitHub issue](https://github.com/TunkShif/opal-ls/is
    `make format-check` passes on every commit
    ([Formatting](#formatting)).
 4. **Verify end to end** before closing: `make spec`, `make lsp-check`,
-   and `make nvim-check`. Add a new assertion case under
-   `tools/lsp_suite/` for user-visible LSP semantics/features (or under
-   `tools/nvim/` only when the behaviour depends on real Neovim client
-   APIs such as completion/snippet insertion, `apply_workspace_edit`,
-   insert-mode autotrigger, or `LspProgress`).
+   and `make nvim-check`. Add tests in the layers that fit the change
+   ([Tests](#tests)) so the full semantic matrix for the fixed category
+   is covered—not every change needs new cases in all layers, and
+   `tools/nvim/` is reserved for real Neovim client APIs (completion/
+   snippet insertion, `apply_workspace_edit`, insert-mode autotrigger,
+   or `LspProgress`).
 5. **Bump the version** with the change that needs it
    ([Versions](#versions)).
 6. **After the change:** update `docs/features.md` and the README
@@ -125,81 +133,33 @@ Where to put a new test (three complementary layers):
 
 Avoid adding pure JSON-RPC `request_sync` hover/definition/completion checks to `tools/nvim/`; put those in `tools/lsp_suite/` so they run faster without Neovim debounce overhead and work across all Crystal LSP profiles.
 
+Pick the layers that fit the change (do not force every fix into every suite), and cover the complete Crystal semantic matrix across the chosen layers. Full layer-selection, spec-authoring, and compiling `lsp_suite` fixture rules live in [add-tests](../../.agents/skills/add-tests/SKILL.md).
+
 Layout:
 
 - **Unit specs** mirror `src/opal/`: `src/opal/ide/block_form.cr`
   is tested in `spec/ide/block_form_spec.cr`.
 - **Feature specs** in `spec/features/` drive the server end to end
-  through `FeatureClient` (`spec/support/feature_client.cr`): a temp
-  project and a scripted JSON-RPC session, usually with the fake stdlib
-  from `spec/support/prelude.cr` (`PRELUDE` / `PRELUDE_FILES`). One file
-  per editor feature (`hover_spec.cr`, `completion_spec.cr`,
-  `definition_spec.cr`, `references_spec.cr`, `inlay_hints_spec.cr`, …),
-  plus topic files where one fixture is tested across several features
-  (`annotations_spec.cr`, `c_bindings_spec.cr`, `type_params_spec.cr`,
-  `aliases_spec.cr`, `grammar_fixes_spec.cr`) and server-level ones
-  (`cache_spec.cr`, `multi_root_spec.cr`, `jobs_spec.cr`,
-  `compiler_spec.cr`, `compiler_facts_spec.cr`).
-- **Shared code** lives in `spec/support/`: `FeatureClient` requests
-  (`hover`, `locations`, `completion_items`, `pos`, `split_cursor` for a
-  `‸` cursor marker), and `fixtures.cr` for fixtures and helpers that more
-  than one feature file uses.
-
-Adding a spec:
-
-- Put it in the file of the feature it checks; a hover test goes to
-  `hover_spec.cr` whatever issue or fix added it. Make a new
-  topic file only when one fixture is tested through several features.
-- `describe` names the feature or behaviour, `it` says what the user
-  sees ("hovers ivars, cvars, and def headers"). No issue or plan codes
-  in names, file names or describes; a comment can point to the issue
-  (`#N`), or to `docs/archive/roadmap.md` for historical phase work.
-- Assert what an editor shows (labels, ranges, hover text, edits), not
-  internals that repeat the code. A regression spec fails before the
-  fix; check that once.
-- Top-level constants and helpers in a spec file are `private`: every
-  spec file is compiled into one program. A fixture or helper needed by
-  two files goes to `spec/support/` and is not `private`. Use the
-  `FeatureClient` requests before writing a new wrapper; keep a wrapper
-  only for a file's own output format.
-- Each file runs alone: `crystal spec spec/features/hover_spec.cr`
-  (with the Makefile's environment). Require `../support/feature_client`,
-  `../support/prelude` and, if used, `../support/fixtures`.
-- Use the fake prelude. Use the real stdlib (`real_stdlib: true`) or the
-  real compiler (`compiler: {enabled: true, ...}`) only when the fake
-  one can't show the behaviour, and say why in a comment.
-- Tag an example `slow` (`it "...", tags: "slow" do`) when it takes
-  more than ~0.5 s: it runs `crystal`, indexes the real stdlib, or waits
-  on timers. `make spec-fast` skips them; `make spec` runs everything.
-  Find slow ones with `crystal spec --profile`.
-
-Property tests cover incremental reparse vs fresh parse (600 random
-edits) and LineIndex round-trips.
+  through `FeatureClient` (`spec/support/feature_client.cr`) using the
+  fake stdlib from `spec/support/prelude.cr` (`PRELUDE` / `PRELUDE_FILES`):
+  one file per editor feature (`hover_spec.cr`, `completion_spec.cr`,
+  `definition_spec.cr`, `references_spec.cr`, …), topic files where one
+  fixture spans several features (`annotations_spec.cr`,
+  `c_bindings_spec.cr`, `type_params_spec.cr`, `aliases_spec.cr`, …),
+  and server-level specs (`cache_spec.cr`, `multi_root_spec.cr`,
+  `jobs_spec.cr`, `compiler_spec.cr`, `compiler_facts_spec.cr`).
+- **Shared helpers** live in `spec/support/` (`FeatureClient`,
+  `fixtures.cr`). Property tests cover incremental reparse vs fresh
+  parse (600 random edits) and `LineIndex` round-trips.
 
 ## Tools
 
-See [tools/README.md](../../tools/README.md): analysis probes (`make probes`),
-multi-server Python stdio LSP suite (`make lsp-check`), headless Neovim
-real-editor E2E checks (`make nvim-check`), an LSP timing script, and a
-type-regression diff.
-
-**Language parity:** `make bin/probes/type_marks && tools/probes/book_diff.py`
-compares opal with the compiler on the book fixtures; it prints
-nothing but per-file counts when there is no mismatch. Run it next to the
-regression diff below when changing inference.
-
-**Inference regression workflow** (it caught most bugs). Build
-`types_dump` at the old commit in a separate `git worktree`, never with
-`git checkout REV -- src`. Dump the repo and the stdlib before and after
-the change, then run `tools/probes/types_diff.py`. A local that goes from known
-to unknown is a regression.
-
-**Large-project checks** (Phase 10): `tools/bench/external.sh` once, then
-`python3 tools/bench/soak.py` (prints `EXIT ok/FAIL` per criterion) and
-`python3 tools/bench/sweep.py` (exit 1 on internal errors or timeouts). Run them
-after changes to views, jobs, the reference search, or caches, and
-`python3 tools/bench/warm.py` (Phase 11 criteria) after changes to the cache,
-indexing, or warm-up.
+See [tools/README.md](../../tools/README.md) for the full probe and
+benchmark catalog, and
+[probes-and-bench](../../.agents/skills/probes-and-bench/SKILL.md) for
+the worktree `types_diff.py` inference regression workflow,
+`book_diff.py` / `make macro-parity` parity checks, and Marten
+`soak.py` / `sweep.py` / `warm.py` runs.
 
 ## Ad-hoc scripts
 
