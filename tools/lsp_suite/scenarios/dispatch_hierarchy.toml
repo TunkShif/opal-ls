@@ -84,10 +84,24 @@ text = "    self.render_"
 
 [[steps]]
 action = "completion"
-name = "explicit self. completion excludes private render_secret"
+name = "explicit self. completion includes private render_secret"
 file = "src/app.cr"
 line = 72
 col = 16
+expect_includes = ["render_public", "render_secret"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 72
+text = "    VisibilityDemo.new.render_"
+
+[[steps]]
+action = "completion"
+name = "non-self receiver completion excludes private render_secret"
+file = "src/app.cr"
+line = 72
+col = 30
 expect_includes = ["render_public"]
 expect_excludes = ["render_secret"]
 

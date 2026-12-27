@@ -1,0 +1,417 @@
+name = "private_visibility"
+fixture = "conformance_semantics/private_visibility"
+entry_file = "src/app.cr"
+tags = ["portable", "conformance", "semantics"]
+
+[[steps]]
+action = "open"
+file = "src/peer.cr"
+
+[[steps]]
+action = "annotated"
+file = "src/app.cr"
+
+# --- File-private references stay isolated from src/peer.cr ---
+
+[[steps]]
+action = "references"
+name = "file-private SameName refs stay in src/app.cr"
+file = "src/app.cr"
+line = 3
+needle = "SameName"
+expect_exact_entries = ["src/app.cr:3", "src/app.cr:9", "src/app.cr:128"]
+
+[[steps]]
+action = "references"
+name = "file-private SHARED_CONST refs stay in src/app.cr"
+file = "src/app.cr"
+line = 15
+needle = "SHARED_CONST"
+expect_exact_entries = ["src/app.cr:15", "src/app.cr:136"]
+
+[[steps]]
+action = "references"
+name = "file-private dup_top_fn refs stay in src/app.cr"
+file = "src/app.cr"
+line = 18
+needle = "dup_top_fn"
+expect_exact_entries = ["src/app.cr:18", "src/app.cr:142"]
+
+[[steps]]
+action = "references"
+name = "namespace-private SecretRecord refs match owner and includer"
+file = "src/app.cr"
+line = 89
+needle = "SecretRecord"
+expect_exact_entries = ["src/app.cr:89", "src/app.cr:101", "src/app.cr:116"]
+
+[[steps]]
+action = "references"
+name = "namespace-private SECRET_KEY refs match owner and includer"
+file = "src/app.cr"
+line = 95
+needle = "SECRET_KEY"
+expect_exact_entries = ["src/app.cr:95", "src/app.cr:104", "src/app.cr:119"]
+
+# --- Top-level file-private completion (types, constants, defs, macros) ---
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 157
+text = "  helper."
+
+[[steps]]
+action = "completion"
+name = "file-private SameName receiver isolates peer members"
+file = "src/app.cr"
+line = 157
+col = 9
+expect_includes = ["tag"]
+expect_excludes = ["only_in_peer"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 157
+text = "  _ = Local"
+
+[[steps]]
+action = "completion"
+name = "same-file completion includes file-private LocalPoint"
+file = "src/app.cr"
+line = 157
+col = 11
+expect_includes = ["LocalPoint"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 157
+text = "  _ = Peer"
+
+[[steps]]
+action = "completion"
+name = "other file private class PeerOnly is hidden"
+file = "src/app.cr"
+line = 157
+col = 10
+expect_excludes = ["PeerOnly"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 157
+text = "  _ = ::Same"
+
+[[steps]]
+action = "completion"
+name = "global :: skips file-private SameName"
+file = "src/app.cr"
+line = 157
+col = 12
+expect_excludes = ["SameName"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 157
+text = "  _ = LOCAL_"
+
+[[steps]]
+action = "completion"
+name = "same-file completion includes file-private LOCAL_CONST"
+file = "src/app.cr"
+line = 157
+col = 12
+expect_includes = ["LOCAL_CONST"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 157
+text = "  _ = PEER_"
+
+[[steps]]
+action = "completion"
+name = "other file private constant PEER_CONST is hidden"
+file = "src/app.cr"
+line = 157
+col = 11
+expect_excludes = ["PEER_CONST"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 157
+text = "  _ = ::LOCAL_"
+
+[[steps]]
+action = "completion"
+name = "global :: skips file-private LOCAL_CONST"
+file = "src/app.cr"
+line = 157
+col = 14
+expect_excludes = ["LOCAL_CONST"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 157
+text = "  _ = local_top_"
+
+[[steps]]
+action = "completion"
+name = "same-file completion includes file-private def and macro"
+file = "src/app.cr"
+line = 157
+col = 16
+expect_includes = ["local_top_fn", "local_top_mac"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 157
+text = "  _ = peer_top_"
+
+[[steps]]
+action = "completion"
+name = "other file private def and macro are hidden"
+file = "src/app.cr"
+line = 157
+col = 15
+expect_excludes = ["peer_top_fn", "peer_top_mac"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 157
+text = "  # scratch_top"
+
+# --- Namespace private def / new / macro completion (bare vs self. vs non-self) ---
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 71
+text = "    secret_"
+
+[[steps]]
+action = "completion"
+name = "bare instance completion includes private def and private macro"
+file = "src/app.cr"
+line = 71
+col = 11
+expect_includes = ["secret_work", "secret_mac"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 71
+text = "    self.secret_"
+
+[[steps]]
+action = "completion"
+name = "self. instance completion includes private def and excludes private macro"
+file = "src/app.cr"
+line = 71
+col = 16
+expect_includes = ["secret_work"]
+expect_excludes = ["secret_mac"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 71
+text = "    other.secret_"
+
+[[steps]]
+action = "completion"
+name = "non-self instance receiver hides private def and macro"
+file = "src/app.cr"
+line = 71
+col = 17
+expect_excludes = ["secret_work", "secret_mac"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 71
+text = "    # scratch_inst"
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 60
+text = "    self.secret_"
+
+[[steps]]
+action = "completion"
+name = "self. class completion includes private class def and excludes private macro"
+file = "src/app.cr"
+line = 60
+col = 16
+expect_includes = ["secret_class_work"]
+expect_excludes = ["secret_mac"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 60
+text = "    self.ne"
+
+[[steps]]
+action = "completion"
+name = "self. class completion includes private new"
+file = "src/app.cr"
+line = 60
+col = 11
+expect_includes = ["new"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 60
+text = "    Service.secret_"
+
+[[steps]]
+action = "completion"
+name = "explicit type receiver Service. hides private class def and macro"
+file = "src/app.cr"
+line = 60
+col = 19
+expect_excludes = ["secret_class_work", "secret_mac"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 60
+text = "    Service.ne"
+
+[[steps]]
+action = "completion"
+name = "explicit type receiver Service. hides private new"
+file = "src/app.cr"
+line = 60
+col = 14
+expect_excludes = ["new"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 60
+text = "    # scratch_class"
+
+# --- Namespace private types & constants (unqualified vs qualified Vault::) ---
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 107
+text = "    _ = Secret"
+
+[[steps]]
+action = "completion"
+name = "unqualified completion inside Vault includes private SecretRecord"
+file = "src/app.cr"
+line = 107
+col = 14
+expect_includes = ["SecretRecord"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 107
+text = "    _ = SECRET_"
+
+[[steps]]
+action = "completion"
+name = "unqualified completion inside Vault includes private SECRET_KEY"
+file = "src/app.cr"
+line = 107
+col = 15
+expect_includes = ["SECRET_KEY"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 107
+text = "    _ = Vault::"
+
+[[steps]]
+action = "completion"
+name = "qualified Vault:: completion hides private type and constant even inside Vault"
+file = "src/app.cr"
+line = 107
+col = 15
+expect_includes = ["PublicRecord"]
+expect_excludes = ["SecretRecord", "SECRET_KEY"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 107
+text = "    _ = Vault::SecretRecord"
+
+[[steps]]
+action = "definition"
+name = "qualified Vault::SecretRecord does not resolve even inside Vault"
+file = "src/app.cr"
+line = 107
+col = 18
+expect_count = 0
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 107
+text = "    _ = Vault::SECRET_KEY"
+
+[[steps]]
+action = "definition"
+name = "qualified Vault::SECRET_KEY does not resolve even inside Vault"
+file = "src/app.cr"
+line = 107
+col = 18
+expect_count = 0
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 107
+text = "    # scratch_vault"
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 122
+text = "    _ = Secret"
+
+[[steps]]
+action = "completion"
+name = "unqualified completion inside VaultClient includer includes private SecretRecord"
+file = "src/app.cr"
+line = 122
+col = 14
+expect_includes = ["SecretRecord"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 122
+text = "    _ = Vault::"
+
+[[steps]]
+action = "completion"
+name = "qualified Vault:: completion inside VaultClient hides private members"
+file = "src/app.cr"
+line = 122
+col = 15
+expect_includes = ["PublicRecord"]
+expect_excludes = ["SecretRecord", "SECRET_KEY"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 122
+text = "    # scratch_client"
