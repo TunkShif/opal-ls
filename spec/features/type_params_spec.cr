@@ -470,4 +470,198 @@ describe "phantom generic units, metatype overloads, and forall block results" d
       c.hover!("src/a.cr", "val = mapped.unwrap_or").should contain("val : String")
     end
   end
+
+  # Regression coverage for #50.
+  it "keeps generic type parameters, forall vars, mixin bindings, and splat restrictions isolated across hover, definition, and completion" do
+    files = {
+      "shard.yml" => "name: demo\ntargets:\n  demo:\n    main: src/a.cr\n",
+      "src/a.cr"  => <<-CR,
+        module ItemMixin(T)
+          def first_item : T
+            raise ""
+          end
+        end
+
+        class Container(K, V)
+          include ItemMixin({K, V})
+          @val : V? = nil
+
+          def unwrap : V?
+            @val
+          end
+
+          def fetch_or(default)
+            unwrap || default
+          end
+
+          def each_val(&)
+            if v = unwrap
+              yield v
+            end
+          end
+
+          def tap_val(&)
+            yield if @val
+          end
+        end
+
+        class Item
+          def item_tag : String
+            "item"
+          end
+        end
+
+        class Factory(T)
+          def make
+            T.new
+          end
+        end
+
+        module BaseMixin
+          def missing_u : U
+            raise ""
+          end
+        end
+
+        module Sibling(U)
+        end
+
+        module Dual(T)
+          def dual_val : T
+            raise ""
+          end
+        end
+
+        class Child
+          include BaseMixin
+          include Sibling(Int32)
+          extend BaseMixin
+          extend Sibling(Int32)
+          include Dual(Int32)
+          extend Dual(String)
+        end
+
+        class GenericBase(T)
+          @x : T
+
+          def initialize(@x : T)
+          end
+
+          def value : T
+            @x
+          end
+        end
+
+        class GenericSub(U) < GenericBase(U)
+        end
+
+        def inner_wrap(y : T) forall T
+          [] of T
+        end
+
+        def outer_wrap(x : T) forall T
+          inner_wrap(x)
+        end
+
+        def rec_id(x : T) : T forall T
+          if true
+            x
+          else
+            rec_id(x)
+          end
+        end
+
+        class ParserCtx
+          def read_alias(type : T.class, &) forall T
+            v = uninitialized T
+            yield v
+          end
+        end
+
+        class GroupBox(T)
+          def in_groups(filled_up_with : U = nil, &) forall U
+            arr = [] of T | U
+            yield arr
+          end
+        end
+
+        def pair_only(*args : *Tuple(String, Int32)) : Tuple(String, Int32)
+          args
+        end
+
+        def pair_only(*args : *Tuple(Int32, Int32)) : Symbol
+          :ints
+        end
+
+        class Holder(T, U)
+          @box = Container(String, T).new
+          @item_factory = Factory(Item).new
+          @ctx = ParserCtx.new
+          @groups = GroupBox(T).new
+
+          def run(fill : U)
+            fetched = @box.fetch_or(nil)
+            first = @box.first_item
+            @box.each_val do |elem|
+              copied = elem
+            end
+            tapped = @box.tap_val { self }
+            made = @item_factory.make
+            made.item_
+            leaked_inst = Child.new.missing_u
+            leaked_cls = Child.missing_u
+            inst_dual = Child.new.dual_val
+            cls_dual = Child.dual_val
+            sub = GenericSub.new("hi")
+            sub_val = sub.value
+            wrapped = outer_wrap(42)
+            rec = rec_id(42)
+            @ctx.read_alias(Holder(T, U)) do |alias_obj|
+              a = alias_obj
+            end
+            @groups.in_groups(fill) do |grp|
+              g = grp
+            end
+            p1 = pair_only("x", 1)
+            p2 = pair_only(1, 2)
+            {fetched, first, tapped, made, leaked_inst, leaked_cls, inst_dual, cls_dual, sub, sub_val, wrapped, rec, p1, p2}
+          end
+        end
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      c.open("src/a.cr")
+
+      # Caller T isolation across delegating summaries, ItemMixin, yield, block self, and T.new.
+      c.hover!("src/a.cr", "fetched = @box").should contain("fetched : T?\n")
+      c.hover!("src/a.cr", "first = @box").should contain("first : Tuple(String, T)\n")
+      c.hover!("src/a.cr", "copied = elem").should contain("copied : T\n")
+      c.hover!("src/a.cr", "tapped = @box").should contain("tapped : Holder(T, U)?\n")
+      c.hover!("src/a.cr", "made = @item_factory").should contain("made : Item\n")
+      c.completion_items("src/a.cr", c.pos("src/a.cr", "made.item_", 10))
+        .map(&.["label"].as_s).should contain("item_tag")
+
+      # Sibling-mixin non-leakage (instance & class) and dual include/extend separation.
+      c.hover!("src/a.cr", "leaked_inst = Child").should_not contain("Int32")
+      c.hover!("src/a.cr", "leaked_cls = Child").should_not contain("Int32")
+      c.hover!("src/a.cr", "inst_dual = Child").should contain("inst_dual : Int32\n")
+      c.hover!("src/a.cr", "cls_dual = Child").should contain("cls_dual : String\n")
+
+      # Inherited GenericSub#initialize unification (hover + definition) and nested/recursive forall T.
+      c.hover!("src/a.cr", "sub = GenericSub").should contain("sub : GenericSub(String)\n")
+      c.hover!("src/a.cr", "sub_val = sub").should contain("sub_val : String\n")
+      c.locations("textDocument/definition", "src/a.cr", "GenericSub.new", 11)
+        .map(&.line).should eq [69]
+      c.hover!("src/a.cr", "wrapped = outer_wrap").should contain("wrapped : Array(Int32)\n")
+      c.hover!("src/a.cr", "rec = rec_id").should contain("rec : Int32\n")
+
+      # Argument-bound forall vars in yield summaries.
+      c.hover!("src/a.cr", "a = alias_obj").should contain("a : Holder(T, U)\n")
+      c.hover!("src/a.cr", "g = grp").should contain("g : Array(T | U)\n")
+
+      # Splat tuple type restriction overload selection.
+      c.hover!("src/a.cr", "p1 = pair_only").should contain("p1 : Tuple(String, Int32)\n")
+      c.hover!("src/a.cr", "p2 = pair_only").should contain("p2 : Symbol\n")
+    end
+  end
 end

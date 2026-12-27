@@ -130,6 +130,9 @@ class StringKeyCache(T)
 end
 
 module ItemMixin(T)
+  def first_item : T
+    raise ""
+  end
 end
 
 class WrappedContainer(K, V)
@@ -155,12 +158,21 @@ class WrappedContainer(K, V)
   end
 end
 
+class ItemFactory(T)
+  def make
+    T.new
+  end
+end
+
 class WrappedHolder(T)
   @box = WrappedContainer(String, T).new
+  @factory = ItemFactory(ActionUser).new
 
   def exercise
     fetched = @box.fetch_or(nil)
     # ^ hover:T?
+    first_pair = @box.first_item
+    # ^ hover:"Tuple(String, T)"
     @box.each_val do |item|
       #               ^ hover:T
       copied = item
@@ -169,8 +181,157 @@ class WrappedHolder(T)
     end
     tapped = @box.tap_val { self }
     # ^ hover:WrappedHolder(T)?
-    {fetched, tapped}
+    made = @factory.make
+    # ^ hover:ActionUser
+    {fetched, first_pair, tapped, made}
   end
 end
 
-_ = {StringKeyCache(Int32).new, WrappedHolder(Int32).new}
+module BaseMixin
+  def missing_u : U
+    raise ""
+  end
+end
+
+module SiblingMixin(U)
+end
+
+module DualMixin(T)
+  def dual_val : T
+    raise ""
+  end
+end
+
+class DualChild
+  include BaseMixin
+  include SiblingMixin(Int32)
+  extend BaseMixin
+  extend SiblingMixin(Int32)
+  include DualMixin(Int32)
+  extend DualMixin(String)
+end
+
+def check_sibling_isolation
+  leaked_inst = DualChild.new.missing_u
+  leaked_cls = DualChild.missing_u
+  inst_dual = DualChild.new.dual_val
+  # ^ hover:Int32
+  cls_dual = DualChild.dual_val
+  # ^ hover:String
+  {leaked_inst, leaked_cls, inst_dual, cls_dual}
+end
+
+class GenericBase(T)
+  @x : T
+
+  def initialize(@x : T)
+  end
+
+  def value : T
+    @x
+  end
+end
+
+class GenericSub(T) < GenericBase(T)
+end
+
+def inner_wrap(y : T) forall T
+  [] of T
+end
+
+def outer_wrap(x : T) forall T
+  inner_wrap(x)
+end
+
+def rec_id(x : T) : T forall T
+  if true
+    x
+  else
+    rec_id(x)
+  end
+end
+
+def check_forall_and_inherited
+  sub_inst = GenericSub.new("hi")
+  # ^ hover:GenericSub(String)
+  #                     ^ def:src/app.cr:227
+  sub_val = sub_inst.value
+  # ^ hover:String
+  wrapped = outer_wrap(42)
+  # ^ hover:Array(Int32)
+  rec_val = rec_id(42)
+  # ^ hover:Int32
+  {sub_inst, sub_val, wrapped, rec_val}
+end
+
+class AliasParserCtx
+  def read_alias(type : T.class, &) forall T
+    v = uninitialized T
+    yield v
+  end
+end
+
+class GroupBox(T)
+  def in_groups(filled_up_with : U = nil, &) forall U
+    arr = [] of T | U
+    yield arr
+  end
+end
+
+class ForallYieldCaller(T, U)
+  @ctx = AliasParserCtx.new
+  @groups = GroupBox(T).new
+
+  def exercise(fill : U)
+    @ctx.read_alias(ForallYieldCaller(T, U)) do |alias_obj|
+      #                                          ^ hover:"ForallYieldCaller(T, U)"
+      got_alias = alias_obj
+      # ^ hover:"ForallYieldCaller(T, U)"
+      _ = got_alias
+    end
+    @ctx.read_alias(String) do |str_obj|
+      #                         ^ hover:String
+      got_str = str_obj
+      # ^ hover:String
+      _ = got_str
+    end
+    @groups.in_groups(fill) do |grp|
+      #                         ^ hover:"Array(T | U)"
+      got_grp = grp
+      # ^ hover:"Array(T | U)"
+      _ = got_grp
+    end
+  end
+end
+
+def pair_only(*args : *Tuple(String, Int32)) : Tuple(String, Int32)
+  args
+end
+
+def pair_only(*args : *Tuple(Int32, Int32)) : Symbol
+  :ints
+end
+
+def pair_only(*args : *Tuple(String, Int32, Bool)) : String
+  "three"
+end
+
+def check_tuple_splats
+  std_tup = Tuple.new("a", 1)
+  # ^ hover:"Tuple(String, Int32)"
+  pair_a = pair_only("x", 1)
+  # ^ hover:"Tuple(String, Int32)"
+  pair_b = pair_only(1, 2)
+  # ^ hover:Symbol
+  pair_c = pair_only("x", 1, true)
+  # ^ hover:String
+  {std_tup, pair_a, pair_b, pair_c}
+end
+
+_ = {
+  StringKeyCache(Int32).new,
+  WrappedHolder(Int32).new,
+  check_forall_and_inherited,
+  ForallYieldCaller(Int32, String).new,
+  check_tuple_splats,
+}

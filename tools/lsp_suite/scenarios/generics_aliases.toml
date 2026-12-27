@@ -15,3 +15,19 @@ line = 29
 needle = "StringMap"
 expect_file = "src/app.cr"
 expect_line = 27
+
+[[steps]]
+action = "hover"
+name = "sibling mixin does not leak Int32 into BaseMixin#missing_u (instance)"
+file = "src/app.cr"
+line = 215
+needle = "leaked_inst"
+expect_contains = ["leaked_inst\n```"]
+
+[[steps]]
+action = "hover"
+name = "sibling mixin does not leak Int32 into BaseMixin#missing_u (class)"
+file = "src/app.cr"
+line = 216
+needle = "leaked_cls"
+expect_contains = ["leaked_cls\n```"]

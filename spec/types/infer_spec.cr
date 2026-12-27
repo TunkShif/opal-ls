@@ -3157,4 +3157,72 @@ describe "Types::Infer heredocs" do
     type_of_local(r, "p1").should eq "Tuple(String, Int32)"
     type_of_local(r, "p2").should eq "Symbol"
   end
+
+  it "scopes class extend bindings, separates dual include/extend, resolves T.new in summaries, and checks splat arity" do
+    r = infer(<<-CR, line_of_def: -1)
+      module BaseExt
+        def missing_ext_u : U
+          raise ""
+        end
+      end
+
+      module SiblingExt(U)
+      end
+
+      module Dual(T)
+        def dual_val : T
+          raise ""
+        end
+      end
+
+      class DualOwner
+        extend BaseExt
+        extend SiblingExt(Int32)
+        include Dual(Int32)
+        extend Dual(String)
+      end
+
+      class Item
+      end
+
+      class Factory(T)
+        def make
+          T.new
+        end
+      end
+
+      def splat_arity(*args : *Tuple(String, Int32)) : Int32
+        1
+      end
+
+      def splat_arity(*args : *Tuple(String, Int32, Bool)) : String
+        "three"
+      end
+
+      class Holder(T)
+        @item_factory = Factory(Item).new
+        @param_factory = Factory(T).new
+
+        def check
+          ext_leak = DualOwner.missing_ext_u
+          inst_dual = DualOwner.new.dual_val
+          cls_dual = DualOwner.dual_val
+          made_item = @item_factory.make
+          made_param = @param_factory.make
+          two = splat_arity("a", 1)
+          three = splat_arity("a", 1, true)
+          one_bad = splat_arity("a")
+          {ext_leak, inst_dual, cls_dual, made_item, made_param, two, three, one_bad}
+        end
+      end
+      CR
+    type_of_local(r, "ext_leak").should eq "?"
+    type_of_local(r, "inst_dual").should eq "Int32"
+    type_of_local(r, "cls_dual").should eq "String"
+    type_of_local(r, "made_item").should eq "Item"
+    type_of_local(r, "made_param").should eq "T"
+    type_of_local(r, "two").should eq "Int32"
+    type_of_local(r, "three").should eq "String"
+    type_of_local(r, "one_bad").should eq "?"
+  end
 end
