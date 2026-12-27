@@ -472,4 +472,160 @@ describe "file-private types and constants" do
       c.hover!("spec/b_spec.cr", "pub = ::Example").should contain("pub : Bool\n")
     end
   end
+
+  it "isolates top-level private constants, defs, and macros across files" do
+    files = {
+      "shard.yml"           => "name: demo\nversion: 0.1.0\n",
+      "spec/spec_helper.cr" => <<-CR,
+        def shared_fn : Bool
+          true
+        end
+        CR
+      "spec/a_spec.cr" => <<-CR,
+        require "./spec_helper"
+
+        private LIMIT = 1
+
+        private def local_fn : Int32
+          1
+        end
+
+        private macro local_mac
+          1
+        end
+
+        a_const = LIMIT
+        a_fn = local_fn
+        a_mac = local_mac
+        a_shared = shared_fn
+        CR
+      "spec/b_spec.cr" => <<-CR,
+        require "./spec_helper"
+
+        private LIMIT = "two"
+
+        private def local_fn : String
+          "b"
+        end
+
+        private def shared_fn : Int32
+          42
+        end
+
+        private macro local_mac
+          "from_b"
+        end
+
+        b_const = LIMIT
+        b_global = ::LIMIT
+        b_fn = local_fn
+        b_shared = shared_fn
+        b_mac = local_mac
+        CR
+      "spec/c_spec.cr" => <<-CR,
+        require "./spec_helper"
+
+        c_const = LIMIT
+        c_fn = local_fn
+        c_mac = local_mac
+        c_shared = shared_fn
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      c.open("spec/a_spec.cr")
+      c.open("spec/b_spec.cr")
+      c.open("spec/c_spec.cr")
+
+      # Top-level private constant: same-file def/hover, hidden across files and via `::`.
+      c.locations("textDocument/definition", "spec/b_spec.cr", "b_const = LIMIT", 10)
+        .map { |l| "#{File.basename(l.path)}:#{l.line}" }.should eq ["b_spec.cr:3"]
+      c.hover!("spec/b_spec.cr", "b_const = LIMIT").should contain("b_const : String\n")
+      c.locations("textDocument/definition", "spec/b_spec.cr", "::LIMIT", 2).should be_empty
+      c.locations("textDocument/definition", "spec/c_spec.cr", "c_const = LIMIT", 10).should be_empty
+
+      # Top-level private def: isolated per file, shadows public def in declaring file.
+      c.locations("textDocument/definition", "spec/b_spec.cr", "b_fn = local_fn", 7)
+        .map { |l| "#{File.basename(l.path)}:#{l.line}" }.should eq ["b_spec.cr:5"]
+      c.hover!("spec/b_spec.cr", "b_fn = local_fn").should contain("b_fn : String\n")
+      c.locations("textDocument/definition", "spec/b_spec.cr", "b_shared = shared_fn", 11)
+        .map { |l| "#{File.basename(l.path)}:#{l.line}" }.should eq ["b_spec.cr:9"]
+      c.hover!("spec/b_spec.cr", "b_shared = shared_fn").should contain("b_shared : Int32\n")
+
+      c.locations("textDocument/definition", "spec/c_spec.cr", "c_fn = local_fn", 7).should be_empty
+      c.locations("textDocument/definition", "spec/c_spec.cr", "c_shared = shared_fn", 11)
+        .map { |l| "#{File.basename(l.path)}:#{l.line}" }.should eq ["spec_helper.cr:1"]
+      c.hover!("spec/c_spec.cr", "c_shared = shared_fn").should contain("c_shared : Bool\n")
+
+      # Top-level private macro: isolated per file in definition and expansion hover.
+      c.locations("textDocument/definition", "spec/b_spec.cr", "b_mac = local_mac", 8)
+        .map { |l| "#{File.basename(l.path)}:#{l.line}" }.should eq ["b_spec.cr:13"]
+      c.hover!("spec/b_spec.cr", "b_mac = local_mac").should contain("b_mac : String\n")
+      c.locations("textDocument/definition", "spec/c_spec.cr", "c_mac = local_mac", 8).should be_empty
+    end
+  end
+
+  it "resolves namespace-private types and constants unqualified in owner and subtypes, not qualified" do
+    files = {
+      "shard.yml"  => "name: demo\ntargets:\n  demo:\n    main: src/app.cr\n",
+      "src/app.cr" => <<-CR,
+        module Outer
+          private class Secret
+            def label : String
+              "ok"
+            end
+          end
+
+          private SECRET_CONST = 99
+
+          def inside
+            ok_s = Secret.new.label
+            ok_c = SECRET_CONST
+            bad_s = Outer::Secret.new
+            bad_c = Outer::SECRET_CONST
+          end
+        end
+
+        class User
+          include Outer
+
+          def from_sub
+            sub_s = Secret.new.label
+            sub_c = SECRET_CONST
+            bad_sub_s = Outer::Secret.new
+            bad_sub_c = Outer::SECRET_CONST
+          end
+        end
+
+        ext_s = Outer::Secret.new
+        ext_c = Outer::SECRET_CONST
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      c.open("src/app.cr")
+
+      # Unqualified inside Outer: resolves definition and hover.
+      c.locations("textDocument/definition", "src/app.cr", "ok_s = Secret.new", 7)
+        .map(&.line).should eq [2]
+      c.hover!("src/app.cr", "ok_s = Secret").should contain("ok_s : String\n")
+      c.locations("textDocument/definition", "src/app.cr", "ok_c = SECRET_CONST", 7)
+        .map(&.line).should eq [8]
+      c.hover!("src/app.cr", "ok_c = SECRET_CONST").should contain("ok_c : Int32\n")
+
+      # Unqualified inside includer User: resolves definition and hover.
+      c.locations("textDocument/definition", "src/app.cr", "sub_s = Secret.new", 8)
+        .map(&.line).should eq [2]
+      c.hover!("src/app.cr", "sub_s = Secret").should contain("sub_s : String\n")
+      c.locations("textDocument/definition", "src/app.cr", "sub_c = SECRET_CONST", 8)
+        .map(&.line).should eq [8]
+      c.hover!("src/app.cr", "sub_c = SECRET_CONST").should contain("sub_c : Int32\n")
+
+      # Qualified Outer::Secret and Outer::SECRET_CONST are forbidden everywhere, even inside Outer.
+      c.locations("textDocument/definition", "src/app.cr", "bad_s = Outer::Secret", 15).should be_empty
+      c.locations("textDocument/definition", "src/app.cr", "bad_c = Outer::SECRET_CONST", 15).should be_empty
+      c.locations("textDocument/definition", "src/app.cr", "bad_sub_s = Outer::Secret", 19).should be_empty
+      c.locations("textDocument/definition", "src/app.cr", "bad_sub_c = Outer::SECRET_CONST", 19).should be_empty
+      c.locations("textDocument/definition", "src/app.cr", "ext_s = Outer::Secret", 15).should be_empty
+      c.locations("textDocument/definition", "src/app.cr", "ext_c = Outer::SECRET_CONST", 15).should be_empty
+    end
+  end
 end

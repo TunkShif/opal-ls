@@ -262,6 +262,15 @@ describe DefMap do
         private module MixA
           def mix_a; end
         end
+        private struct PointA
+          def x; end
+        end
+        private enum ModeA
+          Fast
+        end
+        private lib LibPrivA
+          fun ping : Int32
+        end
         private alias AliasA = Example
         class UserA < Example
           include MixA
@@ -330,6 +339,13 @@ describe DefMap do
     map.includes(user_a).should eq [mix_a]
     map.lookup_path("AliasA", file: f0).should eq ex_a
     map.lookup_path("AliasA", file: f1).should be_nil
+    %w(PointA ModeA LibPrivA).each do |name|
+      id = map.lookup_path(name, file: f0).not_nil!
+      map[id].private_type?.should be_true
+      map[id].private_file.should eq f0
+      map.lookup_path(name, file: f1).should be_nil
+      map.lookup_path("::#{name}", file: f0).should be_nil
+    end
   end
 
   it "enforces namespace-private visibility and file-private constant scoping" do
@@ -337,6 +353,11 @@ describe DefMap do
       "a.cr" => <<-CR,
         module Outer
           private class Secret; end
+          private struct SecretBox; end
+          private enum SecretMode
+            One
+          end
+          private alias SecretAlias = Secret
           private LIMIT = 10
           class Public; end
         end
@@ -356,7 +377,7 @@ describe DefMap do
     outer = map.lookup_path("Outer").not_nil!
     sub = map.lookup_path("Sub").not_nil!
 
-    # Namespace-private type is visible unqualified in Outer and includers, hidden via Outer::Secret.
+    # Namespace-private types are visible unqualified in Outer and includers, hidden via Outer::.
     secret = map.lookup_path("Secret", outer).not_nil!
     map[secret].private_type?.should be_true
     map[secret].private_file.should be_nil
@@ -364,6 +385,14 @@ describe DefMap do
     map.lookup_path("Outer::Secret", outer).should be_nil
     map.lookup_path("Outer::Secret").should be_nil
     map.lookup_path("::Outer::Secret", include_private: true).should eq secret
+    %w(SecretBox SecretMode SecretAlias).each do |name|
+      id = map.lookup_path_raw(name, outer).not_nil!
+      map[id].private_type?.should be_true
+      map[id].private_file.should be_nil
+      map.lookup_path_raw(name, sub).should eq id
+      map.lookup_path_raw("Outer::#{name}", outer).should be_nil
+      map.lookup_path_raw("Outer::#{name}").should be_nil
+    end
 
     # Namespace-private constant follows the same unqualified vs qualified rule.
     map.lookup_constant_site(outer, "LIMIT", include_private: true).should_not be_nil

@@ -835,10 +835,10 @@ describe "completion lookahead and named argument context" do
     complete_call.call(%(foo(bar(1, 2), ‸))).should contain("count:")
   end
 
-  # #71: bare implicit-self completion includes private methods/macros/constructors
-  # of the enclosing type and its ancestors, while explicit receivers and `with` blocks
-  # keep private methods hidden.
-  it "includes private methods in bare implicit-self completion but hides them on explicit receivers" do
+  # #71: bare implicit-self and `self.` completion include private methods/constructors
+  # of the enclosing type and its ancestors (while macros remain bare-only), and
+  # non-`self` explicit receivers and `with` blocks keep private methods hidden.
+  it "includes private methods in bare and self. completion but hides them on other receivers" do
     complete_in_page = ->(instance_line : String, class_line : String) do
       text, pos = split_cursor(<<-CR)
         module Helpers
@@ -905,10 +905,23 @@ describe "completion lookahead and named argument context" do
     complete_in_page.call("", "class_‸").should contain("class_secret")
     complete_in_page.call("", "ne‸").should contain("new")
 
-    # Explicit `self.` and `other.` still hide private methods.
-    complete_in_page.call("self.render_‸", "").should_not contain("render_user_info")
+    # Explicit `self.` in Crystal allows private defs and private `new`, but not macros.
+    self_inst = complete_in_page.call("self.render_‸", "")
+    self_inst.should contain("render_user_info")
+    self_inst.should_not contain("render_macro")
+    complete_in_page.call("self.helper_‸", "").should contain("helper_secret")
+
+    complete_in_page.call("", "self.class_‸").should contain("class_secret")
+    complete_in_page.call("", "self.ne‸").should contain("new")
+    complete_in_page.call("", "self.render_‸").should_not contain("render_macro")
+
+    # Non-`self` explicit receivers (`other.`, `Page.`, `self.class.`) still hide private members.
     complete_in_page.call("other.other_‸", "").should_not contain("other_secret")
     complete_in_page.call("other.other_‸", "").should contain("other_public")
+    complete_in_page.call("", "Page.class_‸").should_not contain("class_secret")
+    complete_in_page.call("", "Page.ne‸").should_not contain("new")
+    complete_in_page.call("", "Page.render_‸").should_not contain("render_macro")
+    complete_in_page.call("self.class.class_‸", "").should_not contain("class_secret")
 
     # `with other yield` targets `Other`, so its private methods stay hidden.
     with_items = complete_in_page.call("Other.with_other { other_‸ }", "")
@@ -917,12 +930,29 @@ describe "completion lookahead and named argument context" do
   end
 
   # Regression coverage for #63.
-  it "completes same-file file-private types and constants while isolating them across files" do
+  it "completes same-file file-private types, constants, defs, and macros while isolating them across files" do
     files = {
       "shard.yml"           => "name: demo\nversion: 0.1.0\n",
-      "spec/spec_helper.cr" => "require \"./support\"\n",
-      "spec/support.cr"     => "private class HiddenOther; end\nprivate OTHER_CONST = 1\n",
-      "spec/a_spec.cr"      => <<-CR,
+      "spec/spec_helper.cr" => "require \"./support\"\ninclude TopMixin\n",
+      "spec/support.cr"     => <<-CR,
+        private class HiddenOther; end
+        private OTHER_CONST = 1
+        private def other_top_fn : Bool
+          true
+        end
+        private macro other_top_mac
+          1
+        end
+        def shared_top_fn : Bool
+          true
+        end
+        module TopMixin
+          private def mixin_top_priv : Int32
+            7
+          end
+        end
+        CR
+      "spec/a_spec.cr" => <<-CR,
         require "./spec_helper"
 
         private class Example
@@ -949,6 +979,18 @@ describe "completion lookahead and named argument context" do
 
         private LOCAL_CONST = 2
 
+        private def local_top_fn : Int32
+          1
+        end
+
+        private def shared_top_fn : String
+          "priv"
+        end
+
+        private macro local_top_mac
+          2
+        end
+
         module Outer
           private class SecretInner; end
           private SECRET_CONST = 3
@@ -956,6 +998,18 @@ describe "completion lookahead and named argument context" do
 
           def check
             x = Sec
+            k = SEC
+          end
+        end
+
+        class OuterUser
+          include Outer
+
+          def check_sub
+            x = Sec
+            k = SEC
+            q1 = Outer::Sec
+            q2 = Outer::SEC
           end
         end
 
@@ -963,9 +1017,16 @@ describe "completion lookahead and named argument context" do
         ex.
         y = Loc
         z = ::Loc
+        gc = ::LOC
         w = Outer::Sec
+        wc = Outer::SEC
         c = LOC
         o = Hid
+        oc = OTH
+        f1 = local_top_
+        f2 = other_top_
+        f3 = shared_top_
+        f4 = mixin_top_
         CR
     }
     with_client(files, PRELUDE_FILES) do |c|
@@ -981,15 +1042,34 @@ describe "completion lookahead and named argument context" do
       c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "y = Loc", 7)).map(&.["label"].as_s).should contain("LocalHelper")
       c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "c = LOC", 7)).map(&.["label"].as_s).should contain("LOCAL_CONST")
 
-      # Global `::` skips file-private types, and another file's private type stays hidden.
+      # Global `::` skips file-private types and constants, and another file's private items stay hidden.
       c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "z = ::Loc", 9)).map(&.["label"].as_s).should_not contain("LocalHelper")
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "gc = ::LOC", 10)).map(&.["label"].as_s).should_not contain("LOCAL_CONST")
       c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "o = Hid", 7)).map(&.["label"].as_s).should_not contain("HiddenOther")
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "oc = OTH", 8)).map(&.["label"].as_s).should_not contain("OTHER_CONST")
 
-      # Namespace-private items appear unqualified inside Outer, hidden via Outer::.
-      inner_labels = c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "x = Sec", 7)).map(&.["label"].as_s)
-      inner_labels.should contain("SecretInner")
-      qual_labels = c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "w = Outer::Sec", 14)).map(&.["label"].as_s)
-      qual_labels.should_not contain("SecretInner")
+      # Top-level private def and macro appear in their own file, stay hidden in other files,
+      # shadow public top-level defs, and allow included top-level module private defs across files.
+      local_fns = c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "f1 = local_top_", 15)).map(&.["label"].as_s)
+      local_fns.should contain("local_top_fn")
+      local_fns.should contain("local_top_mac")
+      other_fns = c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "f2 = other_top_", 15)).map(&.["label"].as_s)
+      other_fns.should_not contain("other_top_fn")
+      other_fns.should_not contain("other_top_mac")
+      shared_item = c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "f3 = shared_top_", 16)).find { |i| i["label"].as_s == "shared_top_fn" }.not_nil!
+      shared_item["detail"].as_s.should contain("String")
+      mixin_fns = c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "f4 = mixin_top_", 15)).map(&.["label"].as_s)
+      mixin_fns.should contain("mixin_top_priv")
+
+      # Namespace-private types and constants appear unqualified inside Outer and includers, hidden via Outer::.
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "x = Sec", 7)).map(&.["label"].as_s).should contain("SecretInner")
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "k = SEC", 7)).map(&.["label"].as_s).should contain("SECRET_CONST")
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "def check_sub\n    x = Sec", 25)).map(&.["label"].as_s).should contain("SecretInner")
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "def check_sub\n    x = Sec\n    k = SEC", 37)).map(&.["label"].as_s).should contain("SECRET_CONST")
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "w = Outer::Sec", 14)).map(&.["label"].as_s).should_not contain("SecretInner")
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "wc = Outer::SEC", 15)).map(&.["label"].as_s).should_not contain("SECRET_CONST")
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "q1 = Outer::Sec", 15)).map(&.["label"].as_s).should_not contain("SecretInner")
+      c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "q2 = Outer::SEC", 15)).map(&.["label"].as_s).should_not contain("SECRET_CONST")
     end
   end
 end

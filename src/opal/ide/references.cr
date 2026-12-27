@@ -412,11 +412,24 @@ module Opal::IDE
       target.sites.each do |site|
         k = key.call(site)
         owner = map.owner_of(site)
+        if owner == Semantics::DefMap::PROGRAM
+          if site.item.visibility.private?
+            # File-private top-level defs belong only to their declaring file.
+            map[owner].members[k]?.try &.each do |s|
+              result << s if s.item.kind.def? && s.item.visibility.private? && s.file == site.file
+            end
+            next
+          end
+        end
         tops = map.ancestors(owner).select { |a| map[a].members[k]?.try &.any?(&.item.kind.def?) }
         tops = [owner] if tops.empty?
         tops.each do |top|
           ([top] + map.descendants(top)).each do |t|
-            map[t].members[k]?.try &.each { |s| result << s if s.item.kind.def? }
+            map[t].members[k]?.try &.each do |s|
+              next unless s.item.kind.def?
+              next if t == Semantics::DefMap::PROGRAM && s.item.visibility.private?
+              result << s
+            end
           end
         end
       end

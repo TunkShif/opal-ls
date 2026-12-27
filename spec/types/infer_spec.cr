@@ -2829,6 +2829,90 @@ describe "Types::Infer heredocs" do
     type_of_local(rc, "p").should eq "Bool"
   end
 
+  it "enforces namespace-private type/constant visibility and self.private_method calls" do
+    src = <<-CR
+      module Mix
+        private class MixSecret
+          def tag : String
+            "mix"
+          end
+        end
+
+        private MIX_CONST = 7
+      end
+
+      class Outer
+        private class Secret
+          def val : Int32
+            1
+          end
+        end
+
+        private alias SecretAlias = Secret
+        private SECRET_CONST = "inner"
+
+        private def initialize
+        end
+
+        private def self.class_secret : Bool
+          true
+        end
+
+        private def secret_helper : Int32
+          42
+        end
+
+        def self.build
+          self.class_secret ? self.new : self.new
+        end
+
+        def inside_outer
+          ok_type = Secret.new.val
+          ok_alias = SecretAlias.new.val
+          ok_const = SECRET_CONST
+          ok_self = self.secret_helper
+          ok_built = Outer.build
+          bad_type = Outer::Secret.new.val
+          bad_const = Outer::SECRET_CONST
+        end
+      end
+
+      class Sub < Outer
+        include Mix
+
+        def inside_sub
+          ok_sub_type = Secret.new.val
+          ok_sub_const = SECRET_CONST
+          ok_mix_type = MixSecret.new.tag
+          ok_mix_const = MIX_CONST
+          ok_inherited_self = self.secret_helper
+          bad_qual_type = Outer::Secret.new.val
+          bad_qual_const = Outer::SECRET_CONST
+          bad_mix_const = Mix::MIX_CONST
+        end
+      end
+      CR
+
+    r_outer = infer(src, 6)
+    type_of_local(r_outer, "ok_type").should eq "Int32"
+    type_of_local(r_outer, "ok_alias").should eq "Int32"
+    type_of_local(r_outer, "ok_const").should eq "String"
+    type_of_local(r_outer, "ok_self").should eq "Int32"
+    type_of_local(r_outer, "ok_built").should eq "Outer"
+    type_of_local(r_outer, "bad_type").should eq "?"
+    type_of_local(r_outer, "bad_const").should eq "?"
+
+    r_sub = infer(src, 7)
+    type_of_local(r_sub, "ok_sub_type").should eq "Int32"
+    type_of_local(r_sub, "ok_sub_const").should eq "String"
+    type_of_local(r_sub, "ok_mix_type").should eq "String"
+    type_of_local(r_sub, "ok_mix_const").should eq "Int32"
+    type_of_local(r_sub, "ok_inherited_self").should eq "Int32"
+    type_of_local(r_sub, "bad_qual_type").should eq "?"
+    type_of_local(r_sub, "bad_qual_const").should eq "?"
+    type_of_local(r_sub, "bad_mix_const").should eq "?"
+  end
+
   # Regression coverage for #50.
   it "avoids capturing caller TypeParams across delegating summaries, yields, and block returns" do
     src = <<-CR

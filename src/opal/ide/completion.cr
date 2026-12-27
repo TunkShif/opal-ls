@@ -307,7 +307,8 @@ module Opal::IDE
       call_node, state, _ = patched_node(patched, at, offset)
       begin
         return [] of CompletionItem unless call_node && state
-        recv = if recv_node = call_node.field(Syntax::Field::Receiver)
+        recv_node = call_node.field(Syntax::Field::Receiver)
+        recv = if recv_node
                  receiver_type(state, recv_node)
                elsif call_node.kind.implicit_object_call?
                  # `&.|` / `when .|`: the block argument or case subject.
@@ -315,7 +316,10 @@ module Opal::IDE
                end
         return [] of CompletionItem unless recv
         recv_t, inf = recv
-        items = method_items(recv_t, prefix)
+        # In Crystal, `self` is the one explicit receiver allowed to call
+        # private defs and private `new` (but macros cannot be called on `self.`).
+        self_recv = recv_node.try(&.kind.self_node?) || false
+        items = method_items(recv_t, prefix, include_private: self_recv, include_private_macros: false)
         # `forward_missing_to`: the target's methods, after the type's own.
         if fwd = inf.forward_target(recv_t)
           own = items.map(&.label).to_set
@@ -419,7 +423,13 @@ module Opal::IDE
       @typing.table.unknown?(t) ? nil : {t, inf}
     end
 
-    def method_items(recv_t : Types::TyId, prefix : String, *, include_private : Bool = false) : Array(CompletionItem)
+    def method_items(
+      recv_t : Types::TyId,
+      prefix : String,
+      *,
+      include_private : Bool = false,
+      include_private_macros : Bool = include_private,
+    ) : Array(CompletionItem)
       table = @typing.table
       map = @typing.def_map
       if lib_id = lib_receiver(recv_t)
@@ -455,7 +465,8 @@ module Opal::IDE
             next if type_macro && HOOK_MACROS.includes?(name)
             defs = sites.select { |s| type_macro ? s.item.kind.macro? : s.item.kind.def? }
             next if defs.empty?
-            defs = defs.reject { |s| s.item.visibility.private? } unless include_private
+            allow_priv = type_macro ? include_private_macros : include_private
+            defs = defs.reject { |s| s.item.visibility.private? } unless allow_priv
             next if defs.empty?
             next if name == "initialize" || (class_side && name == "new")
             prev = by_name[name]?
@@ -476,8 +487,13 @@ module Opal::IDE
                   next if key.starts_with?("self.") || !key.starts_with?(prefix)
                   next if key == "initialize" || key == "new"
                   defs = sites.select do |s|
-                    (s.item.kind.def? || (s.item.kind.macro? && !HOOK_MACROS.includes?(key))) &&
-                      (include_private || !s.item.visibility.private?)
+                    if s.item.kind.def?
+                      include_private || !s.item.visibility.private?
+                    elsif s.item.kind.macro? && !HOOK_MACROS.includes?(key)
+                      include_private_macros || !s.item.visibility.private?
+                    else
+                      false
+                    end
                   end
                   by_name[key] = {defs, ext_depth} unless defs.empty? || by_name.has_key?(key)
                 end
@@ -491,7 +507,7 @@ module Opal::IDE
       # one member has would not compile.
       members = table.members(recv_t).reject { |m| table.nil_type?(m) && table.members(recv_t).size > 1 }
       if members.size > 1
-        by_name.select! { |name, _| members.all? { |m| member_has?(m, name, include_private: include_private) } }
+        by_name.select! { |name, _| members.all? { |m| member_has?(m, name, include_private: include_private, include_private_macros: include_private_macros) } }
       end
       items = by_name.map do |name, (sites, depth)|
         blocks, plains = sites.partition { |s| s.item.signature.try(&.params.any?(&.kind.block?)) || false }
@@ -602,7 +618,13 @@ module Opal::IDE
     # the methods of a `forward_missing_to` target.
     # Does a value of type *member* respond to *name* (own or inherited
     # def/macro, or a class-side one for metaclasses)?
-    private def member_has?(member : Types::TyId, name : String, *, include_private : Bool = false) : Bool
+    private def member_has?(
+      member : Types::TyId,
+      name : String,
+      *,
+      include_private : Bool = false,
+      include_private_macros : Bool = include_private,
+    ) : Bool
       table = @typing.table
       map = @typing.def_map
       t = table[member]
@@ -619,8 +641,16 @@ module Opal::IDE
       if map[owner].kind.module? && (obj = map.lookup_path("::Object"))
         macro_owners << obj
       end
-      map.lookup_class_member(owner, name).any? { |(s, _)| (s.item.kind.def? || s.item.kind.macro?) && (include_private || !s.item.visibility.private?) } ||
-        macro_owners.any? { |o| map.lookup_member(o, name).any? { |s| s.item.kind.macro? && (include_private || !s.item.visibility.private?) } } ||
+      map.lookup_class_member(owner, name).any? do |(s, _)|
+        if s.item.kind.def?
+          include_private || !s.item.visibility.private?
+        elsif s.item.kind.macro?
+          include_private_macros || !s.item.visibility.private?
+        else
+          false
+        end
+      end ||
+        macro_owners.any? { |o| map.lookup_member(o, name).any? { |s| s.item.kind.macro? && (include_private_macros || !s.item.visibility.private?) } } ||
         name == "new"
     end
 
@@ -819,8 +849,18 @@ module Opal::IDE
       map.ancestors(Semantics::DefMap::PROGRAM).each do |anc|
         map[anc].members.each do |name, sites|
           next unless name.starts_with?(prefix) && !name.starts_with?("self.") && !seen.includes?(name)
-          # `private def` at top level is file-private.
-          site = sites.find { |s| (s.item.kind.def? || s.item.kind.macro?) && (!s.item.visibility.private? || s.file == @state.id) } || next
+          site = if anc == Semantics::DefMap::PROGRAM
+                   # Top-level `private def`/`private macro` are file-private:
+                   # file-private defs shadow public PROGRAM defs, while public
+                   # PROGRAM macros take precedence over file-private macros.
+                   sites.find { |s| s.item.kind.def? && s.item.visibility.private? && s.file == @state.id } ||
+                     sites.find { |s| s.item.kind.def? && !s.item.visibility.private? } ||
+                     sites.find { |s| s.item.kind.macro? && !s.item.visibility.private? } ||
+                     sites.find { |s| s.item.kind.macro? && s.item.visibility.private? && s.file == @state.id }
+                 else
+                   # Included module private defs/macros are callable receiverless across files.
+                   sites.find { |s| s.item.kind.def? || s.item.kind.macro? }
+                 end || next
           seen << name
           sig = site.item.signature
           kind = site.item.kind.macro? ? CompletionKind::Macro : CompletionKind::Function

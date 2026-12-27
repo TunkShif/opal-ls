@@ -450,4 +450,96 @@ describe "file-private references" do
       ivar_refs.should eq ["b_spec.cr:4:2", "b_spec.cr:7:4"]
     end
   end
+
+  it "keeps top-level private constant and def references and rename isolated per file" do
+    files = {
+      "shard.yml"           => "name: demo\nversion: 0.1.0\n",
+      "spec/spec_helper.cr" => <<-CR,
+        def helper : Bool
+          true
+        end
+        CR
+      "spec/a_spec.cr" => <<-CR,
+        require "./spec_helper"
+
+        private LIMIT = 1
+
+        private def helper : Int32
+          LIMIT
+        end
+
+        a = helper
+        CR
+      "spec/b_spec.cr" => <<-CR,
+        require "./spec_helper"
+
+        private LIMIT = "b"
+
+        private def helper : String
+          LIMIT
+        end
+
+        b = helper
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      c.open("spec/a_spec.cr")
+      c.open("spec/b_spec.cr")
+
+      # Top-level private constant references stay inside b_spec.cr.
+      const_refs = refs(c, "spec/b_spec.cr", "  LIMIT", 2, decl: true)
+      const_refs.should eq ["b_spec.cr:3:8", "b_spec.cr:6:2"]
+
+      # Top-level private def references stay inside b_spec.cr.
+      def_refs = refs(c, "spec/b_spec.cr", "b = helper", 4, decl: true)
+      def_refs.should eq ["b_spec.cr:5:12", "b_spec.cr:9:4"]
+
+      # Renaming b_spec.cr's file-private def edits only b_spec.cr (not a_spec.cr or spec_helper.cr).
+      renamed = rename_at(c, "spec/b_spec.cr", "b = helper", 4, "local_helper")
+      renamed.keys.should eq ["spec/b_spec.cr"]
+      renamed["spec/b_spec.cr"].should contain("private def local_helper : String")
+      renamed["spec/b_spec.cr"].should contain("b = local_helper")
+    end
+  end
+
+  it "finds unqualified namespace-private type and constant references without matching qualified paths" do
+    files = {
+      "shard.yml"  => "name: demo\ntargets:\n  demo:\n    main: src/app.cr\n",
+      "src/app.cr" => <<-CR,
+        module Outer
+          private class Secret
+          end
+
+          private SECRET_CONST = 1
+
+          def inside
+            _ = Secret.new
+            _ = SECRET_CONST
+            _ = Outer::Secret.new
+            _ = Outer::SECRET_CONST
+          end
+        end
+
+        class User
+          include Outer
+
+          def from_sub
+            _ = Secret.new
+            _ = SECRET_CONST
+            _ = Outer::Secret.new
+            _ = Outer::SECRET_CONST
+          end
+        end
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      c.open("src/app.cr")
+
+      type_refs = refs(c, "src/app.cr", "private class Secret", 14, decl: true)
+      type_refs.should eq ["app.cr:2:16", "app.cr:8:8", "app.cr:19:8"]
+
+      const_refs = refs(c, "src/app.cr", "private SECRET_CONST", 8, decl: true)
+      const_refs.should eq ["app.cr:5:10", "app.cr:9:8", "app.cr:20:8"]
+    end
+  end
 end
