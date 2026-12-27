@@ -5141,6 +5141,91 @@ describe "DefMapBuilder incremental non-macro calls and nested DSL blocks" do
     end
   end
 
+  it "avoids rebuilding when dangling . or :: silently swallows following macro calls, accessors, or constants" do
+    initial = <<-CR
+      module LuckyEnv
+        macro add_env(name)
+          def LuckyEnv.{{ name.id }}? : Bool
+            true
+          end
+        end
+      end
+
+      class UserQuery
+        def self.new : self
+          allocate
+        end
+      end
+
+      s = UserQuery.new
+
+      LuckyEnv.add_env :hahaha
+
+      FOO = 1
+
+      class Sample
+        macro param(decl)
+          def {{ decl.var }} : {{ decl.type }}
+            raise ""
+          end
+        end
+
+        getter name : String
+        param page : Int32
+      end
+      CR
+
+    with_temp_project({
+      "shard.yml"  => "name: silent_dangling\ntargets:\n  silent_dangling:\n    main: src/app.cr\n",
+      "src/app.cr" => initial,
+    }) do |root|
+      vfs = VFS.new
+      proj = Workspace::Project.new(root, ["lib"], nil, nil, "x86_64-unknown-linux-gnu")
+      idx = Workspace::Index.new(proj, vfs)
+      idx.load(workers: 1)
+
+      map = idx.def_map
+      idx.rebuilds.should eq 1
+      lucky_env = map.lookup_path("LuckyEnv").not_nil!
+      sample = map.lookup_path("Sample").not_nil!
+      map.lookup_member(lucky_env, "self.hahaha?").size.should eq 1
+      map.lookup_member(DefMap::PROGRAM, "FOO").size.should eq 1
+      map.lookup_member(sample, "name").size.should eq 1
+      map.lookup_member(sample, "page").size.should eq 1
+
+      app_path = File.join(root, "src/app.cr")
+      uri = VFS.uri_for(app_path)
+      state = vfs.open(uri, initial, 1)
+      idx.update(state).should be_false
+
+      ver = 1
+      # 1. Trailing `.` before `LuckyEnv.add_env :hahaha` and back to `UserQuery.n` / `UserQuery.`
+      [
+        initial.sub("s = UserQuery.new", "s = UserQuery."),
+        initial.sub("s = UserQuery.new", "s = UserQuery.n"),
+        initial.sub("s = UserQuery.new", "s = UserQuery."),
+        # 2. Trailing `::` before `LuckyEnv.add_env :hahaha`
+        initial.sub("s = UserQuery.new", "s = UserQuery::"),
+        # 3. Trailing `::` before `FOO = 1`
+        initial.sub("FOO = 1", "UserQuery::\nFOO = 1"),
+        # 4. Trailing `.` before built-in `getter` inside a class body
+        initial.sub("  getter name : String", "  UserQuery.\n  getter name : String"),
+        # 5. Trailing `.` before user DSL macro `param` inside a class body
+        initial.sub("  param page : Int32", "  UserQuery.\n  param page : Int32"),
+        # Restore original
+        initial,
+      ].each do |edited|
+        idx.update(vfs.change(uri, (ver += 1).to_i64, [{nil, nil, edited}], PositionEncoding::UTF16)).should be_false
+        idx.def_map.should be map
+        idx.rebuilds.should eq 1
+        map.lookup_member(lucky_env, "self.hahaha?").size.should eq 1
+        map.lookup_member(DefMap::PROGRAM, "FOO").size.should eq 1
+        map.lookup_member(sample, "name").size.should eq 1
+        map.lookup_member(sample, "page").size.should eq 1
+      end
+    end
+  end
+
   describe "explicit-receiver def placement" do
     it "places macro-expanded top-level def Foo.bar on Foo without polluting PROGRAM or call-site namespace" do
       src = <<-CR

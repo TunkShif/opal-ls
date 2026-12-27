@@ -338,13 +338,17 @@ changing it. Grammar quirks are in
   Synthetic `Nil` nodes emitted by `Union#types` (`nilable_type?` /
   `nilable_constant?`) must return `["Nil"]`, `"Nil"`, and `global? = true`
   in `Path` macro methods instead of splitting the underlying type name.
-- **Dangling `.` / `::` before keywords during completion.** `tree-sitter-crystal`
-  parses `obj.\nend` and `obj.\nif` as `.end` / `.if` calls (often with
-  `has_error? == false`), unbalancing outer blocks and dropping downstream
-  defs. `Index#try_dangling_member_cutoff` masks dangling EOL `.` → `' '` and
-  `::` → `"  "` (identical byte length, zero offset shift), skips string,
-  comment, and macro CST nodes, and validates `reflected_def_bodies_changed?`
-  against raw `state.text`.
+- **Dangling `.` / `::` during completion.** Crystal and `tree-sitter-crystal`
+  allow newlines after `.` and `::` (often with `has_error? == false`), so a
+  trailing `.` or `::` can silently swallow a following block keyword
+  (`obj.\nend`, `obj.\nif`), macro call (`obj.\nLuckyEnv.add_env`,
+  `obj.\nparam`), built-in accessor (`obj.\ngetter`), or constant assignment
+  (`obj::\nFOO = 1`), dropping it from `ItemTree` and forcing a full `DefMap`
+  rebuild + `warmup_restart`. `Index#try_dangling_member_cutoff` masks any
+  non-protected EOL `.` → `' '` and `::` → `"  "` (identical byte length, zero
+  offset shift; skipping string, comment, and macro CST nodes), validates
+  `reflected_def_bodies_changed?` against raw `state.text`, and relies on
+  fingerprint matching / `try_early_cutoff` to fail closed.
 - **Cached `TypeTable#generic_bindings`.** `generic_bindings` and
   `generic_bindings_for` return cached `Hash(TyId, TyId)` maps keyed by scoped
   `TypeParam` `TyId`s (`(def_id, def_scope, param)`); callers extending the map

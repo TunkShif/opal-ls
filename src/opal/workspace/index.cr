@@ -106,15 +106,6 @@ module Opal::Workspace
     # mutated trees or publishing a stale map.
     @tree_generation = 0_u64
 
-    private DANGLING_MEMBER_KEYWORDS = Set{
-      "end", "if", "unless", "else", "elsif", "case", "when", "in",
-      "while", "until", "begin", "rescue", "ensure", "select",
-      "def", "class", "module", "struct", "enum", "lib", "macro",
-      "annotation", "fun", "alias", "type", "union",
-      "private", "protected", "abstract", "include", "extend", "require",
-      "return", "break", "next", "yield", "raise",
-    }
-
     def set_expansion_budgets(max_expansions : Int32, max_expansion_time : Time::Span?) : Nil
       clamped = max_expansions < 0 ? 0 : max_expansions
       finished_hooks = clamped == 0 ? 0 : Math.max(Semantics::DefMapBuilder::MAX_FINISHED_HOOKS, clamped // 10)
@@ -1100,10 +1091,11 @@ module Opal::Workspace
       true
     end
 
-    # When an incomplete `.` or `::` at the end of a line before a keyword
-    # (`end`, `if`, etc.) causes the parser to swallow the following block
-    # boundary, blanks those operators (keeping byte offsets identical) and
-    # checks whether declarations are unchanged or pass early cutoff.
+    # When an incomplete `.` or `::` at the end of a line causes the parser to
+    # swallow a following block boundary, declaration, or macro call (even
+    # without a syntax error), blanks those operators (keeping byte offsets
+    # identical) and checks whether declarations are unchanged or pass early
+    # cutoff.
     private def try_dangling_member_cutoff(
       state : FileState,
       path : String,
@@ -1152,10 +1144,7 @@ module Opal::Workspace
                  end
           if cand
             pos, width = cand
-            if !protected_syntax_at?(tree, pos, width) &&
-               (tree.has_error? || next_token_breaks_structure?(text, line_end))
-              edits << cand
-            end
+            edits << cand unless protected_syntax_at?(tree, pos, width)
           end
         end
         line_start = line_end + 1
@@ -1185,35 +1174,6 @@ module Opal::Workspace
         node = n.parent
       end
       false
-    end
-
-    private def next_token_breaks_structure?(text : String, line_end : Int32) : Bool
-      n = text.bytesize
-      j = line_end < n ? line_end + 1 : line_end
-      while j < n
-        b = text.byte_at(j)
-        if b.in?(' '.ord.to_u8, '\t'.ord.to_u8, '\r'.ord.to_u8, '\n'.ord.to_u8)
-          j += 1
-        elsif b == '#'.ord
-          nl = text.byte_index('\n'.ord.to_u8, j)
-          j = nl ? nl + 1 : n
-        else
-          break
-        end
-      end
-      return true if j >= n
-      return true if text.byte_at(j) == '@'.ord
-      word_start = j
-      while j < n
-        ch = text.byte_at(j)
-        break unless (ch >= 'a'.ord && ch <= 'z'.ord) ||
-                     (ch >= 'A'.ord && ch <= 'Z'.ord) ||
-                     (ch >= '0'.ord && ch <= '9'.ord) ||
-                     ch == '_'.ord
-        j += 1
-      end
-      return false if j == word_start
-      DANGLING_MEMBER_KEYWORDS.includes?(text.byte_slice(word_start, j - word_start))
     end
 
     # Removes a file (deleted from disk).
