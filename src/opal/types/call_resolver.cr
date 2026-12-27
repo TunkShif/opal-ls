@@ -466,7 +466,7 @@ module Opal::Types
           text = sig.params[pi].restriction
           if text
             tparams = CallResolver.signature_tparams(map, @table, c.match.owner, sig, c.match.bindings)
-            t = TypeExprParser.parse(text, @table, c.match.owner, tparams, c.self_type)
+            t = TypeExprParser.parse(text, @table, c.match.owner, tparams, c.self_type, file: c.match.site.file)
             bindings = free_owner_params(c, sig) || c.match.bindings
             unless sig.free_vars.empty?
               bindings = bindings.reject { |k, _| sig.free_vars.includes?(k) }

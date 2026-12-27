@@ -13,8 +13,8 @@ module Opal::Types
     # (body `typeof` expressions, which are value expressions, not types).
     def self.parse(text : String, table : TypeTable, ns : Semantics::TypeId,
                    type_params : Enumerable(String) = [] of String, self_type : TyId? = nil,
-                   typeofs : Hash(String, TyId)? = nil) : TyId
-      new(text, table, ns, type_params, self_type, typeofs).run
+                   typeofs : Hash(String, TyId)? = nil, *, file : FileId? = nil) : TyId
+      new(text, table, ns, type_params, self_type, typeofs, file).run
     end
 
     # Parses a type expression at the start of *text*, returning the parsed
@@ -24,14 +24,16 @@ module Opal::Types
     # Returns `{table.unknown, 0}` if *text* does not begin with a type.
     def self.parse_prefix(text : String, table : TypeTable, ns : Semantics::TypeId,
                           type_params : Enumerable(String) = [] of String, self_type : TyId? = nil,
-                          typeofs : Hash(String, TyId)? = nil, *, path_only : Bool = false) : {TyId, Int32}
-      new(text, table, ns, type_params, self_type, typeofs).run_prefix(path_only)
+                          typeofs : Hash(String, TyId)? = nil, *, path_only : Bool = false,
+                          file : FileId? = nil) : {TyId, Int32}
+      new(text, table, ns, type_params, self_type, typeofs, file).run_prefix(path_only)
     end
 
     @pos = 0
 
     def initialize(@text : String, @table : TypeTable, @ns : Semantics::TypeId,
-                   @type_params : Enumerable(String), @self_type : TyId?, @typeofs : Hash(String, TyId)? = nil)
+                   @type_params : Enumerable(String), @self_type : TyId?,
+                   @typeofs : Hash(String, TyId)? = nil, @file : FileId? = nil)
     end
 
     def run : TyId
@@ -324,7 +326,7 @@ module Opal::Types
       end
       # Built in, not declared in the stdlib.
       return @table.no_return if path.in?("NoReturn", "::NoReturn") && args.empty?
-      def_id = @table.def_map.lookup_path(path, @ns)
+      def_id = @table.def_map.lookup_path(path, @ns, file: @file)
       # `Void` is built in too (a declared `Void` wins, as for any name).
       return @table.void if def_id.nil? && path.in?("Void", "::Void") && args.empty?
       def_id || return @table.unknown
@@ -333,16 +335,16 @@ module Opal::Types
       # target text instead.
       if args.empty? && (raw = unresolved_alias(path)) && raw != def_id
         rinfo = @table.def_map[raw]
-        if target = rinfo.sites.first?.try(&.item.detail)
-          return @table.alias_target(raw) { TypeExprParser.parse(target, @table, rinfo.namespace || Semantics::DefMap::PROGRAM) }
+        if (rsite = rinfo.sites.first?) && (target = rsite.item.detail)
+          return @table.alias_target(raw) { TypeExprParser.parse(target, @table, rinfo.namespace || Semantics::DefMap::PROGRAM, file: rsite.file) }
         end
       end
       info = @table.def_map[def_id]
-      if info.kind.alias? && args.empty? && (target = info.sites.first?.try(&.item.detail))
+      if info.kind.alias? && args.empty? && (site = info.sites.first?) && (target = site.item.detail)
         # `alias Stdio = Redirect | IO`: the aliased type (recursive aliases
         # stay nominal).
         return @table.alias_target(def_id) do
-          TypeExprParser.parse(target, @table, info.namespace || Semantics::DefMap::PROGRAM)
+          TypeExprParser.parse(target, @table, info.namespace || Semantics::DefMap::PROGRAM, file: site.file)
         end
       end
       @table.named(def_id, args)
@@ -351,11 +353,7 @@ module Opal::Types
     # The alias item *path* names (not followed), if it is one.
     private def unresolved_alias(path : String) : Semantics::TypeId?
       map = @table.def_map
-      names = path.lchop("::").split("::")
-      cur = path.starts_with?("::") ? Semantics::DefMap::PROGRAM : @ns
-      names.each_with_index do |n, i|
-        cur = map.lookup_path_item(n, cur, lookup_self: i == 0, lookup_in_namespace: i == 0) || return nil
-      end
+      cur = map.lookup_path_raw(path, @ns, file: @file) || return nil
       map[cur].kind.alias? ? cur : nil
     end
 

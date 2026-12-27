@@ -1622,4 +1622,66 @@ describe "DeclTypeExpr, UnionTypeRef, and instantiated DeclTypeRef" do
     deduped.size.should eq 3
     deduped.map(&.question).should eq [r1.question, r3.question, r5.question]
   end
+
+  it "validates PathRead and TypeMetaRead on file-private types and excludes file-private constants from @top_level" do
+    f0 = FileId.new(0_u32)
+    f1 = FileId.new(1_u32)
+    src0 = <<-CR
+      private class Box
+        VAL = 1
+      end
+      private SECRET = 10
+      PUB = 20
+      CR
+    src1 = <<-CR
+      private class Box
+        VAL = 2
+      end
+      private SECRET = 30
+      CR
+    trees, loader = parse_and_loader({f0 => src0, f1 => src1})
+    map = DefMap.new
+    map.add_file(f0, Items::Lower.lower(trees[f0]))
+    map.add_file(f1, Items::Lower.lower(trees[f1]))
+
+    box0 = map.lookup_path("Box", file: f0).not_nil!
+    box1 = map.lookup_path("Box", file: f1).not_nil!
+    box0.should_not eq box1
+
+    # @top_level.constants / has_constant? exclude top-level file-private types and constants.
+    DeclTypeRef.constant_names(map, DefMap::PROGRAM).should eq ["PUB"]
+    DeclTypeRef.has_constant?(map, DefMap::PROGRAM, false, "PUB").should be_true
+    DeclTypeRef.has_constant?(map, DefMap::PROGRAM, false, "SECRET").should be_false
+    DeclTypeRef.has_constant?(map, DefMap::PROGRAM, false, "Box").should be_false
+
+    # DeclHost resolves file-private types and constants per file, and reads validate cleanly.
+    host0 = DeclHost.new(map, box0, f0, node_loader: loader)
+    res0 = expand_snippet(<<-CR, "check0", host0, f0)
+      macro check0
+        v={{Box::VAL}}
+        s={{SECRET}}
+        p={{@type.private?}}
+        c={{@type.constant(:VAL)}}
+      end
+      CR
+    res0.ok?.should be_true, res0.failure.try(&.message)
+    res0.text.not_nil!.should contain("v=1")
+    res0.text.not_nil!.should contain("s=10")
+    res0.text.not_nil!.should contain("p=true")
+    res0.text.not_nil!.should contain("c=1")
+    failed = host0.reads.reject(&.matches?(map, map.flags, nil, loader))
+    failed.should be_empty
+
+    host1 = DeclHost.new(map, box1, f1, node_loader: loader)
+    res1 = expand_snippet(<<-CR, "check1", host1, f1)
+      macro check1
+        v={{Box::VAL}}
+        s={{SECRET}}
+      end
+      CR
+    res1.ok?.should be_true, res1.failure.try(&.message)
+    res1.text.not_nil!.should contain("v=2")
+    res1.text.not_nil!.should contain("s=30")
+    DeclHost.validate_reads?(host1.reads, map, map.flags, nil, loader).should be_true
+  end
 end

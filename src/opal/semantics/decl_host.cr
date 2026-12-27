@@ -61,12 +61,20 @@ module Opal::Semantics
     getter scope_name : String
     getter text : String
     getter digest : UInt64
+    getter scope_file : FileId?
+    getter file : FileId?
 
-    def initialize(@scope_name : String, @text : String, @digest : UInt64)
+    def initialize(
+      @scope_name : String,
+      @text : String,
+      @digest : UInt64,
+      @scope_file : FileId? = nil,
+      @file : FileId? = nil,
+    )
     end
 
     def question : String
-      "P\0#{@scope_name}\0#{@text}"
+      "P\0#{@scope_name}\0#{@scope_file.try(&.value)}\0#{@file.try(&.value)}\0#{@text}"
     end
 
     def answer : UInt64
@@ -79,9 +87,9 @@ module Opal::Semantics
       crystal_version : String?,
       node_loader : Site -> Syntax::Node?,
     ) : Bool
-      scope = DeclHost.type_id_by_full_name(def_map, @scope_name)
+      scope = DeclHost.type_id_by_full_name(def_map, @scope_name, @scope_file)
       return false unless scope
-      DeclHost.resolve_path_digest(def_map, scope, @text, node_loader) == @digest
+      DeclHost.resolve_path_digest(def_map, scope, @text, node_loader, file: @file) == @digest
     end
   end
 
@@ -92,12 +100,22 @@ module Opal::Semantics
     getter query : String
     getter arg : String?
     getter digest : UInt64
+    getter type_file : FileId?
+    getter arg_file : FileId?
 
-    def initialize(@type_name : String, @metaclass : Bool, @query : String, @arg : String?, @digest : UInt64)
+    def initialize(
+      @type_name : String,
+      @metaclass : Bool,
+      @query : String,
+      @arg : String?,
+      @digest : UInt64,
+      @type_file : FileId? = nil,
+      @arg_file : FileId? = nil,
+    )
     end
 
     def question : String
-      "T\0#{@type_name}\0#{@metaclass}\0#{@query}\0#{@arg}"
+      "T\0#{@type_name}\0#{@type_file.try(&.value)}\0#{@metaclass}\0#{@query}\0#{@arg}\0#{@arg_file.try(&.value)}"
     end
 
     def answer : UInt64
@@ -110,9 +128,9 @@ module Opal::Semantics
       crystal_version : String?,
       node_loader : Site -> Syntax::Node?,
     ) : Bool
-      type_id = DeclHost.type_id_by_full_name(def_map, @type_name)
+      type_id = DeclHost.type_id_by_full_name(def_map, @type_name, @type_file)
       return false unless type_id
-      DeclTypeRef.query_digest(def_map, type_id, @metaclass, @query, @arg, node_loader) == @digest
+      DeclTypeRef.query_digest(def_map, type_id, @metaclass, @query, @arg, node_loader, arg_file: @arg_file) == @digest
     end
   end
 
@@ -227,7 +245,7 @@ module Opal::Semantics
         @members.each do |m|
           next unless m.is_a?(DeclTypeRef) && !m.metaclass? && m.type_args.nil?
           val = DeclTypeRef.nilable?(@def_map, m.id, false)
-          host.reads << TypeMetaRead.new(@def_map[m.id].full_name, false, "nilable?", nil, DeclTypeRef.digest_bool(@def_map, m.id, "nilable?", val))
+          host.reads << TypeMetaRead.new(@def_map[m.id].full_name, false, "nilable?", nil, DeclTypeRef.digest_bool(@def_map, m.id, "nilable?", val), type_file: @def_map.file_private_owner(m.id))
           return Macros::BoolV.new(true) if val
         end
         Macros::BoolV.new(false)
@@ -436,7 +454,7 @@ module Opal::Semantics
         t = type_arg(args.first?)
         return nil unless t && t.type_args.nil?
         nodes = DeclTypeRef.annotation_nodes(@def_map, @id, t.id)
-        record(host, "annotation", @def_map[t.id].full_name, DeclTypeRef.digest_annotation_opt(@def_map, @id, t.id, nodes.first?))
+        record(host, "annotation", @def_map[t.id].full_name, DeclTypeRef.digest_annotation_opt(@def_map, @id, t.id, nodes.first?), arg_file: @def_map.file_private_owner(t.id))
         (a = nodes.first?) ? Macros::NodeV.new(a, "Annotation") : Macros::NilV.new
       when "annotations"
         match_id = if a = args.first?
@@ -445,7 +463,7 @@ module Opal::Semantics
                      t.id
                    end
         nodes = DeclTypeRef.annotation_nodes(@def_map, @id, match_id)
-        record(host, "annotations", match_id.try { |id| @def_map[id].full_name }, DeclTypeRef.digest_annotations(@def_map, @id, match_id, nodes))
+        record(host, "annotations", match_id.try { |id| @def_map[id].full_name }, DeclTypeRef.digest_annotations(@def_map, @id, match_id, nodes), arg_file: match_id.try { |id| @def_map.file_private_owner(id) })
         Macros::ArrV.new(nodes.map { |a| Macros::NodeV.new(a, "Annotation").as(V) })
       else
         return nil if UNSUPPORTED_TYPE_NODE_METHODS.includes?(method)
@@ -453,8 +471,8 @@ module Opal::Semantics
       end
     end
 
-    private def record(host : DeclHost, query : String, arg : String?, digest : UInt64) : Nil
-      host.reads << TypeMetaRead.new(@def_map[@id].full_name, @metaclass, query, arg, digest)
+    private def record(host : DeclHost, query : String, arg : String?, digest : UInt64, *, arg_file : FileId? = nil) : Nil
+      host.reads << TypeMetaRead.new(@def_map[@id].full_name, @metaclass, query, arg, digest, type_file: @def_map.file_private_owner(@id), arg_file: arg_file)
     end
 
     private def tref(host : DeclHost, id : TypeId, *, metaclass : Bool = false) : V
@@ -563,7 +581,7 @@ module Opal::Semantics
         if sub.is_a?(DeclTypeRef) && sup.is_a?(DeclTypeRef) &&
            sub.metaclass? == sup.metaclass? && sub.type_args.nil? && sup.type_args.nil?
           ord = subtype_order(def_map, sub.id, sup.id)
-          host.reads << TypeMetaRead.new(def_map[sub.id].full_name, sub.metaclass?, "subtype_order", def_map[sup.id].full_name, digest_subtype_order(def_map, sub.id, sup.id, ord))
+          host.reads << TypeMetaRead.new(def_map[sub.id].full_name, sub.metaclass?, "subtype_order", def_map[sup.id].full_name, digest_subtype_order(def_map, sub.id, sup.id, ord), type_file: def_map.file_private_owner(sub.id), arg_file: def_map.file_private_owner(sup.id))
           return ord == -1 || ord == 0
         end
         return nil
@@ -592,7 +610,7 @@ module Opal::Semantics
         if sup.type_args.nil?
           return true if sub.id == sup.id
           ord = subtype_order(def_map, sub.id, sup.id)
-          host.reads << TypeMetaRead.new(def_map[sub.id].full_name, false, "subtype_order", def_map[sup.id].full_name, digest_subtype_order(def_map, sub.id, sup.id, ord))
+          host.reads << TypeMetaRead.new(def_map[sub.id].full_name, false, "subtype_order", def_map[sup.id].full_name, digest_subtype_order(def_map, sub.id, sup.id, ord), type_file: def_map.file_private_owner(sub.id), arg_file: def_map.file_private_owner(sup.id))
           return ord == -1 || ord == 0
         else
           if sub.id == sup.id
@@ -600,7 +618,7 @@ module Opal::Semantics
             return sub == sup
           end
           ord = subtype_order(def_map, sub.id, sup.id)
-          host.reads << TypeMetaRead.new(def_map[sub.id].full_name, false, "subtype_order", def_map[sup.id].full_name, digest_subtype_order(def_map, sub.id, sup.id, ord))
+          host.reads << TypeMetaRead.new(def_map[sub.id].full_name, false, "subtype_order", def_map[sup.id].full_name, digest_subtype_order(def_map, sub.id, sup.id, ord), type_file: def_map.file_private_owner(sub.id), arg_file: def_map.file_private_owner(sup.id))
           return ord == -1 ? nil : false
         end
       end
@@ -683,7 +701,12 @@ module Opal::Semantics
     def self.constant_sites(def_map : DefMap, id : TypeId) : Array(Site)
       sites = [] of Site
       def_map[id].members.each_value do |ss|
-        ss.each { |s| sites << s if s.item.kind.constant? }
+        ss.each do |s|
+          next unless s.item.kind.constant?
+          # Top-level file-private constants live in Crystal's FileModule, not @top_level.
+          next if id == DefMap::PROGRAM && s.item.visibility.private?
+          sites << s
+        end
       end
       sites
     end
@@ -702,7 +725,10 @@ module Opal::Semantics
     # Crystal 1.22.2: `Type#has_constant?` is `type.types.has_key?` — the
     # type's own constants and nested types, not inherited ones.
     def self.has_constant?(def_map : DefMap, id : TypeId, metaclass : Bool, name : String) : Bool
-      def_map[id].members[name]?.try(&.any?(&.item.kind.constant?)) || def_map[id].types.has_key?(name)
+      has_const = def_map[id].members[name]?.try do |ss|
+        ss.any? { |s| s.item.kind.constant? && !(id == DefMap::PROGRAM && s.item.visibility.private?) }
+      end || false
+      has_const || def_map[id].types.has_key?(name)
     end
 
     # `def self.` along the superclass chain, plus instance methods of each
@@ -771,7 +797,7 @@ module Opal::Semantics
       def_map[id].sites.each do |site|
         site.item.annotations.each do |text|
           entry = Syntax::AnnotationCache.get(text) || next
-          if match_id.nil? || ((name = entry.const_name) && DeclHost.resolve_type(def_map, name, id) == match_id)
+          if match_id.nil? || ((name = entry.const_name) && DeclHost.resolve_type(def_map, name, id, file: site.file) == match_id)
             nodes << entry.node
           end
         end
@@ -911,6 +937,8 @@ module Opal::Semantics
       query : String,
       arg : String?,
       node_loader : Site -> Syntax::Node?,
+      *,
+      arg_file : FileId? = nil,
     ) : UInt64?
       case query
       when "name"
@@ -920,7 +948,7 @@ module Opal::Semantics
         digest_string(def_map, type_id, "to_s", type_name(def_map, type_id, metaclass, true))
       when "subtype_order"
         other_name = arg || return nil
-        other_id = DeclHost.type_id_by_full_name(def_map, other_name)
+        other_id = DeclHost.type_id_by_full_name(def_map, other_name, arg_file)
         return nil unless other_id
         digest_subtype_order(def_map, type_id, other_id, subtype_order(def_map, type_id, other_id))
       when "type_vars"
@@ -961,7 +989,7 @@ module Opal::Semantics
         digest_type_ids(def_map, type_id, query, includer_ids(def_map, type_id, all: query == "all_includers"))
       when "annotation"
         ann_name = arg || return nil
-        match_id = DeclHost.type_id_by_full_name(def_map, ann_name)
+        match_id = DeclHost.type_id_by_full_name(def_map, ann_name, arg_file)
         return nil unless match_id
         def_map.annotation_digest_cache[{type_id, match_id}] ||= begin
           nodes = annotation_nodes(def_map, type_id, match_id)
@@ -969,7 +997,7 @@ module Opal::Semantics
         end
       when "annotations"
         match_id = if a = arg
-                     DeclHost.type_id_by_full_name(def_map, a) || return nil
+                     DeclHost.type_id_by_full_name(def_map, a, arg_file) || return nil
                    end
         nodes = annotation_nodes(def_map, type_id, match_id)
         digest_annotations(def_map, type_id, match_id, nodes)
@@ -1081,7 +1109,7 @@ module Opal::Semantics
     # otherwise leave `#reads` empty and look reflection-free.
     private def record_type_string(id : TypeId, metaclass : Bool) : Nil
       shown = DeclTypeRef.type_name(@def_map, id, metaclass, true)
-      @reads << TypeMetaRead.new(@def_map[id].full_name, metaclass, "to_s", nil, DeclTypeRef.digest_string(@def_map, id, "to_s", shown))
+      @reads << TypeMetaRead.new(@def_map[id].full_name, metaclass, "to_s", nil, DeclTypeRef.digest_string(@def_map, id, "to_s", shown), type_file: @def_map.file_private_owner(id))
     end
 
     def flag?(name : String) : Bool?
@@ -1096,21 +1124,28 @@ module Opal::Semantics
     end
 
     def resolve_path(text : String) : Macros::TypeRef | Macros::Value | Syntax::Node | Nil
-      result, digest = DeclHost.resolve_path_internal(@def_map, @scope, text, @node_loader, self)
-      @reads << PathRead.new(@def_map[@scope].full_name, text, digest)
+      result, digest = DeclHost.resolve_path_internal(@def_map, @scope, text, @node_loader, self, file: @file)
+      @reads << PathRead.new(@def_map[@scope].full_name, text, digest, scope_file: @def_map.file_private_owner(@scope), file: @file)
       result
     end
 
     # `""` is the program. Walks `types` directly so an alias stays the alias
-    # (`lookup_path` would follow it).
-    def self.type_id_by_full_name(def_map : DefMap, full_name : String) : TypeId?
+    # (`lookup_path` would follow it). When *file* is given (for a file-private
+    # type or nested type under one), starts from `def_map.file_types(file)`.
+    def self.type_id_by_full_name(def_map : DefMap, full_name : String, file : FileId? = nil) : TypeId?
       return DefMap::PROGRAM if full_name.empty?
       cur : TypeId = DefMap::PROGRAM
+      first = true
       full_name.split("::") do |seg|
         return nil if seg.empty?
-        nxt = def_map[cur].types[seg]?
+        nxt = if first && file
+                def_map.file_types(file).try(&.[seg]?)
+              else
+                def_map[cur].types[seg]?
+              end
         return nil unless nxt
         cur = nxt
+        first = false
       end
       cur
     end
@@ -1118,8 +1153,8 @@ module Opal::Semantics
     # Resolves a single non-metaclass named type path from *scope* in *def_map*,
     # rejecting nilable, pointer, metaclass, union, and other composite syntax
     # (including aliases expanding to those).
-    def self.resolve_type(def_map : DefMap, text : String, scope : TypeId) : TypeId?
-      DeclTypeExpr.parse_named_type_id(text, def_map, scope)
+    def self.resolve_type(def_map : DefMap, text : String, scope : TypeId, *, file : FileId? = nil) : TypeId?
+      DeclTypeExpr.parse_named_type_id(text, def_map, scope, file: file)
     end
 
     # Deduplicates repeated `{question, answer}` reads logged inside macro
@@ -1167,8 +1202,10 @@ module Opal::Semantics
       scope : TypeId,
       text : String,
       node_loader : Site -> Syntax::Node?,
+      *,
+      file : FileId? = nil,
     ) : UInt64
-      _, digest = resolve_path_internal(def_map, scope, text, node_loader, nil)
+      _, digest = resolve_path_internal(def_map, scope, text, node_loader, nil, file: file)
       digest
     end
 
@@ -1178,25 +1215,27 @@ module Opal::Semantics
       text : String,
       node_loader : Site -> Syntax::Node?,
       host : DeclHost?,
+      *,
+      file : FileId? = nil,
     ) : {Macros::TypeRef | Macros::Value | Syntax::Node | Nil, UInt64}
       t = text.strip
       return {nil, 0_u64} if t.empty?
 
       # 1. An in-scope constant shadows an outer type of the same name.
-      if bare_const_name?(t) && (owner = def_map.shadowing_constant_owner(t, scope))
-        return resolve_constant_in(def_map, owner, t, node_loader, host) || {nil.as(Macros::TypeRef | Macros::Value | Syntax::Node | Nil), 0_u64}
+      if bare_const_name?(t) && (owner = def_map.shadowing_constant_owner(t, scope, file: file))
+        return resolve_constant_in(def_map, owner, t, node_loader, host, file: owner == DefMap::PROGRAM ? file : nil, include_private: true) || {nil.as(Macros::TypeRef | Macros::Value | Syntax::Node | Nil), 0_u64}
       end
 
       # 2. Type expressions (unions, nilables, pointers, generics, metaclasses,
       #    aliases, and scope type params).
-      if resolved = DeclTypeExpr.parse(t, def_map, scope)
+      if resolved = DeclTypeExpr.parse(t, def_map, scope, file: file)
         digest = resolved.digest(def_map)
         ref = host ? resolved.to_type_ref(def_map, host) : nil
         return {ref, digest}
       end
 
       # 3. Constant lookup (`A::C`, `::C`, or bare `C` walking enclosing scopes).
-      if const_path?(t) && (res = resolve_constant(def_map, t, scope, node_loader, host))
+      if const_path?(t) && (res = resolve_constant(def_map, t, scope, node_loader, host, file: file))
         return res
       end
 
@@ -1220,6 +1259,8 @@ module Opal::Semantics
       scope : TypeId,
       node_loader : Site -> Syntax::Node?,
       host : DeclHost?,
+      *,
+      file : FileId? = nil,
     ) : {Macros::TypeRef | Macros::Value | Syntax::Node | Nil, UInt64}?
       if idx = text.rindex("::")
         prefix = text[0, idx]
@@ -1227,18 +1268,18 @@ module Opal::Semantics
         return nil if name.empty?
         owner = if prefix.empty?
                   DefMap::PROGRAM
-                elsif (resolved = DeclTypeExpr.parse(prefix, def_map, scope)) &&
+                elsif (resolved = DeclTypeExpr.parse(prefix, def_map, scope, file: file)) &&
                       resolved.is_a?(ResolvedNamed) && !resolved.metaclass?
                   resolved.id
                 else
-                  def_map.lookup_path(prefix, scope)
+                  def_map.lookup_path(prefix, scope, file: file)
                 end
         return nil unless owner
-        resolve_constant_in(def_map, owner, name, node_loader, host)
+        resolve_constant_in(def_map, owner, name, node_loader, host, file: nil, include_private: false)
       else
         cur = scope.as(TypeId?)
         while c = cur
-          if res = resolve_constant_in(def_map, c, text, node_loader, host)
+          if res = resolve_constant_in(def_map, c, text, node_loader, host, file: c == DefMap::PROGRAM ? file : nil, include_private: true)
             return res
           end
           cur = def_map[c].namespace
@@ -1253,16 +1294,26 @@ module Opal::Semantics
       name : String,
       node_loader : Site -> Syntax::Node?,
       host : DeclHost?,
+      *,
+      file : FileId? = nil,
+      include_private : Bool = true,
     ) : {Macros::TypeRef | Macros::Value | Syntax::Node | Nil, UInt64}?
-      declaring_owner, site = def_map.lookup_constant_site(owner, name) || return nil
+      declaring_owner, site = def_map.lookup_constant_site(owner, name, file: file, include_private: include_private) || return nil
+      owner_tag = if pf = def_map.file_private_owner(declaring_owner)
+                    "#{def_map[declaring_owner].full_name}@#{pf.value}"
+                  elsif declaring_owner == DefMap::PROGRAM && site.item.visibility.private?
+                    "@#{site.file.value}"
+                  else
+                    def_map[declaring_owner].full_name
+                  end
       if committed = def_map.constant_values[{declaring_owner, name}]?
-        digest = StableHash.hash("CV\0#{def_map[declaring_owner].full_name}\0#{name}\0#{Macros.value_digest(committed)}")
+        digest = StableHash.hash("CV\0#{owner_tag}\0#{name}\0#{Macros.value_digest(committed)}")
         val = host ? host.stage_constant_value(declaring_owner, name, committed).as(Macros::TypeRef | Macros::Value | Syntax::Node | Nil) : nil
         return {val, digest}
       end
       raw = node_loader.call(site) || return nil
       val_node = DeclTypeRef.constant_value_node(raw) || return nil
-      digest = StableHash.hash("C\0#{def_map[declaring_owner].full_name}\0#{name}\0#{val_node.text}")
+      digest = StableHash.hash("C\0#{owner_tag}\0#{name}\0#{val_node.text}")
       val = host ? host.stage_constant_node(declaring_owner, name, site, val_node).as(Macros::TypeRef | Macros::Value | Syntax::Node | Nil) : nil
       {val, digest}
     end

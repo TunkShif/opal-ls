@@ -429,7 +429,7 @@ module Opal::Types
       sig = item.signature || return nil
       return nil if sig.is_abstract
       text = sig.return_type || return nil
-      declared = TypeExprParser.parse(text, table, ctx.ns, ctx.type_params)
+      declared = TypeExprParser.parse(text, table, ctx.ns, ctx.type_params, file: site.file)
       return nil if declared == table.void
       return nil unless narrowed_by_body?(table, declared)
       name = item.name
@@ -1302,29 +1302,36 @@ module Opal::Types
 
     private def const_type(e : HIR::Expr) : TyId
       text = e.name || return @table.unknown
-      shadowed = !map.shadowing_constant_owner(text, lookup_ns).nil?
+      shadowed = !map.shadowing_constant_owner(text, lookup_ns, file: @file).nil?
       # `alias IntP = Pointer(Int32)` keeps its args through the parser
       # (lookup_path alone drops them).
       if !shadowed && !text.includes?('(') && (raw = alias_at(text)) && map[raw].kind.alias?
         t = parse_type(text)
         return @table.metaclass(t) unless @table.unknown?(t)
       end
-      if !shadowed && (id = map.lookup_path(text, lookup_ns))
+      if !shadowed && (id = map.lookup_path(text, lookup_ns, file: @file))
         info = map[id]
         if info.kind.alias?
           # Alias to a non-path type (`alias Cb = Int32 -> Nil`).
-          if (target = info.sites.first?.try(&.item.detail))
-            return @table.metaclass(TypeExprParser.parse(target, @table, info.namespace || Semantics::DefMap::PROGRAM))
+          if (asite = info.sites.first?) && (target = asite.item.detail)
+            return @table.metaclass(TypeExprParser.parse(target, @table, info.namespace || Semantics::DefMap::PROGRAM, file: asite.file))
           end
         end
         return @table.metaclass(generic_self(id, e))
       end
       # Constant value: `FOO = 1`.
-      owner_path, _, name = text.rpartition("::")
-      owners = owner_path.empty? ? scope_chain : [map.lookup_path(owner_path, lookup_ns)].compact
+      owner_path, sep, name = text.rpartition("::")
+      owners = if sep.empty?
+                 scope_chain
+               elsif owner_path.empty?
+                 [Semantics::DefMap::PROGRAM]
+               else
+                 [map.lookup_path(owner_path, lookup_ns, file: @file)].compact
+               end
       owners.each do |o|
-        map.lookup_member(o, name).each do |site|
-          next unless site.item.kind.constant?
+        const_file = sep.empty? && o == Semantics::DefMap::PROGRAM ? @file : nil
+        if found = map.lookup_constant_site(o, name, file: const_file, include_private: sep.empty?)
+          _, site = found
           # Enum members are values of the enum, whatever their value text.
           if (eo = enum_owner(o, site))
             return @table.named(eo)
@@ -1381,7 +1388,7 @@ module Opal::Types
       return table.unknown unless site.item.kind.constant?
       enum_owner(map, owner, site).try { |eo| return table.named(eo) }
       value = site.item.detail || return table.unknown
-      t = value_text_type(value, table, owner, source_loader: source_loader)
+      t = value_text_type(value, table, owner, source_loader: source_loader, file: site.file)
       table.unknown?(t) ? const_expr_type(map, table, site, owner, summaries, source_loader, macro_expander, def_body_expander) : t
     end
 
@@ -1391,12 +1398,7 @@ module Opal::Types
 
     # The type item *text* names, without following aliases.
     private def alias_at(text : String) : Semantics::TypeId?
-      names = text.lchop("::").split("::")
-      cur = text.starts_with?("::") ? Semantics::DefMap::PROGRAM : lookup_ns
-      names.each_with_index do |n, i|
-        cur = map.lookup_path_item(n, cur, lookup_self: i == 0, lookup_in_namespace: i == 0) || return nil
-      end
-      cur
+      map.lookup_path_raw(text, lookup_ns, file: @file)
     end
 
     # The enum that declares *site* when *site* is one of its members
@@ -1414,26 +1416,27 @@ module Opal::Types
     # `value` of an enum: its base type (`enum E : UInt8`), Int32 by default.
     private def enum_base(id : Semantics::TypeId) : TyId
       info = map[id]
-      base = info.sites.compact_map(&.item.header.try(&.base_type)).first?
-      base ? TypeExprParser.parse(base, @table, info.namespace || Semantics::DefMap::PROGRAM) : @table.named!("Int32")
+      site = info.sites.find { |s| s.item.header.try(&.base_type) != nil }
+      base = site.try(&.item.header.try(&.base_type))
+      base ? TypeExprParser.parse(base, @table, info.namespace || Semantics::DefMap::PROGRAM, file: site.try(&.file)) : @table.named!("Int32")
     end
 
     # `Array(Int32)` as an expression: metaclass of the instantiated type.
     private def generic_self(id : Semantics::TypeId, e : HIR::Expr) : TyId
       text = e.name.not_nil!
       return @table.named(id) unless text.includes?('(')
-      TypeExprParser.parse(text, @table, lookup_ns, @ctx.type_params, typeofs: typeof_map(e))
+      TypeExprParser.parse(text, @table, lookup_ns, @ctx.type_params, typeofs: typeof_map(e), file: @file)
     end
 
-    @const_cache = {} of {Int32, String} => TyId
+    @const_cache = {} of {Int32, UInt32, String} => TyId
 
     # Infers a constant's type from its value text by parsing it as a tiny
     # expression: literals and `T.new` only.
     private def const_value_type(site : Semantics::Site, owner : Semantics::TypeId) : TyId
       value = site.item.detail || return @table.unknown
-      key = {owner.value, site.item.name}
+      key = {owner.value, site.file.value, site.item.name}
       @const_cache[key] ||= begin
-        t = Infer.value_text_type(value, @table, owner, source_loader: @source_loader)
+        t = Infer.value_text_type(value, @table, owner, source_loader: @source_loader, file: site.file)
         @table.unknown?(t) ? const_expr_type(site, owner) : t
       end
     end
@@ -1510,7 +1513,7 @@ module Opal::Types
 
     def self.value_text_type(value : String, table : TypeTable, ns : Semantics::TypeId,
                              type_params : Enumerable(String) = [] of String,
-                             *, source_loader : SourceLoader? = nil) : TyId
+                             *, source_loader : SourceLoader? = nil, file : FileId? = nil) : TyId
       v = value.strip
       return table.unknown if v.empty?
       case v
@@ -1528,23 +1531,23 @@ module Opal::Types
 
       if v.starts_with?("[] of ")
         rest = v[6..]
-        elem, pos = TypeExprParser.parse_prefix(rest, table, ns, type_params)
+        elem, pos = TypeExprParser.parse_prefix(rest, table, ns, type_params, file: file)
         return table.named!("Array", [elem]) if pos > 0 && rest[pos..].strip.empty?
         return table.unknown
       end
       if v.starts_with?("{} of ")
         rest = v[6..]
-        key, pos = TypeExprParser.parse_prefix(rest, table, ns, type_params)
+        key, pos = TypeExprParser.parse_prefix(rest, table, ns, type_params, file: file)
         return table.unknown if pos == 0
         after_key = rest[pos..].lstrip
         return table.unknown unless after_key.starts_with?("=>")
         val_rest = after_key[2..]
-        val, vpos = TypeExprParser.parse_prefix(val_rest, table, ns, type_params)
+        val, vpos = TypeExprParser.parse_prefix(val_rest, table, ns, type_params, file: file)
         return table.named!("Hash", [key, val]) if vpos > 0 && val_rest[vpos..].strip.empty?
         return table.unknown
       end
 
-      if call = parse_type_call(v, table, ns, type_params)
+      if call = parse_type_call(v, table, ns, type_params, file: file)
         t, method = call
         if method == "new"
           # A bare generic (`Array.new(n) { ... }`) takes its args from the
@@ -1563,9 +1566,10 @@ module Opal::Types
     # `TypeExprParser.parse_prefix`, handling arbitrary nested generics and
     # rejecting chained calls or binary expressions after the call.
     private def self.parse_type_call(v : String, table : TypeTable, ns : Semantics::TypeId,
-                                     type_params : Enumerable(String) = [] of String) : {TyId, String}?
+                                     type_params : Enumerable(String) = [] of String,
+                                     *, file : FileId? = nil) : {TyId, String}?
       return nil unless v.starts_with?("::") || v[0]?.try(&.ascii_uppercase?)
-      ty, pos = TypeExprParser.parse_prefix(v, table, ns, type_params, path_only: true)
+      ty, pos = TypeExprParser.parse_prefix(v, table, ns, type_params, path_only: true, file: file)
       return nil if pos == 0 || table.unknown?(ty)
       i = pos
       while v[i]?.try(&.whitespace?)
@@ -1668,7 +1672,7 @@ module Opal::Types
           c = resolver.bind(MethodMatch.new(s, id, {} of String => TyId), t, site) || next
           next unless resolver.compat(c, site, c.arg_types).compatible?
           custom = if r = s.item.signature.try(&.return_type)
-                     TypeExprParser.parse(r, table, id, map[id].type_params, t) != t
+                     TypeExprParser.parse(r, table, id, map[id].type_params, t, file: s.file) != t
                    else
                      !class_method_news?(s, source_loader)
                    end
@@ -1787,11 +1791,11 @@ module Opal::Types
             end
             if d = site.item.detail
               t = if site.item.initializer?
-                    v = value_text_type(d, table, anc, info.type_params, source_loader: source_loader)
+                    v = value_text_type(d, table, anc, info.type_params, source_loader: source_loader, file: site.file)
                     table.unknown?(v) ? ivar_init_expr_type(site, d, map, table, anc, class_var, summaries, source_loader, macro_expander, def_body_expander: def_body_expander) : v
                   else
-                    v = TypeExprParser.parse(d, table, anc, info.type_params)
-                    table.unknown?(v) ? value_text_type(d, table, anc, info.type_params, source_loader: source_loader) : v
+                    v = TypeExprParser.parse(d, table, anc, info.type_params, file: site.file)
+                    table.unknown?(v) ? value_text_type(d, table, anc, info.type_params, source_loader: source_loader, file: site.file) : v
                   end
               types << t unless table.unknown?(t)
             end
@@ -1803,7 +1807,7 @@ module Opal::Types
           info.members["initialize"]?.try &.each do |site|
             site.item.signature.try &.params.each do |p|
               next unless p.name == name && (r = p.restriction)
-              t = TypeExprParser.parse(r, table, anc, info.type_params)
+              t = TypeExprParser.parse(r, table, anc, info.type_params, file: site.file)
               types << t unless table.unknown?(t)
             end
           end
@@ -2001,11 +2005,11 @@ module Opal::Types
       text = site.item.detail || ""
       tparams = map[owner].type_params
       if text.starts_with?(": ")
-        return TypeExprParser.parse(text[2..], table, owner, tparams)
+        return TypeExprParser.parse(text[2..], table, owner, tparams, file: site.file)
       end
       v = (text.starts_with?("= ") ? text[2..] : text).strip
       return table.unknown if v.empty? || v == "?"
-      t = value_text_type(v, table, owner, tparams, source_loader: source_loader)
+      t = value_text_type(v, table, owner, tparams, source_loader: source_loader, file: site.file)
       return t unless table.unknown?(t)
       if summaries
         enclosing_sig = enclosing_def_signature(map, owner, site)
@@ -2016,7 +2020,7 @@ module Opal::Types
       return t unless table.unknown?(t)
       # Fallback without summaries: `Type.method(...)` with a declared return
       # or `new` (skipping bare generics whose type args need full inference).
-      if call = parse_type_call(v, table, owner, tparams)
+      if call = parse_type_call(v, table, owner, tparams, file: site.file)
         tt, method = call
         tr = table[tt]
         return table.unknown unless tr.kind.named?
@@ -2030,7 +2034,7 @@ module Opal::Types
         class_sites.each do |(csite, site_owner)|
           next unless csite.item.kind.def?
           r = csite.item.signature.try(&.return_type) || next
-          ret = TypeExprParser.parse(r, table, site_owner, map[site_owner].type_params, tt)
+          ret = TypeExprParser.parse(r, table, site_owner, map[site_owner].type_params, tt, file: csite.file)
           if site_owner == id && !tr.args.empty? && tr.args.size == map[id].type_params.size
             ret = Subst.apply(table, ret, map[id].type_params.zip(tr.args).to_h)
           end
@@ -2701,7 +2705,7 @@ module Opal::Types
         (c.arg_params + c.named_params).each_with_index do |pi, i|
           next unless pi && (r = sig.params[pi].restriction) && (a = c.arg_types[i]?)
           next if @table.unknown?(a) || !sig.params[pi].kind.positional?
-          pattern = TypeExprParser.parse(r, @table, c.match.owner, map[c.match.owner].type_params + sig.free_vars)
+          pattern = TypeExprParser.parse(r, @table, c.match.owner, map[c.match.owner].type_params + sig.free_vars, file: c.match.site.file)
           Subst.unify(@table, pattern, a, bindings)
         end
       end
@@ -2739,16 +2743,16 @@ module Opal::Types
             e.children.each_with_index do |c, i|
               ce = @body.expr(c)
               next unless ce.kind.other? && ce.syntax.out? && (tgt = ce.children[0]?)
-              pt = sig.params[i]?.try(&.restriction).try { |r| @table[c_type(r, lib_id)] }
+              pt = sig.params[i]?.try(&.restriction).try { |r| @table[c_type(r, lib_id, site.file)] }
               elem = pt && pt.kind.named? && map[pt.def_id.not_nil!].full_name == "Pointer" ? pt.args[0]? : nil
               write_target(tgt, elem || @table.unknown)
             end
             record_c_target(e, site, lib_id, recv.not_nil!)
             ret = sig.return_type || return nil_t
-            return ret == "Void" ? nil_t : c_type(ret, lib_id)
+            return ret == "Void" ? nil_t : c_type(ret, lib_id, site.file)
           when .c_var?
             record_c_target(e, site, lib_id, recv.not_nil!)
-            return c_type(item.detail || next, lib_id)
+            return c_type(item.detail || next, lib_id, site.file)
           end
         end
         return nil
@@ -2761,7 +2765,7 @@ module Opal::Types
         info.members[base]?.try &.each do |site|
           next unless site.item.kind.c_field?
           record_c_target(e, site, owner, recv.not_nil!)
-          return c_type(site.item.detail || next, info.namespace || owner)
+          return c_type(site.item.detail || next, info.namespace || owner, site.file)
         end
       end
       nil
@@ -2778,8 +2782,8 @@ module Opal::Types
     end
 
     # A type written inside a lib (`Point*`, `Size`, `Int32 -> Int32`).
-    private def c_type(text : String, scope : Semantics::TypeId) : TyId
-      TypeExprParser.parse(text, @table, scope)
+    private def c_type(text : String, scope : Semantics::TypeId, file : FileId? = nil) : TyId
+      TypeExprParser.parse(text, @table, scope, file: file)
     end
 
     # The def this body belongs to (for `previous_def` and `super`).
@@ -2892,9 +2896,10 @@ module Opal::Types
     # non-typedef.
     private def typedef_target(id : Semantics::TypeId, depth = 0) : TyId?
       return nil unless depth < 4 && map[id].kind.type_def?
-      text = map[id].superclass_refs.first?.try(&.[0]) || return nil
+      ref = map[id].superclass_refs.first? || return nil
+      text, site = ref
       ns = map[id].namespace || Semantics::DefMap::PROGRAM
-      target = TypeExprParser.parse(text, @table, ns)
+      target = TypeExprParser.parse(text, @table, ns, file: site.file)
       t = @table[target]
       if t.kind.named? && (d = t.def_id)
         typedef_target(d, depth + 1) || target
@@ -3597,15 +3602,6 @@ module Opal::Types
       allow_private_macro || !(site.item.kind.macro? && site.item.visibility.private?)
     end
 
-    # A top-level `private macro` (`PROGRAM`) is file-private in Crystal
-    # (`Program#file_module`).
-    private def top_level_macro_visible?(site : Semantics::Site, anc : Semantics::TypeId) : Bool
-      return true unless anc == Semantics::DefMap::PROGRAM
-      return true unless site.item.kind.macro? && site.item.visibility.private?
-      file = @file
-      file.nil? || site.file == file
-    end
-
     # The macros named *name* visible from a type body or a type receiver:
     # the instance ancestors' macros, then `Object`'s for a module (the
     # compiler's `Type#lookup_macro` and `Call#in_macro_target`). Only
@@ -3631,14 +3627,47 @@ module Opal::Types
     # included at the top level (`include Spec::Methods` gives `describe`,
     # `it`), nearest first: the program's own defs, then the last include.
     # Instance methods only (a module's `def self.x` is not included).
+    # Top-level `private def` and `private macro` are file-private: in Crystal
+    # file-private defs shadow public PROGRAM defs, while public PROGRAM macros
+    # take precedence over file-private macros.
     def top_level_sites(name : String) : Array(MethodMatch)
       result = [] of MethodMatch
       map.ancestors(Semantics::DefMap::PROGRAM).each do |anc|
         sites = map[anc].members[name]? || next
-        sites.each do |s|
-          next unless s.item.kind.def? || s.item.kind.macro?
-          next unless top_level_macro_visible?(s, anc)
-          result << MethodMatch.new(s, anc, {} of String => TyId)
+        if anc == Semantics::DefMap::PROGRAM
+          if file = @file
+            priv_defs = [] of MethodMatch
+            pub_defs = [] of MethodMatch
+            pub_macros = [] of MethodMatch
+            priv_macros = [] of MethodMatch
+            sites.each do |s|
+              if s.item.kind.def?
+                if s.item.visibility.private?
+                  priv_defs << MethodMatch.new(s, anc, {} of String => TyId) if s.file == file
+                else
+                  pub_defs << MethodMatch.new(s, anc, {} of String => TyId)
+                end
+              elsif s.item.kind.macro?
+                if s.item.visibility.private?
+                  priv_macros << MethodMatch.new(s, anc, {} of String => TyId) if s.file == file
+                else
+                  pub_macros << MethodMatch.new(s, anc, {} of String => TyId)
+                end
+              end
+            end
+            result.concat(priv_defs.empty? ? pub_defs : priv_defs)
+            result.concat(pub_macros.empty? ? priv_macros : pub_macros)
+          else
+            sites.each do |s|
+              next unless s.item.kind.def? || s.item.kind.macro?
+              result << MethodMatch.new(s, anc, {} of String => TyId)
+            end
+          end
+        else
+          sites.each do |s|
+            next unless s.item.kind.def? || s.item.kind.macro?
+            result << MethodMatch.new(s, anc, {} of String => TyId)
+          end
         end
         # Nearer declarations shadow included ones of the same name.
         break unless result.empty?
@@ -3680,7 +3709,7 @@ module Opal::Types
           next
         end
         tparams = CallResolver.signature_tparams(map, @table, m.owner, sig, m.bindings)
-        t = TypeExprParser.parse(r, @table, m.owner, tparams, c.self_type)
+        t = TypeExprParser.parse(r, @table, m.owner, tparams, c.self_type, file: m.site.file)
         pt = @table[t]
         next unless pt.kind.proc?
         # Unbound `forall` vars stay open (`U` of `each_with_object` without
@@ -3721,7 +3750,7 @@ module Opal::Types
       (c.arg_params + c.named_params).each_with_index do |pi, i|
         next unless pi && (r = sig.params[pi].restriction) && (a = c.arg_types[i]?)
         next if sig.params[pi].kind.double_splat?
-        pattern = TypeExprParser.parse(r, @table, m.owner, tparams, c.self_type)
+        pattern = TypeExprParser.parse(r, @table, m.owner, tparams, c.self_type, file: m.site.file)
         Subst.unify(@table, pattern, as_ancestor(a, pattern), bindings)
       end
       close_owner_params(c, bindings) unless keep_open
@@ -3845,7 +3874,7 @@ module Opal::Types
         return still_open?(r) ? nil : r
       end
       tparams = CallResolver.signature_tparams(map, @table, m.owner, sig, m.bindings)
-      ret = TypeExprParser.parse(text, @table, m.owner, tparams, self_t)
+      ret = TypeExprParser.parse(text, @table, m.owner, tparams, self_t, file: m.site.file)
       # `def f : Void` returns nil (the compiler's `Void` return).
       return nil_t if ret == @table.void
       declared = Subst.apply(@table, ret, free_var_bindings(c, block_ret))
@@ -3957,7 +3986,7 @@ module Opal::Types
       sig = m.site.item.signature || return bindings
       if (!sig.free_vars.empty? || open) && block_ret && (bp = sig.params.find(&.kind.block?)) && (r = bp.restriction)
         tparams = CallResolver.signature_tparams(map, @table, m.owner, sig, m.bindings)
-        pt = TypeExprParser.parse(r, @table, m.owner, tparams, c.self_type)
+        pt = TypeExprParser.parse(r, @table, m.owner, tparams, c.self_type, file: m.site.file)
         if @table[pt].kind.proc?
           ret_pat = @table[pt].args.last
           Subst.unify(@table, ret_pat, as_ancestor(block_ret, ret_pat), bindings)
@@ -4391,7 +4420,7 @@ module Opal::Types
     end
 
     private def parse_type(text : String, e : HIR::Expr? = nil) : TyId
-      TypeExprParser.parse(text, @table, lookup_ns, @ctx.type_params, @ctx.self_type, typeofs: typeof_map(e))
+      TypeExprParser.parse(text, @table, lookup_ns, @ctx.type_params, @ctx.self_type, typeofs: typeof_map(e), file: @file)
     end
 
     # `typeof(...)` slices of *e*'s type text to their instance types

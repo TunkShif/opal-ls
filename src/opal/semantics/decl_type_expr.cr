@@ -67,8 +67,12 @@ module Opal::Semantics
 
     def write_digest(def_map : DefMap, io : IO) : Nil
       info = def_map[@id]
+      pf = def_map.file_private_owner(@id)
       if args = @type_args
         io << "G:" << info.full_name.bytesize << ':' << info.full_name << ':'
+        if pf
+          io << "F:" << pf.value << ':'
+        end
         io << (@metaclass ? '1' : '0') << ':' << args.size << '['
         args.each_with_index do |arg, i|
           io << ',' if i > 0
@@ -78,6 +82,9 @@ module Opal::Semantics
       else
         params = info.type_params.join(",")
         io << "T:" << info.full_name.bytesize << ':' << info.full_name << ':'
+        if pf
+          io << "F:" << pf.value << ':'
+        end
         io << params.bytesize << ':' << params << ':' << (@metaclass ? '1' : '0')
         if info.kind.alias?
           detail = info.sites.first?.try(&.item.detail) || ""
@@ -212,25 +219,25 @@ module Opal::Semantics
     MAX_PARSE_DEPTH   = 32
     MAX_GENERIC_DEPTH = 16
 
-    def self.parse(text : String, def_map : DefMap, scope : TypeId) : ResolvedType?
-      new(text, def_map, scope).run
+    def self.parse(text : String, def_map : DefMap, scope : TypeId, *, file : FileId? = nil) : ResolvedType?
+      new(text, def_map, scope, file: file).run
     end
 
     # Resolves *text* only when it syntactically denotes a single named type
     # path (optionally with balanced generic arguments, no `?`/`*`/`.class`/
     # union/tuple/proc syntax) and resolves to a non-metaclass named type
     # (following aliases, rejecting aliases to unions/nilables/metaclasses).
-    def self.parse_named_type_id(text : String, def_map : DefMap, scope : TypeId) : TypeId?
+    def self.parse_named_type_id(text : String, def_map : DefMap, scope : TypeId, *, file : FileId? = nil) : TypeId?
       t = text.strip
       return nil if t.empty?
       bare_path, has_args = extract_named_path(t) || return nil
-      if resolved = parse(t, def_map, scope)
+      if resolved = parse(t, def_map, scope, file: file)
         return (resolved.is_a?(ResolvedNamed) && !resolved.metaclass?) ? resolved.id : nil
       end
       return nil unless has_args
       # Non-type or variadic generic args (e.g. `StaticArray(Int32, 4)` or
       # `include VariadicMod(A, B)`): resolve the bare head path instead.
-      if head = parse(bare_path, def_map, scope)
+      if head = parse(bare_path, def_map, scope, file: file)
         return (head.is_a?(ResolvedNamed) && !head.metaclass?) ? head.id : nil
       end
       nil
@@ -311,11 +318,11 @@ module Opal::Semantics
       ns = info.namespace || DefMap::PROGRAM
 
       # Included modules (last included first), then superclass.
-      info.include_refs.reverse_each do |(text, _)|
-        walk_parent_binding(def_map, text, cur_id, ns, cur_local, visited, bindings, resolving_ancestors, depth, is_super: false)
+      info.include_refs.reverse_each do |(text, site)|
+        walk_parent_binding(def_map, text, cur_id, ns, cur_local, visited, bindings, resolving_ancestors, depth, is_super: false, file: site.file)
       end
-      info.superclass_refs.each do |(text, _)|
-        walk_parent_binding(def_map, text, cur_id, ns, cur_local, visited, bindings, resolving_ancestors, depth, is_super: true)
+      info.superclass_refs.each do |(text, site)|
+        walk_parent_binding(def_map, text, cur_id, ns, cur_local, visited, bindings, resolving_ancestors, depth, is_super: true, file: site.file)
       end
     end
 
@@ -331,22 +338,26 @@ module Opal::Semantics
       depth : Int32,
       *,
       is_super : Bool,
+      file : FileId? = nil,
     ) : Nil
       return unless resolving_ancestors.add?(cur_id)
       resolved = begin
         res = new(text, def_map, cur_id,
           resolving_ancestors: resolving_ancestors,
           preserve_identity_args: true,
+          file: file,
         ).run
         if is_super && res.is_a?(ResolvedNamed) && res.id == cur_id && fallback_ns != cur_id
           res = new(text, def_map, fallback_ns,
             resolving_ancestors: resolving_ancestors,
             preserve_identity_args: true,
+            file: file,
           ).run
         elsif res.nil? && fallback_ns != cur_id
           res = new(text, def_map, fallback_ns,
             resolving_ancestors: resolving_ancestors,
             preserve_identity_args: true,
+            file: file,
           ).run
         end
         res
@@ -403,11 +414,12 @@ module Opal::Semantics
     def self.expand_alias(def_map : DefMap, alias_id : TypeId) : ResolvedType?
       info = def_map[alias_id]
       return nil unless info.kind.alias?
-      target = info.sites.first?.try(&.item.detail) || return nil
+      site = info.sites.first? || return nil
+      target = site.item.detail || return nil
       ns = info.namespace || DefMap::PROGRAM
       expanding = {alias_id => 0}
       cycles_hit = Set(TypeId).new
-      new(target, def_map, ns, 1, 0, expanding, cycles_hit).run
+      new(target, def_map, ns, 1, 0, expanding, cycles_hit, file: site.file).run
     end
 
     @pos = 0
@@ -424,6 +436,7 @@ module Opal::Semantics
       @parse_depth : Int32 = 0,
       @resolving_ancestors : Set(TypeId) = Set(TypeId).new,
       @preserve_identity_args : Bool = false,
+      @file : FileId? = nil,
     )
     end
 
@@ -549,7 +562,7 @@ module Opal::Semantics
     private def resolve_path_expr(path : String, args : Array(ResolvedType)?) : ResolvedType?
       # Built-in `Union(A, B, ...)` generic syntax (matches `A | B`).
       if args && (path == "Union" || path == "::Union")
-        found = @def_map.lookup_path_raw(path, @scope)
+        found = @def_map.lookup_path_raw(path, @scope, file: @file)
         if found.nil? || @def_map[found].full_name == "Union"
           return make_union(args)
         end
@@ -582,7 +595,7 @@ module Opal::Semantics
         end
       end
 
-      id = @def_map.lookup_path_raw(path, @scope) || return nil
+      id = @def_map.lookup_path_raw(path, @scope, file: @file) || return nil
       finalize_resolved_id(id, args)
     end
 
@@ -596,7 +609,7 @@ module Opal::Semantics
       rest.split("::") do |seg|
         return nil if seg.empty?
         cur = @def_map.resolve_alias(cur)
-        cur = @def_map.lookup_path_item(seg, cur, lookup_self: false, lookup_in_namespace: false) || return nil
+        cur = @def_map.lookup_path_item(seg, cur, lookup_self: false, lookup_in_namespace: false, include_private: false) || return nil
       end
       cur
     end
@@ -644,7 +657,8 @@ module Opal::Semantics
       return nil if @alias_depth >= MAX_ALIAS_DEPTH
 
       info = @def_map[id]
-      target = info.sites.first?.try(&.item.detail) || return nil
+      site = info.sites.first? || return nil
+      target = site.item.detail || return nil
       alias_ns = info.namespace || DefMap::PROGRAM
 
       @expanding[id] = @in_generic_args
@@ -658,6 +672,7 @@ module Opal::Semantics
           @expanding,
           @cycles_hit,
           @parse_depth,
+          file: site.file,
         ).run
       ensure
         @expanding.delete(id)

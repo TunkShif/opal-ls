@@ -299,8 +299,8 @@ module Opal::Types
     private def superclass_args(def_id : Semantics::TypeId, args : Array(TyId), sup : Semantics::TypeId) : Array(TyId)?
       info = @def_map[def_id]
       bindings = generic_bindings(def_id, args)
-      info.superclass_refs.each do |(text, _)|
-        p = TypeExprParser.parse(text, self, info.namespace || Semantics::DefMap::PROGRAM, info.type_params)
+      info.superclass_refs.each do |(text, site)|
+        p = TypeExprParser.parse(text, self, info.namespace || Semantics::DefMap::PROGRAM, info.type_params, file: site.file)
         pt = self[p]
         next unless pt.kind.named? && pt.def_id == sup
         return pt.args.map { |a| Subst.apply(self, a, bindings) }
@@ -354,15 +354,15 @@ module Opal::Types
         info.type_params.each_with_index { |p, i| local[p] = targs[i]? || unknown }
         ns = info.namespace || Semantics::DefMap::PROGRAM
         self_t = named(tid, targs)
-        info.extend_refs.reverse_each do |(text, _, resolved)|
+        info.extend_refs.reverse_each do |(text, site, resolved)|
           parent = if text == "self"
                      {tid, targs}
                    elsif text.includes?('(')
-                     resolve_generic_ref(text, tid, ns, info.type_params, local, self_type: self_t)
+                     resolve_generic_ref(text, tid, ns, info.type_params, local, self_type: self_t, file: site.file)
                    elsif resolved
                      {resolved, [] of TyId}
                    else
-                     resolve_generic_ref(text, tid, ns, info.type_params, local, self_type: self_t)
+                     resolve_generic_ref(text, tid, ns, info.type_params, local, self_type: self_t, file: site.file)
                    end
           walk_generic_bindings(parent[0], parent[1], visited, ext_flat, ext_by_anc) if parent
         end
@@ -403,13 +403,13 @@ module Opal::Types
       by_anc[cur_id] = local unless local.empty?
 
       ns = info.namespace || Semantics::DefMap::PROGRAM
-      info.include_refs.each do |(text, _)|
-        if parent = resolve_generic_ref(text, cur_id, ns, info.type_params, local)
+      info.include_refs.each do |(text, site)|
+        if parent = resolve_generic_ref(text, cur_id, ns, info.type_params, local, file: site.file)
           walk_generic_bindings(parent[0], parent[1], visited, flat, by_anc)
         end
       end
-      info.superclass_refs.each do |(text, _)|
-        if parent = resolve_generic_ref(text, ns, ns, info.type_params, local)
+      info.superclass_refs.each do |(text, site)|
+        if parent = resolve_generic_ref(text, ns, ns, info.type_params, local, file: site.file)
           walk_generic_bindings(parent[0], parent[1], visited, flat, by_anc)
         end
       end
@@ -423,20 +423,21 @@ module Opal::Types
       local : Hash(String, TyId),
       *,
       self_type : TyId? = nil,
+      file : FileId? = nil,
     ) : {Semantics::TypeId, Array(TyId)}?
       if text.includes?('(')
-        pattern = TypeExprParser.parse(text, self, primary_ns, type_params, self_type)
+        pattern = TypeExprParser.parse(text, self, primary_ns, type_params, self_type, file: file)
         pt = self[pattern]
         if (!pt.kind.named? || pt.def_id.nil?) && primary_ns != fallback_ns
-          pattern = TypeExprParser.parse(text, self, fallback_ns, type_params, self_type)
+          pattern = TypeExprParser.parse(text, self, fallback_ns, type_params, self_type, file: file)
           pt = self[pattern]
         end
         return nil unless pt.kind.named? && (tid = pt.def_id)
         mapped = pt.args.map { |a| Subst.apply(self, a, local) }
         {tid, mapped}
       else
-        tid = @def_map.lookup_path(text, primary_ns) ||
-              (primary_ns != fallback_ns ? @def_map.lookup_path(text, fallback_ns) : nil) ||
+        tid = @def_map.lookup_path(text, primary_ns, file: file) ||
+              (primary_ns != fallback_ns ? @def_map.lookup_path(text, fallback_ns, file: file) : nil) ||
               return nil
         {tid, [] of TyId}
       end

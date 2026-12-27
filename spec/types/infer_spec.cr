@@ -2734,4 +2734,98 @@ describe "Types::Infer heredocs" do
     type_of_local(r, "mixed").should eq "Array(String | Int32)"
     type_of_local(r, "elem").should eq "String | Int32"
   end
+
+  it "isolates top-level file-private types, constants, and defs per file" do
+    parser = Syntax::Parser.new
+    map = Semantics::DefMap.new
+    prelude_tree = parser.parse(PRELUDE)
+    a_src = <<-CR
+      private class Helper
+        def val : Int32
+          1
+        end
+      end
+
+      private CONST = 1
+
+      private def top_fn : Int32
+        1
+      end
+
+      def pub_fn : Bool
+        true
+      end
+      CR
+    b_src = <<-CR
+      private class Helper
+        def val : String
+          "b"
+        end
+      end
+
+      private CONST = "b"
+
+      private def top_fn : String
+        "b"
+      end
+
+      private def pub_fn : Int32
+        42
+      end
+
+      def check_b
+        h = Helper.new.val
+        c = CONST
+        f = top_fn
+        p = pub_fn
+      end
+      CR
+    c_src = <<-CR
+      def check_c
+        c = CONST
+        f = top_fn
+        p = pub_fn
+      end
+      CR
+
+    tree_a = parser.parse(a_src)
+    tree_b = parser.parse(b_src)
+    tree_c = parser.parse(c_src)
+    map.add_file(FileId.new(0), Items::Lower.lower(prelude_tree))
+    map.add_file(FileId.new(1), Items::Lower.lower(tree_a))
+    map.add_file(FileId.new(2), Items::Lower.lower(tree_b))
+    map.add_file(FileId.new(3), Items::Lower.lower(tree_c))
+
+    table = Types::TypeTable.new(map)
+    trees = {0 => prelude_tree, 1 => tree_a, 2 => tree_b, 3 => tree_c}
+    loader = ->(site : Semantics::Site) { def_node_in(trees, site) }
+
+    run_def = ->(fid : UInt32, src : String, tree : Syntax::Tree, name : String) do
+      node = nil.as(Syntax::Node?)
+      tree.root.walk do |n|
+        node = n if n.kind.method_def? && n.field(Syntax::Field::Name).try(&.text) == name
+        node.nil?
+      end
+      body = HIR::LowerBody.lower(node.not_nil!)
+      ctx = Types::DefContext.new(Semantics::DefMap::PROGRAM, table.unknown, [] of String)
+      inf = Types::Infer.new(body, ctx, table)
+      inf.file = FileId.new(fid)
+      inf.source_loader = loader
+      inf.summaries = Types::Summaries.new(table)
+      {inf.with_source(src).run, body, src, table}
+    end
+
+    rb = run_def.call(2_u32, b_src, tree_b, "check_b")
+    type_of_local(rb, "h").should eq "String"
+    type_of_local(rb, "c").should eq "String"
+    type_of_local(rb, "f").should eq "String"
+    # File-private `pub_fn` in b_src shadows public `pub_fn` from a_src.
+    type_of_local(rb, "p").should eq "Int32"
+
+    rc = run_def.call(3_u32, c_src, tree_c, "check_c")
+    # Neither file's private CONST or private def leaks into c_src.
+    type_of_local(rc, "c").should eq "?"
+    type_of_local(rc, "f").should eq "?"
+    type_of_local(rc, "p").should eq "Bool"
+  end
 end

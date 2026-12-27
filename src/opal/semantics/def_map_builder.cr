@@ -466,6 +466,7 @@ module Opal::Semantics
                             old_inlines,
                             new_inlines,
                             old_to_new_item,
+                            file: file,
                           )
 
       file_exps = def_map.expansions.for_file(file)
@@ -793,6 +794,7 @@ module Opal::Semantics
                               new_span_map,
                               new_raw_ranges,
                               new_mapped_ns,
+                              file: file,
                             )
 
         prepared_updates << {exp, new_call_range, new_exp_text, new_span_map, new_child_tree.items, new_mapped_ns, new_call_text_hash}
@@ -802,7 +804,7 @@ module Opal::Semantics
         return false if child_exps.any? { |c| c.call_order.nil? }
 
         nested_calls = [] of {Items::MacroCall, TypeId}
-        return false unless collect_tree_macro_calls(def_map, new_child_tree, scope_ns, nested_calls)
+        return false unless collect_tree_macro_calls(def_map, new_child_tree, scope_ns, nested_calls, file: file)
 
         child_by_key = {} of {TypeId, UInt32, String} => Expansion
         child_exps.each do |c|
@@ -1456,7 +1458,7 @@ module Opal::Semantics
 
     private def lookup_macro_in(def_map : DefMap, call : Items::MacroCall, ns : TypeId, call_file : FileId) : {Site, TypeId, TypeId}?
       if recv = call.receiver
-        target = DeclHost.resolve_type(def_map, recv, ns) || return nil
+        target = DeclHost.resolve_type(def_map, recv, ns, file: call_file) || return nil
         found = search_type_macros_in(def_map, call, ancestors_with_object_in(def_map, target), call_file, explicit: true, eval_scope: target)
         return nil if found.is_a?(MacroLookupStop)
         return found
@@ -2282,7 +2284,7 @@ module Opal::Semantics
     ) : Nil
       set = hook_name == "included" ? @types_with_included : @types_with_extended
       return if set.empty?
-      mod_id = DeclHost.resolve_type(@def_map, mod_path, ns) || return
+      mod_id = DeclHost.resolve_type(@def_map, mod_path, ns, file: file) || return
       return unless set.includes?(mod_id)
       hooks = (@def_map[mod_id].members[hook_name]? || [] of Site).select(&.item.kind.macro?)
       hooks.each do |hook_site|
@@ -3006,6 +3008,8 @@ module Opal::Semantics
       old_inline_dest : Array(Items::InlineMacro),
       new_inline_dest : Array(Items::InlineMacro),
       old_to_new : Hash(UInt64, Items::Item),
+      *,
+      file : FileId? = nil,
     ) : Bool
       return false unless old_items.size == new_items.size && old_scope_calls.size == new_scope_calls.size
       return false unless inline_macros_match?(old_inlines, new_inlines)
@@ -3022,7 +3026,7 @@ module Opal::Semantics
 
         if old_it.kind.namespace?
           next if Items::Cond.all(old_it.conditions, @flags) == false
-          child_ns = resolve_item_namespace(def_map, old_it, ns) || return false
+          child_ns = resolve_item_namespace(def_map, old_it, ns, file: file) || return false
           return false unless collect_matching_calls(
                                 def_map,
                                 old_it.children,
@@ -3037,6 +3041,7 @@ module Opal::Semantics
                                 old_inline_dest,
                                 new_inline_dest,
                                 old_to_new,
+                                file: file,
                               )
         end
       end
@@ -3060,6 +3065,8 @@ module Opal::Semantics
       span_map : Macros::SpanMap,
       raw_ranges : Hash(UInt64, TextRange),
       dest : Array({FileId, TextRange, TypeId}),
+      *,
+      file : FileId? = nil,
     ) : Bool
       return false unless old_items.size == new_items.size
       old_items.each_with_index do |old_it, i|
@@ -3067,7 +3074,7 @@ module Opal::Semantics
         return false unless old_it.kind == new_it.kind && old_it.name == new_it.name
         next unless old_it.kind.namespace?
         next if Items::Cond.all(old_it.conditions, @flags) == false
-        target = resolve_item_namespace(def_map, old_it, ns) || return false
+        target = resolve_item_namespace(def_map, old_it, ns, file: file) || return false
         if raw_range = raw_ranges[new_it.object_id]?
           child_ns_ranges = new_it.children.compact_map do |c|
             raw_ranges[c.object_id]? if c.kind.namespace?
@@ -3086,19 +3093,24 @@ module Opal::Semantics
                               span_map,
                               raw_ranges,
                               dest,
+                              file: file,
                             )
       end
       true
     end
 
-    private def resolve_item_namespace(def_map : DefMap, item : Items::Item, parent_ns : TypeId) : TypeId?
+    private def resolve_item_namespace(def_map : DefMap, item : Items::Item, parent_ns : TypeId, *, file : FileId? = nil) : TypeId?
       h = item.header
       path = h ? h.path : [item.name]
-      cur = (h && h.global) ? DefMap::PROGRAM : parent_ns
+      global = !!(h && h.global)
+      if parent_ns == DefMap::PROGRAM && item.visibility.private? && !global && path.size == 1
+        return file.try { |f| def_map.file_types(f).try(&.[path[0]]?) }
+      end
+      cur = global ? DefMap::PROGRAM : parent_ns
       path.each_with_index do |seg, i|
         last = i == path.size - 1
         if i == 0 && !last
-          cur = def_map.lookup_path_item(seg, cur, lookup_self: true, lookup_in_namespace: true) || return nil
+          cur = def_map.lookup_path_item(seg, cur, lookup_self: true, lookup_in_namespace: true, file: global ? nil : file, include_private: true) || return nil
         else
           cur = def_map[cur].types[seg]? || return nil
         end
@@ -3166,9 +3178,11 @@ module Opal::Semantics
       tree : Items::ItemTree,
       ns : TypeId,
       dest : Array({Items::MacroCall, TypeId}),
+      *,
+      file : FileId? = nil,
     ) : Bool
       tree.macro_calls.each { |c| dest << {c, ns} }
-      collect_item_macro_calls(def_map, tree.items, ns, dest)
+      collect_item_macro_calls(def_map, tree.items, ns, dest, file: file)
     end
 
     private def collect_item_macro_calls(
@@ -3176,13 +3190,15 @@ module Opal::Semantics
       items : Array(Items::Item),
       ns : TypeId,
       dest : Array({Items::MacroCall, TypeId}),
+      *,
+      file : FileId? = nil,
     ) : Bool
       items.each do |item|
         next unless item.kind.namespace?
         next if Items::Cond.all(item.conditions, @flags) == false
-        child_ns = resolve_item_namespace(def_map, item, ns) || return false
+        child_ns = resolve_item_namespace(def_map, item, ns, file: file) || return false
         item.macro_calls.each { |c| dest << {c, child_ns} }
-        return false unless collect_item_macro_calls(def_map, item.children, child_ns, dest)
+        return false unless collect_item_macro_calls(def_map, item.children, child_ns, dest, file: file)
       end
       true
     end
@@ -3400,7 +3416,7 @@ module Opal::Semantics
           return nil unless item_shallow_declaration_digest(old_it) == item_shallow_declaration_digest(new_it)
           statement_pairs << {old_it.range, new_it.range}
           move_pairs << {old_it, new_it}
-          child_ns = resolve_item_namespace(def_map, old_it, ns) || return nil
+          child_ns = resolve_item_namespace(def_map, old_it, ns, file: file) || return nil
           merged_children = collect_non_macro_or_def_scope(
             def_map: def_map,
             file: file,
