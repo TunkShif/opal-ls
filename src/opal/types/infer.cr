@@ -1316,6 +1316,12 @@ module Opal::Types
     private def const_type(e : HIR::Expr) : TyId
       text = e.name || return @table.unknown
       shadowed = !map.shadowing_constant_owner(text, lookup_ns, file: @file).nil?
+      # Type parameter in scope (`class Box(T)`, `forall T`) used as a value
+      # (`T.new`, `foo(T)`): metaclass of the (substituted) parameter.
+      if !shadowed && !text.includes?("::") && (tp = @ctx.scope(@table)[text]?)
+        resolved = Subst.apply(@table, tp, self_receiver_bindings)
+        return @table.metaclass(resolved) unless @table.unknown?(resolved)
+      end
       # `alias IntP = Pointer(Int32)` keeps its args through the parser
       # (lookup_path alone drops them).
       if !shadowed && !text.includes?('(') && (raw = alias_at(text)) && map[raw].kind.alias?
@@ -1445,7 +1451,8 @@ module Opal::Types
     private def generic_self(id : Semantics::TypeId, e : HIR::Expr) : TyId
       text = e.name.not_nil!
       return @table.named(id) unless text.includes?('(')
-      TypeExprParser.parse(text, @table, lookup_ns, @ctx.scope(@table), typeofs: typeof_map(e), file: @file)
+      t = TypeExprParser.parse(text, @table, lookup_ns, @ctx.scope(@table), typeofs: typeof_map(e), file: @file)
+      Subst.apply(@table, t, self_receiver_bindings)
     end
 
     @const_cache = {} of {Int32, UInt32, String} => TyId
@@ -1749,22 +1756,36 @@ module Opal::Types
     # -- ivars ------------------------------------------------------------------
 
     @ivar_cache = {} of String => TyId
+    @self_receiver_bindings : Hash(TyId, TyId)? = nil
+
+    # Concrete receiver generic bindings for the enclosing body (empty when
+    # `self_type` is uninstantiated, unknown, or non-named). Used so ivars
+    # and type expressions inside summarized bodies (`[] of V`, `x.as(V)`)
+    # resolve directly in caller space.
+    private def self_receiver_bindings : Hash(TyId, TyId)
+      @self_receiver_bindings ||= begin
+        if owner = owner_type_id
+          st = @table[self_for(@ctx.self_type)]
+          if st.kind.named? && (sid = st.def_id) && st.args.size == map[sid].type_params.size
+            bindings = @table.generic_bindings_for(sid, st.args, owner)
+            concrete = bindings.reject { |k, v| v == k || @table.unknown?(v) }
+            concrete.empty? ? Subst::EMPTY : concrete
+          else
+            Subst::EMPTY
+          end
+        else
+          Subst::EMPTY
+        end
+      end
+    end
 
     # Declared ivar type from the owner and its ancestors: `@x : T`,
     # accessor macros, `def initialize(@x : T)`.
     private def ivar_type(name : String, class_var : Bool) : TyId
       @ivar_cache[name] ||= begin
         t = lookup_ivar_type(owner_type_id, name, class_var)
-        if !class_var && !@table.unknown?(t) && (owner = owner_type_id)
-          st = @table[@ctx.self_type]
-          st = @table[st.args[0]] if st.kind.metaclass?
-          if st.kind.named? && (sid = st.def_id) && st.args.size == map[sid].type_params.size
-            bindings = @table.generic_bindings_for(sid, st.args, owner)
-            if bindings.any? { |_, v| !@table.unknown?(v) }
-              concrete = bindings.reject { |_, v| @table.unknown?(v) }
-              t = Subst.apply(@table, t, concrete) unless concrete.empty?
-            end
-          end
+        if !class_var && !@table.unknown?(t)
+          t = Subst.apply(@table, t, self_receiver_bindings)
         end
         t
       end
@@ -4050,6 +4071,7 @@ module Opal::Types
     private def contains_callee_param?(t : TyId, callee_scope : UInt64, open_owner : Semantics::TypeId?) : Bool
       ty = @table[t]
       if ty.kind.type_param?
+        return false if @ctx.scope(@table).values.includes?(t)
         return true if callee_scope != 0_u64 && ty.def_scope == callee_scope
         return true if open_owner && ty.def_id == open_owner && ty.def_scope == 0_u64
         return false
@@ -4213,7 +4235,6 @@ module Opal::Types
         owner = map[m.owner]
         fvars = sig.try(&.free_vars) || [] of String
         tparams = owner.type_params + fvars
-        param_names(c.self_type, tparams)
         pscope = @table.param_scope(m.owner, fvars, m.site.item.object_id)
         ctx = DefContext.new(m.owner, body_self, tparams, pscope)
         n = sig.try(&.params.size) || 0
@@ -4372,17 +4393,6 @@ module Opal::Types
       result
     end
 
-    # Adds the type param names mentioned in *t* to *names*.
-    private def param_names(t : TyId, names : Array(String), depth = 0) : Nil
-      return if depth > 8
-      ty = @table[t]
-      if ty.kind.type_param?
-        names << ty.param.not_nil! unless names.includes?(ty.param.not_nil!)
-      else
-        ty.args.each { |a| param_names(a, names, depth + 1) }
-      end
-    end
-
     # Signature-indexed args → order of param bindings in the body (block
     # params are bindings too; `*`/`**` markers without names are not).
     private def positional_param_args(sig : Items::Signature?, args : Array(TyId)) : Array(TyId)
@@ -4409,12 +4419,13 @@ module Opal::Types
     end
 
     # Joined types of each `yield` argument in the candidate's body, with
-    # the receiver's generic bindings.
+    # the receiver's and call arguments' generic/`forall` bindings.
     private def yield_summary(m : MethodMatch, receiver_type : TyId, c : CallCandidate? = nil, block_ret : TyId? = nil) : Array(TyId)
       return [] of TyId if summary_depth <= 0
       cand = c || return [] of TyId
+      bindings = block_ret ? free_var_bindings(cand, block_ret) : arg_bindings(cand)
       summary(cand, block_ret, for_yields: true).yields.map do |t|
-        r = Subst.apply(@table, t, m.bindings)
+        r = Subst.apply(@table, t, bindings)
         still_open?(r, cand) ? @table.unknown : r
       end
     end
@@ -4470,6 +4481,8 @@ module Opal::Types
       def_scope : UInt64,
     ) : Hash(String, TyId)?
       result = {} of String => TyId
+      owner_info = map[owner]
+      intrinsic_t = owner_info.type_params.empty? && owner_info.full_name.in?("Tuple", "NamedTuple")
       # Inherited bindings first, then owner's own params, then method `forall` vars.
       3.times do |tier|
         {recv_bindings, call_bindings}.each do |src|
@@ -4485,6 +4498,7 @@ module Opal::Types
                        0
                      end
             next unless k_tier == tier
+            next if k_tier == 0 && intrinsic_t && name == "T"
             result[name] = v
           end
         end
@@ -4493,7 +4507,8 @@ module Opal::Types
     end
 
     private def parse_type(text : String, e : HIR::Expr? = nil) : TyId
-      TypeExprParser.parse(text, @table, lookup_ns, @ctx.scope(@table), @ctx.self_type, typeofs: typeof_map(e), file: @file)
+      t = TypeExprParser.parse(text, @table, lookup_ns, @ctx.scope(@table), @ctx.self_type, typeofs: typeof_map(e), file: @file)
+      Subst.apply(@table, t, self_receiver_bindings)
     end
 
     # `typeof(...)` slices of *e*'s type text to their instance types

@@ -134,10 +134,17 @@ module Opal::Types
 
     # Builds a `name => scoped TypeParam TyId` map for *owner*'s own type
     # parameters plus optional `forall` free vars scoped to *def_scope*.
+    # `Tuple` and `NamedTuple` have a compiler-intrinsic `T` type parameter
+    # (not declared in source) that shadows any included module's `T`
+    # (such as `Comparable(Tuple)`).
     def param_scope(owner : Semantics::TypeId?, free_vars : Enumerable(String)? = nil, def_scope : UInt64 = 0_u64) : Hash(String, TyId)
       scope = {} of String => TyId
       if owner && owner != Semantics::DefMap::PROGRAM
-        @def_map[owner].type_params.each { |p| scope[p] = type_param(p, owner) }
+        info = @def_map[owner]
+        info.type_params.each { |p| scope[p] = type_param(p, owner) }
+        if info.type_params.empty? && info.full_name.in?("Tuple", "NamedTuple")
+          scope["T"] = type_param("T", owner)
+        end
       end
       free_vars.try &.each { |p| scope[p] = type_param(p, nil, def_scope) }
       scope

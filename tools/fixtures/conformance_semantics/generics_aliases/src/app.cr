@@ -116,3 +116,61 @@ class ShowAction
 end
 
 _ = {run_alias_literal, ShowAction.new.run}
+
+class StringKeyCache(T)
+  @cache = {} of String => T
+
+  def get(key : String)
+    value = @cache.fetch(key, nil)
+    # ^ hover:T?
+    first = @cache.first
+    # ^ hover:"Tuple(String, T)"
+    {value, first}
+  end
+end
+
+module ItemMixin(T)
+end
+
+class WrappedContainer(K, V)
+  include ItemMixin({K, V})
+  @val : V? = nil
+
+  def unwrap : V?
+    @val
+  end
+
+  def fetch_or(default)
+    unwrap || default
+  end
+
+  def each_val(&)
+    if v = unwrap
+      yield v
+    end
+  end
+
+  def tap_val(&)
+    yield if @val
+  end
+end
+
+class WrappedHolder(T)
+  @box = WrappedContainer(String, T).new
+
+  def exercise
+    fetched = @box.fetch_or(nil)
+    # ^ hover:T?
+    @box.each_val do |item|
+      #               ^ hover:T
+      copied = item
+      # ^ hover:T
+      _ = copied
+    end
+    tapped = @box.tap_val { self }
+    # ^ hover:WrappedHolder(T)?
+    {fetched, tapped}
+  end
+end
+
+_ = {StringKeyCache(Int32).new, WrappedHolder(Int32).new}

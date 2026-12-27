@@ -2828,4 +2828,249 @@ describe "Types::Infer heredocs" do
     type_of_local(rc, "f").should eq "?"
     type_of_local(rc, "p").should eq "Bool"
   end
+
+  # Regression coverage for #50.
+  it "avoids capturing caller TypeParams across delegating summaries, yields, and block returns" do
+    src = <<-CR
+      module ItemMixin(T)
+        def first_item : T
+          raise ""
+        end
+      end
+
+      class Container(K, V)
+        include ItemMixin({K, V})
+        @val : V? = nil
+
+        def unwrap : V?
+          @val
+        end
+
+        def fetch_or(default)
+          unwrap || default
+        end
+
+        def fetch_via_block(default)
+          fetch_block { default }
+        end
+
+        def fetch_block(&)
+          if v = unwrap
+            v
+          else
+            yield
+          end
+        end
+
+        def each_val(&)
+          if v = unwrap
+            yield v
+          end
+        end
+
+        def tap_val(&)
+          yield if @val
+        end
+
+        def make_list
+          [] of V
+        end
+      end
+
+      class PlainBox(T)
+        def tap_self(&)
+          yield if true
+        end
+      end
+
+      class Helper
+        def inner(x)
+          x
+        end
+
+        def outer(x)
+          inner(x)
+        end
+      end
+
+      class Holder(T)
+        @box : Container(String, T) = Container(String, T).new
+        @plain : PlainBox(Int32) = PlainBox(Int32).new
+        @helper : Helper = Helper.new
+
+        def check
+          v1 = @box.fetch_or(nil)
+          v2 = @box.fetch_via_block(nil)
+          e = @box.first_item
+          y = @box.each_val do |v|
+            x = v
+          end
+          r1 = @box.tap_val { self }
+          r2 = @plain.tap_self { self }
+          lst = @box.make_list
+          fwd = @helper.outer(v1)
+          {v1, v2, e, y, r1, r2, lst, fwd}
+        end
+      end
+      CR
+    r = infer(src, line_of_def: -1)
+    type_of_local(r, "v1").should eq "T?"
+    type_of_local(r, "v2").should eq "T?"
+    type_of_local(r, "e").should eq "Tuple(String, T)"
+    type_of_local(r, "v").should eq "T"
+    type_of_local(r, "x").should eq "T"
+    type_of_local(r, "y").should eq "T?"
+    type_of_local(r, "r1").should eq "Holder(T)?"
+    type_of_local(r, "r2").should eq "Holder(T)?"
+    type_of_local(r, "lst").should eq "Array(T)"
+    type_of_local(r, "fwd").should eq "T?"
+  end
+
+  it "isolates nested and recursive forall vars, scopes ancestor bindings, and unifies inherited initialize" do
+    r = infer(<<-CR, line_of_def: -1)
+      module BaseMixin
+        def missing_u : U
+          raise ""
+        end
+      end
+
+      module Sibling(U)
+      end
+
+      class Child
+        include BaseMixin
+        include Sibling(Int32)
+      end
+
+      class GenericBase(T)
+        @x : T
+
+        def initialize(@x : T)
+        end
+
+        def value : T
+          @x
+        end
+      end
+
+      class GenericSub(U) < GenericBase(U)
+      end
+
+      def inner_wrap(y : T) forall T
+        [] of T
+      end
+
+      def outer_wrap(x : T) forall T
+        inner_wrap(x)
+      end
+
+      def rec_id(x : T) : T forall T
+        if true
+          x
+        else
+          rec_id(x)
+        end
+      end
+
+      def check_all(v : Int32)
+        leaked = Child.new.missing_u
+        sub = GenericSub.new("hi")
+        sub_val = sub.value
+        wrapped = outer_wrap(v)
+        rec = rec_id(v)
+        {leaked, sub, sub_val, wrapped, rec}
+      end
+      CR
+    type_of_local(r, "leaked").should eq "?"
+    type_of_local(r, "sub").should eq "GenericSub(String)"
+    type_of_local(r, "sub_val").should eq "String"
+    type_of_local(r, "wrapped").should eq "Array(Int32)"
+    type_of_local(r, "rec").should eq "Int32"
+  end
+
+  it "substitutes argument-bound forall vars into yield summaries" do
+    r = infer(<<-CR, line_of_def: -1)
+      class ParserCtx
+        def read_alias(type : T.class, &) forall T
+          v = uninitialized T
+          yield v
+        end
+      end
+
+      def parse_via_alias(ctx : ParserCtx, type : T.class) forall T
+        ctx.read_alias(T) do |obj|
+          return obj
+        end
+        uninitialized_t = uninitialized T
+        uninitialized_t
+      end
+
+      class GroupBox(T)
+        def in_groups(filled_up_with : U = nil, &) forall U
+          arr = [] of T | U
+          yield arr
+        end
+      end
+
+      class Caller(T, U)
+        @ctx = ParserCtx.new
+        @box = GroupBox(T).new
+
+        def run(fill : U)
+          @ctx.read_alias(Caller(T, U)) do |alias_obj|
+            a = alias_obj
+          end
+          @ctx.read_alias(String) do |str_obj|
+            s = str_obj
+          end
+          parsed_str = parse_via_alias(@ctx, String)
+          parsed_int = parse_via_alias(@ctx, Int32)
+          @box.in_groups(fill) do |grp|
+            g = grp
+          end
+        end
+      end
+      CR
+    type_of_local(r, "alias_obj").should eq "Caller(T, U)"
+    type_of_local(r, "a").should eq "Caller(T, U)"
+    type_of_local(r, "str_obj").should eq "String"
+    type_of_local(r, "s").should eq "String"
+    type_of_local(r, "parsed_str").should eq "String"
+    type_of_local(r, "parsed_int").should eq "Int32"
+    type_of_local(r, "grp").should eq "Array(T | U)"
+    type_of_local(r, "g").should eq "Array(T | U)"
+  end
+
+  it "resolves Tuple.new splat restrictions without Comparable(Tuple) shadowing T" do
+    r = infer(<<-CR, line_of_def: -1)
+      module Comparable(T)
+      end
+
+      struct Tuple
+        include Comparable(Tuple)
+
+        def self.new(*args : *T)
+          args
+        end
+      end
+
+      def pair_only(*args : *Tuple(String, Int32))
+        args
+      end
+
+      def pair_only(*args : *Tuple(Int32, Int32))
+        :ints
+      end
+
+      def check_splats
+        t = Tuple.new("a", "b")
+        p1 = pair_only("x", 1)
+        p2 = pair_only(1, 2)
+        {t, p1, p2}
+      end
+      CR
+    type_of_local(r, "t").should eq "Tuple(String, String)"
+    type_of_local(r, "p1").should eq "Tuple(String, Int32)"
+    type_of_local(r, "p2").should eq "Symbol"
+  end
 end

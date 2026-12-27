@@ -416,8 +416,29 @@ module Opal::Types
     # Compatibility of *c* with one type combination.
     def compat(c : CallCandidate, site : CallSite, types : Array(TyId)) : Compatibility
       result = c.structural
+      splat_checked = false
       c.arg_params.each_with_index do |pi, i|
         next unless pi
+        # Splat type restriction (`*args : *T` or `*args : *Tuple(A, B)`):
+        # restricts the tuple of collected args, not each individual element.
+        if c.signature.try { |s| p = s.params[pi]; p.kind.splat? && p.restriction.try(&.lstrip.starts_with?('*')) }
+          next if splat_checked
+          splat_checked = true
+          r = restriction(c, pi) || next
+          rt = @table[r]
+          if rt.kind.tuple?
+            splat_indices = [] of Int32
+            c.arg_params.each_with_index { |pidx, idx| splat_indices << idx if pidx == pi }
+            return Compatibility::Incompatible unless splat_indices.size == rt.args.size
+            splat_indices.each_with_index do |idx, k|
+              result = result.worst(matches(types[idx], rt.args[k], site.args[idx].literal))
+              return result if result.incompatible?
+            end
+          elsif !rt.kind.type_param?
+            result = result.worst(Compatibility::Unknown)
+          end
+          next
+        end
         r = restriction(c, pi) || next
         result = result.worst(matches(types[i], r, site.args[i].literal))
         return result if result.incompatible?

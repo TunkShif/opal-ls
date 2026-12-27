@@ -346,9 +346,13 @@ changing it. Grammar quirks are in
   comment, and macro CST nodes, and validates `reflected_def_bodies_changed?`
   against raw `state.text`.
 - **Cached `TypeTable#generic_bindings`.** `generic_bindings` and
-  `generic_bindings_for` return cached hashes; callers extending the map (such
-  as `Infer#method_groups_all` binding `"R"` for `Proc`) must `.dup` before
-  mutating.
+  `generic_bindings_for` return cached `Hash(TyId, TyId)` maps keyed by scoped
+  `TypeParam` `TyId`s (`(def_id, def_scope, param)`); callers extending the map
+  (such as `Infer#method_groups_all` binding `R`/`T` for `Proc`/`Tuple`) must
+  `.dup` before mutating. `generic_bindings_for(def_id, args, ancestor)` walks
+  `ancestor`'s own hierarchy via its concrete inherited args (never merging
+  child or sibling bindings), and `Subst.apply` / `unify` substitute by `TyId`
+  identity so caller type parameters can never be captured across summary calls.
 - **`CompilerFacts.filter_source_defs` guardrails.** Never drop a method
   fact when its file's `ItemTree` had parse recovery (`tree.recovered`) or
   when the fact's byte offset falls inside any `MacroCall` (including
