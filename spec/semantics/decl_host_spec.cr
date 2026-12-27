@@ -224,7 +224,7 @@ describe DeclHost do
     map.add_file(f0, Items::Lower.lower(trees[f0]))
 
     child = map.lookup_path("Child").not_nil!
-    box = map.lookup_path("Box").not_nil!
+    box = map.lookup_path("Box", file: f0).not_nil!
     base = map.lookup_path("Base").not_nil!
     m1 = map.lookup_path("M1").not_nil!
     color = map.lookup_path("Color").not_nil!

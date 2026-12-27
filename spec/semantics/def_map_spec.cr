@@ -239,4 +239,143 @@ describe DefMap do
     name_of(map, map.lookup_path("Leaf::Nested")).should eq "Mix::Nested"
     map.subtypes(mix).should eq [leaf]
   end
+
+  it "isolates top-level file-private types per file and matches Crystal lookup precedence" do
+    map = build({
+      "a.cr" => <<-CR,
+        class Reference; end
+        class Shared
+          def pub_m; end
+        end
+        private class Example
+          def only_a; end
+          class Nested; end
+        end
+        private class Example
+          def also_a; end
+        end
+        class Example::Extra; end
+        def Example.from_a; end
+        private class Shared
+          def priv_a; end
+        end
+        private module MixA
+          def mix_a; end
+        end
+        private alias AliasA = Example
+        class UserA < Example
+          include MixA
+        end
+        module ScopeA
+          class Inner; end
+        end
+        CR
+      "b.cr" => <<-CR,
+        private class Example
+          def only_b; end
+        end
+        class Example
+          def public_example; end
+        end
+        CR
+    })
+    f0 = FileId.new(0_u32)
+    f1 = FileId.new(1_u32)
+
+    # Distinct TypeIds for file-private Example in a.cr, file-private Example in b.cr, and public Example.
+    ex_a = map.lookup_path("Example", file: f0).not_nil!
+    ex_b = map.lookup_path("Example", file: f1).not_nil!
+    ex_pub = map.lookup_path("::Example", file: f0).not_nil!
+    ex_no_file = map.lookup_path("Example").not_nil!
+
+    ex_a.should_not eq ex_b
+    ex_a.should_not eq ex_pub
+    ex_b.should_not eq ex_pub
+    ex_no_file.should eq ex_pub
+
+    map[ex_a].private_type?.should be_true
+    map[ex_a].private_file.should eq f0
+    map[ex_b].private_type?.should be_true
+    map[ex_b].private_file.should eq f1
+    map[ex_pub].private_type?.should be_false
+    map[ex_pub].private_file.should be_nil
+
+    # Reopening and explicit-receiver defs attach to the file's own private type.
+    map[ex_a].members.keys.sort.should eq ["also_a", "only_a", "self.from_a"]
+    map[ex_b].members.keys.sort.should eq ["only_b"]
+    map[ex_pub].members.keys.sort.should eq ["public_example"]
+
+    # Nested types inside a file-private type belong to that file's private owner.
+    nested_a = map.lookup_path("Example::Nested", file: f0).not_nil!
+    extra_a = map.lookup_path("Example::Extra", file: f0).not_nil!
+    map[nested_a].namespace.should eq ex_a
+    map[nested_a].private_type?.should be_false
+    map.file_private_owner(nested_a).should eq f0
+    map[extra_a].namespace.should eq ex_a
+    map.lookup_path("Example::Nested", file: f1).should be_nil
+    map.lookup_path("::Example::Nested", file: f0).should be_nil
+
+    # File-private Shared shadows public Shared in a.cr (including from inside ScopeA),
+    # while ::Shared and b.cr resolve public Shared.
+    scope_a = map.lookup_path("ScopeA", file: f0).not_nil!
+    shared_a = map.lookup_path("Shared", scope_a, file: f0).not_nil!
+    shared_pub = map.lookup_path("::Shared", scope_a, file: f0).not_nil!
+    shared_a.should_not eq shared_pub
+    map.lookup_path("Shared", file: f1).should eq shared_pub
+
+    # Superclass, include, and alias resolve file-private types in their declaring file.
+    user_a = map.lookup_path("UserA", file: f0).not_nil!
+    mix_a = map.lookup_path("MixA", file: f0).not_nil!
+    map.superclass(user_a).should eq ex_a
+    map.includes(user_a).should eq [mix_a]
+    map.lookup_path("AliasA", file: f0).should eq ex_a
+    map.lookup_path("AliasA", file: f1).should be_nil
+  end
+
+  it "enforces namespace-private visibility and file-private constant scoping" do
+    map = build({
+      "a.cr" => <<-CR,
+        module Outer
+          private class Secret; end
+          private LIMIT = 10
+          class Public; end
+        end
+        class Sub
+          include Outer
+        end
+        private TOP = 1
+        class TOP; end
+        CR
+      "b.cr" => <<-CR,
+        private TOP = 2
+        PUB = 3
+        CR
+    })
+    f0 = FileId.new(0_u32)
+    f1 = FileId.new(1_u32)
+    outer = map.lookup_path("Outer").not_nil!
+    sub = map.lookup_path("Sub").not_nil!
+
+    # Namespace-private type is visible unqualified in Outer and includers, hidden via Outer::Secret.
+    secret = map.lookup_path("Secret", outer).not_nil!
+    map[secret].private_type?.should be_true
+    map[secret].private_file.should be_nil
+    map.lookup_path("Secret", sub).should eq secret
+    map.lookup_path("Outer::Secret", outer).should be_nil
+    map.lookup_path("Outer::Secret").should be_nil
+    map.lookup_path("::Outer::Secret", include_private: true).should eq secret
+
+    # Namespace-private constant follows the same unqualified vs qualified rule.
+    map.lookup_constant_site(outer, "LIMIT", include_private: true).should_not be_nil
+    map.lookup_constant_site(sub, "LIMIT", include_private: true).should_not be_nil
+    map.lookup_constant_site(outer, "LIMIT", include_private: false).should be_nil
+
+    # Top-level file-private constants stay per-file and shadow public top-level types.
+    map.lookup_constant_site(DefMap::PROGRAM, "TOP", file: f0).not_nil![1].file.should eq f0
+    map.lookup_constant_site(DefMap::PROGRAM, "TOP", file: f1).not_nil![1].file.should eq f1
+    map.lookup_constant_site(DefMap::PROGRAM, "TOP", file: nil).should be_nil
+    map.shadowing_constant_owner("TOP", DefMap::PROGRAM, file: f0).should eq DefMap::PROGRAM
+    map.shadowing_constant_owner("TOP", DefMap::PROGRAM, file: nil).should be_nil
+    map.lookup_constant_site(DefMap::PROGRAM, "PUB", file: f0).not_nil![1].file.should eq f1
+  end
 end

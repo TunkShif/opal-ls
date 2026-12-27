@@ -63,6 +63,9 @@ module Opal::Semantics
     getter include_refs = [] of {String, Site}
     getter extend_refs = [] of {String, Site, TypeId?}
     property? private_type = false
+    # Set only for top-level file-private types (Crystal's per-file FileModule),
+    # stored in `DefMap#@file_types[file]` rather than `PROGRAM.types`.
+    property private_file : FileId? = nil
 
     def initialize(@id, @kind, @name, @full_name, @namespace)
     end
@@ -98,6 +101,8 @@ module Opal::Semantics
     # a map assembled without expansion.
     property stats : BuildStats = BuildStats::ZERO
     getter types = [] of TypeInfo
+    # Top-level file-private types per file (mirroring Crystal's FileModule).
+    @file_types = Hash(FileId, Hash(String, TypeId)).new
     getter flags : Set(String)
     getter expansions = ExpansionStore.new
     # Materialized compiler body and header for a macro def in this view.
@@ -148,6 +153,23 @@ module Opal::Semantics
 
     def program : TypeInfo
       @types[0]
+    end
+
+    # Top-level file-private types declared in *file*, if any.
+    def file_types(file : FileId) : Hash(String, TypeId)?
+      @file_types[file]?
+    end
+
+    # Declaring file if *id* is a top-level file-private type or nested inside one.
+    def file_private_owner(id : TypeId) : FileId?
+      cur = id.as(TypeId?)
+      while c = cur
+        if f = self[c].private_file
+          return f
+        end
+        cur = self[c].namespace
+      end
+      nil
     end
 
     def memory_stats
@@ -303,9 +325,9 @@ module Opal::Semantics
       resolved = if path == "self"
                    ns
                  elsif ns == PROGRAM
-                   program_path(path)
+                   program_path(path, file: site.file)
                  else
-                   lookup_path(path, ns)
+                   lookup_path(path, ns, file: site.file)
                  end
       self[ns].extend_refs << {path, site, resolved}
       record_segments(path, @ref_segments)
@@ -314,9 +336,9 @@ module Opal::Semantics
     # Owning type of a non-type member declared lexically inside *ns*.
     # `def Foo.bar` (receiver != "self") resolves `Foo` from *ns* (following
     # aliases and scoped/global paths, matching Crystal), falling back to *ns*.
-    def member_owner(ns : TypeId, item : Items::Item) : TypeId
+    def member_owner(ns : TypeId, item : Items::Item, file : FileId? = nil) : TypeId
       if item.kind.def? && (recv = item.signature.try(&.receiver)) && recv != "self"
-        return lookup_path(recv, ns) || ns
+        return lookup_path(recv, ns, file: file) || ns
       end
       ns
     end
@@ -324,7 +346,7 @@ module Opal::Semantics
     # Adds a single non-type member item to *ns* (or to its resolved explicit
     # receiver for `def Foo.bar`).
     def add_member(ns : TypeId, file : FileId, item : Items::Item) : Nil
-      owner = member_owner(ns, item)
+      owner = member_owner(ns, item, file)
       self[owner].members[member_key(item)] << Site.new(file, item)
       if owner != ns
         @member_owners[item.object_id] = owner
@@ -339,7 +361,7 @@ module Opal::Semantics
     # in source order for *file*, keeping same-file overloads aligned with a full
     # rebuild (`Docs#previous_overload_doc`).
     def insert_member(ns : TypeId, file : FileId, item : Items::Item) : Nil
-      owner = member_owner(ns, item)
+      owner = member_owner(ns, item, file)
       sites = self[owner].members[member_key(item)]
       site = Site.new(file, item)
       last_le = nil.as(Int32?)
@@ -368,7 +390,7 @@ module Opal::Semantics
     # Removes a previously added member *item* belonging to *file* from *ns*
     # (matched by `Item` object identity so same-name overloads stay intact).
     def remove_member(ns : TypeId, file : FileId, item : Items::Item) : Nil
-      owner = @member_owners.delete(item.object_id) || member_owner(ns, item)
+      owner = @member_owners.delete(item.object_id) || member_owner(ns, item, file)
       key = member_key(item)
       if sites = self[owner].members[key]?
         sites.reject! { |s| s.file == file && s.item.same?(item) }
@@ -390,7 +412,7 @@ module Opal::Semantics
 
     private def register_namespace(file : FileId, item : Items::Item, ns : TypeId) : TypeId
       site = Site.new(file, item)
-      target = declare_type(item, ns)
+      target = declare_type(file, item, ns)
       info = self[target]
       info.sites << site
       info.private_type = true if item.visibility.private?
@@ -433,21 +455,49 @@ module Opal::Semantics
 
     # Finds or creates the type for a declaration. `class A::B` inside `X`
     # declares B under `X::A` (compiler resolves `A` from X outwards; we
-    # create intermediate namespaces when missing).
-    private def declare_type(item : Items::Item, ns : TypeId) : TypeId
+    # create intermediate namespaces when missing). Top-level single-segment
+    # non-global `private` types live in `@file_types[file]` (Crystal's
+    # per-file `FileModule`) rather than `PROGRAM.types`.
+    private def declare_type(file : FileId, item : Items::Item, ns : TypeId) : TypeId
       h = item.header
       path = h ? h.path : [item.name]
-      cur = (h && h.global) ? PROGRAM : ns
+      global = !!(h && h.global)
+      if ns == PROGRAM && item.visibility.private? && !global && path.size == 1
+        return file_child_type(file, path[0], TypeKind.from(item.kind))
+      end
+      cur = global ? PROGRAM : ns
       path.each_with_index do |seg, i|
         last = i == path.size - 1
         if i == 0 && !last
-          cur = lookup_path_item(seg, cur, lookup_self: true, lookup_in_namespace: true) || child_type(cur, seg, TypeKind::Module)
+          cur = lookup_path_item(
+            seg, cur,
+            lookup_self: true,
+            lookup_in_namespace: true,
+            file: global ? nil : file,
+            include_private: true,
+          ) || child_type(cur, seg, TypeKind::Module)
         else
           kind = last ? TypeKind.from(item.kind) : TypeKind::Module
           cur = child_type(cur, seg, kind, declaring: last)
         end
       end
       cur
+    end
+
+    private def file_child_type(file : FileId, name : String, kind : TypeKind) : TypeId
+      bucket = (@file_types[file] ||= {} of String => TypeId)
+      if found = bucket[name]?
+        info = self[found]
+        info.kind = kind if info.sites.empty?
+        return found
+      end
+      id = TypeId.new(@types.size)
+      info = TypeInfo.new(id, kind, name, name, PROGRAM)
+      info.private_type = true
+      info.private_file = file
+      @types << info
+      bucket[name] = id
+      id
     end
 
     private def child_type(ns : TypeId, name : String, kind : TypeKind, declaring = false) : TypeId
@@ -470,12 +520,18 @@ module Opal::Semantics
 
     # Resolves a type path as written (e.g. `Foo::Bar`, `::IO`, `Array(T)`)
     # from the namespace *from*. Generic arguments are ignored.
-    @path_cache = {} of {String, TypeId} => TypeId?
+    # When *file* is given and *text* is not globally rooted (`::...`),
+    # top-level file-private types of *file* are checked before `PROGRAM`.
+    @path_cache = {} of {String, TypeId, FileId?} => TypeId?
 
-    def lookup_path(text : String, from : TypeId = PROGRAM) : TypeId?
-      key = {text, from}
+    def lookup_path(text : String, from : TypeId = PROGRAM, *, file : FileId? = nil, include_private : Bool = false) : TypeId?
+      if include_private
+        return lookup_path_uncached(text, from, file: file, include_private: true)
+      end
+      cache_file = (file && !text.starts_with?("::") && @file_types.has_key?(file)) ? file : nil
+      key = {text, from, cache_file}
       @path_cache.fetch(key) do
-        res = lookup_path_uncached(text, from)
+        res = lookup_path_uncached(text, from, file: cache_file, include_private: false)
         @path_cache[key] = res
         @path_cache_froms << from
         record_segments(text, @path_cache_segments)
@@ -483,42 +539,68 @@ module Opal::Semantics
       end
     end
 
-    private def lookup_path_uncached(text : String, from : TypeId) : TypeId?
-      lookup_path_raw(text, from).try { |id| resolve_alias(id) }
+    private def lookup_path_uncached(text : String, from : TypeId, *, file : FileId? = nil, include_private : Bool = false) : TypeId?
+      lookup_path_raw(text, from, file: file, include_private: include_private).try { |id| resolve_alias(id) }
     end
 
     # Like `lookup_path`, but an alias stays the alias (navigation: the
     # user wrote `Env`, not `Hash(String, String)`).
-    def lookup_path_raw(text : String, from : TypeId = PROGRAM) : TypeId?
+    def lookup_path_raw(text : String, from : TypeId = PROGRAM, *, file : FileId? = nil, include_private : Bool = false) : TypeId?
       path = DefMap.strip_generics(text)
       global = path.starts_with?("::")
       names = path.lchop("::").split("::")
       return nil if names.empty? || names.any?(&.empty?)
       cur = global ? PROGRAM : from
+      lookup_file = global ? nil : file
       names.each_with_index do |name, i|
         first = i == 0
         # An alias in the middle of a path stands for its target
         # (`ADI::Register` with `alias ADI = Athena::DependencyInjection`).
         cur = resolve_alias(cur) unless first
-        cur = lookup_path_item(name, cur, lookup_self: first, lookup_in_namespace: first) || return nil
+        cur = lookup_path_item(
+          name, cur,
+          lookup_self: first,
+          lookup_in_namespace: first,
+          file: first ? lookup_file : nil,
+          include_private: first || include_private,
+        ) || return nil
       end
       cur
     end
 
-    def lookup_path_item(name : String, from : TypeId, *, lookup_self : Bool, lookup_in_namespace : Bool) : TypeId?
+    def lookup_path_item(
+      name : String,
+      from : TypeId,
+      *,
+      lookup_self : Bool,
+      lookup_in_namespace : Bool,
+      file : FileId? = nil,
+      include_private : Bool = true,
+    ) : TypeId?
+      if from == PROGRAM && file
+        if found = @file_types[file]?.try(&.[name]?)
+          return found
+        end
+      end
       info = self[from]
       if found = info.types[name]?
-        return found
+        return (include_private || !self[found].private_type?) ? found : nil
       end
       return from if lookup_self && from != PROGRAM && info.name == name
       ancestors(from).each do |anc|
         next if anc == from
         if found = self[anc].types[name]?
-          return found
+          return (include_private || !self[found].private_type?) ? found : nil
         end
       end
       if lookup_in_namespace && (ns = info.namespace)
-        return lookup_path_item(name, ns, lookup_self: false, lookup_in_namespace: true)
+        return lookup_path_item(
+          name, ns,
+          lookup_self: false,
+          lookup_in_namespace: true,
+          file: file,
+          include_private: include_private,
+        )
       end
       nil
     end
@@ -527,13 +609,24 @@ module Opal::Semantics
     # expression) means, when it is found before any same-named type in the
     # scope walk from *from* outward (like the compiler: `Steam::Log = ...`
     # shadows `::Log` inside `Steam`). Nil for paths, or when a type wins.
-    def shadowing_constant_owner(name : String, from : TypeId) : TypeId?
+    def shadowing_constant_owner(name : String, from : TypeId, *, file : FileId? = nil) : TypeId?
       return nil if name.includes?("::") || name.includes?('(')
       cur = from.as(TypeId?)
       first = true
       while c = cur
+        if c == PROGRAM
+          if file
+            return nil if @file_types[file]?.try(&.has_key?(name))
+            if self[PROGRAM].members[name]?.try(&.any? { |s| s.item.kind.constant? && s.item.visibility.private? && s.file == file })
+              return PROGRAM
+            end
+          end
+          return nil if lookup_path_item(name, PROGRAM, lookup_self: false, lookup_in_namespace: false)
+          return PROGRAM if lookup_constant_site(PROGRAM, name, file: nil)
+          return nil
+        end
         return nil if lookup_path_item(name, c, lookup_self: first, lookup_in_namespace: false)
-        return c if lookup_member(c, name).any?(&.item.kind.constant?)
+        return c if lookup_constant_site(c, name)
         first = false
         cur = self[c].namespace
       end
@@ -547,7 +640,7 @@ module Opal::Semantics
       site = info.sites.first? || return id
       target = site.item.detail || return id
       ns = info.namespace || PROGRAM
-      found = lookup_path(target, ns)
+      found = lookup_path(target, ns, file: site.file)
       found && found != id ? resolve_alias(found, depth + 1) : id
     end
 
@@ -555,8 +648,8 @@ module Opal::Semantics
     def superclass(id : TypeId) : TypeId?
       info = self[id]
       ns = info.namespace || PROGRAM
-      info.superclass_refs.each do |(text, _)|
-        if found = lookup_path(text, ns)
+      info.superclass_refs.each do |(text, site)|
+        if found = lookup_path(text, ns, file: site.file)
           return found unless found == id
         end
       end
@@ -578,8 +671,8 @@ module Opal::Semantics
     BUILTIN_SUPERCLASS_NAMES = Set{"Object", "Reference", "Value", "Struct", "Number", "Int", "Float", "Enum"}
 
     private def implicit_superclass(info : TypeInfo) : TypeId?
-      return nil if info.full_name == "Object"
-      name = if builtin = BUILTIN_SUPERCLASSES[info.full_name]?
+      return nil if info.private_file.nil? && info.full_name == "Object"
+      name = if info.private_file.nil? && (builtin = BUILTIN_SUPERCLASSES[info.full_name]?)
                builtin
              else
                case info.kind
@@ -589,7 +682,7 @@ module Opal::Semantics
                else               nil
                end
              end
-      return nil unless name && info.full_name != name
+      return nil unless name && (info.private_file || info.full_name != name)
       found = program.types[name]?
       found == info.id ? nil : found
     end
@@ -601,29 +694,39 @@ module Opal::Semantics
         # Top-level `include M`: resolve M among the program's own types
         # (`lookup_path` from the program would ask for the program's
         # ancestors, i.e. this list, and stop at the cycle guard).
-        return info.include_refs.compact_map { |(text, _)| program_path(text) }.uniq
+        return info.include_refs.compact_map { |(text, site)| program_path(text, file: site.file) }.uniq
       end
       ns = info.namespace || PROGRAM
-      info.include_refs.compact_map do |(text, _)|
-        lookup_path(text, id) || lookup_path(text, ns)
+      info.include_refs.compact_map do |(text, site)|
+        lookup_path(text, id, file: site.file) || lookup_path(text, ns, file: site.file)
       end.uniq
     end
 
     # `Foo::Bar` from the top level without the program's includes.
-    private def program_path(text : String) : TypeId?
-      names = DefMap.strip_generics(text).lchop("::").split("::")
+    private def program_path(text : String, *, file : FileId? = nil) : TypeId?
+      path = DefMap.strip_generics(text)
+      global = path.starts_with?("::")
+      names = path.lchop("::").split("::")
+      return nil if names.empty? || names.any?(&.empty?)
       cur = PROGRAM
-      names.each { |n| cur = self[resolve_alias(cur)].types[n]? || return nil }
+      names.each_with_index do |n, i|
+        if i == 0 && !global && file && (priv = @file_types[file]?.try(&.[n]?))
+          cur = priv
+        else
+          cur = self[resolve_alias(cur)].types[n]? || return nil
+          return nil if i > 0 && self[cur].private_type?
+        end
+      end
       resolve_alias(cur)
     end
 
     # Extended modules; `extend self` resolves to the type itself.
     def extends(id : TypeId) : Array(TypeId)
       info = self[id]
-      info.extend_refs.compact_map do |(text, _, resolved)|
+      info.extend_refs.compact_map do |(text, site, resolved)|
         next resolve_alias(resolved) if resolved
         next id if text == "self"
-        id == PROGRAM ? program_path(text) : lookup_path(text, id)
+        id == PROGRAM ? program_path(text, file: site.file) : lookup_path(text, id, file: site.file)
       end.uniq
     end
 
@@ -781,21 +884,37 @@ module Opal::Semantics
     end
 
     # Nearest ancestor (starting at *owner*) declaring a constant named *name*,
-    # returning `{declaring_type_id, site}`.
-    def lookup_constant_site(owner : TypeId, name : String) : {TypeId, Site}?
+    # returning `{declaring_type_id, site}`, respecting file-private scoping on
+    # `PROGRAM` and namespace-private visibility.
+    def lookup_constant_site(owner : TypeId, name : String, *, file : FileId? = nil, include_private : Bool = true) : {TypeId, Site}?
       ancestors(owner).each do |anc|
-        if sites = self[anc].members[name]?
+        if anc == PROGRAM
+          if site = direct_constant_site(PROGRAM, name, file: file, include_private: include_private)
+            return {PROGRAM, site}
+          end
+        elsif sites = self[anc].members[name]?
           if site = sites.find(&.item.kind.constant?)
-            return {anc, site}
+            return (include_private || !site.item.visibility.private?) ? {anc, site} : nil
           end
         end
       end
       nil
     end
 
-    # Constant named *name* declared directly on *owner* (no ancestor lookup).
-    def direct_constant_site(owner : TypeId, name : String) : Site?
-      self[owner].members[name]?.try(&.find(&.item.kind.constant?))
+    # Constant named *name* declared directly on *owner* (no ancestor lookup),
+    # respecting file-private scoping on `PROGRAM` and namespace-private visibility.
+    def direct_constant_site(owner : TypeId, name : String, *, file : FileId? = nil, include_private : Bool = true) : Site?
+      sites = self[owner].members[name]? || return nil
+      if owner == PROGRAM
+        if file
+          if priv = sites.find { |s| s.item.kind.constant? && s.item.visibility.private? && s.file == file }
+            return priv
+          end
+        end
+        return sites.find { |s| s.item.kind.constant? && !s.item.visibility.private? }
+      end
+      site = sites.find(&.item.kind.constant?) || return nil
+      (include_private || !site.item.visibility.private?) ? site : nil
     end
 
     # The target of `type T = ...` in a `lib` in Crystal form: `X*` →

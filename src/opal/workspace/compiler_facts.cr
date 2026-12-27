@@ -387,7 +387,7 @@ module Opal::Workspace
     end
 
     private def owner_type(map : Semantics::DefMap, name : String) : Semantics::TypeId?
-      name.empty? ? Semantics::DefMap::PROGRAM : map.lookup_path("::" + name)
+      name.empty? ? Semantics::DefMap::PROGRAM : map.lookup_path("::" + name, include_private: true)
     end
 
     # Every header as a def, parsed in one source: index i → the def item
