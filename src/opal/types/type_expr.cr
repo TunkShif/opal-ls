@@ -8,13 +8,16 @@ module Opal::Types
   # Names resolve through the DefMap from namespace *ns*. Names in
   # *type_params* (e.g. `T` of `Array(T)`, `forall U`) become TypeParams,
   # later substituted by `Subst`. Unresolvable names produce Unknown.
+  EMPTY_PARAM_SCOPE = {} of String => TyId
+
   class TypeExprParser
     # *typeofs* maps `typeof(...)` source slices to their resolved type
     # (body `typeof` expressions, which are value expressions, not types).
     def self.parse(text : String, table : TypeTable, ns : Semantics::TypeId,
-                   type_params : Enumerable(String) = [] of String, self_type : TyId? = nil,
+                   type_params : Hash(String, TyId) | Enumerable(String) = EMPTY_PARAM_SCOPE, self_type : TyId? = nil,
                    typeofs : Hash(String, TyId)? = nil, *, file : FileId? = nil) : TyId
-      new(text, table, ns, type_params, self_type, typeofs, file).run
+      scope = type_params.is_a?(Hash(String, TyId)) ? type_params : to_param_scope(table, ns, type_params)
+      new(text, table, ns, scope, self_type, typeofs, file).run
     end
 
     # Parses a type expression at the start of *text*, returning the parsed
@@ -23,16 +26,25 @@ module Opal::Types
     # optional generic arguments (no top-level unions, procs, or postfixes).
     # Returns `{table.unknown, 0}` if *text* does not begin with a type.
     def self.parse_prefix(text : String, table : TypeTable, ns : Semantics::TypeId,
-                          type_params : Enumerable(String) = [] of String, self_type : TyId? = nil,
+                          type_params : Hash(String, TyId) | Enumerable(String) = EMPTY_PARAM_SCOPE, self_type : TyId? = nil,
                           typeofs : Hash(String, TyId)? = nil, *, path_only : Bool = false,
                           file : FileId? = nil) : {TyId, Int32}
-      new(text, table, ns, type_params, self_type, typeofs, file).run_prefix(path_only)
+      scope = type_params.is_a?(Hash(String, TyId)) ? type_params : to_param_scope(table, ns, type_params)
+      new(text, table, ns, scope, self_type, typeofs, file).run_prefix(path_only)
+    end
+
+    private def self.to_param_scope(table : TypeTable, ns : Semantics::TypeId, names : Enumerable(String)) : Hash(String, TyId)
+      return EMPTY_PARAM_SCOPE if names.empty?
+      owner = ns == Semantics::DefMap::PROGRAM ? nil : ns
+      scope = {} of String => TyId
+      names.each { |p| scope[p] = table.type_param(p, owner) }
+      scope
     end
 
     @pos = 0
 
     def initialize(@text : String, @table : TypeTable, @ns : Semantics::TypeId,
-                   @type_params : Enumerable(String), @self_type : TyId?,
+                   @type_params : Hash(String, TyId), @self_type : TyId?,
                    @typeofs : Hash(String, TyId)? = nil, @file : FileId? = nil)
     end
 
@@ -296,8 +308,8 @@ module Opal::Types
         end
       end
 
-      if !path.includes?("::") && @type_params.includes?(path)
-        return @table.type_param(path)
+      if !path.includes?("::") && (tp = @type_params[path]?)
+        return tp
       end
       # `Tuple(A, B)` is the structural tuple `{A, B}` (args may be splats
       # or type params, which stay nominal). `Tuple()` is the empty tuple;
@@ -423,14 +435,16 @@ module Opal::Types
     end
   end
 
-  # Substitutes TypeParams by name.
+  # Substitutes scoped TypeParams by TyId identity (capture-free).
   module Subst
-    def self.apply(table : TypeTable, id : TyId, bindings : Hash(String, TyId)) : TyId
+    EMPTY = {} of TyId => TyId
+
+    def self.apply(table : TypeTable, id : TyId, bindings : Hash(TyId, TyId)) : TyId
       return id if bindings.empty?
       t = table[id]
       case t.kind
       when .type_param?
-        bindings[t.param.not_nil!]? || id
+        bindings[id]? || id
       when .named?
         return id if t.args.empty?
         table.named(t.def_id.not_nil!, t.args.map { |a| apply(table, a, bindings) })
@@ -458,13 +472,12 @@ module Opal::Types
 
     # Binds TypeParams in *pattern* against *actual* (structural, best
     # effort). `Array(T)` ~ `Array(String)` → T = String.
-    def self.unify(table : TypeTable, pattern : TyId, actual : TyId, out bindings : Hash(String, TyId)) : Nil
+    def self.unify(table : TypeTable, pattern : TyId, actual : TyId, out bindings : Hash(TyId, TyId)) : Nil
       p = table[pattern]
       a = table[actual]
       case p.kind
       when .type_param?
-        name = p.param.not_nil!
-        bindings[name] = bindings[name]?.try { |prev| table.union([prev, actual]) } || actual
+        bindings[pattern] = bindings[pattern]?.try { |prev| table.union([prev, actual]) } || actual
       when .named?
         if a.kind.named? && a.def_id == p.def_id
           p.args.zip?(a.args) { |pp, aa| unify(table, pp, aa, bindings) if aa }

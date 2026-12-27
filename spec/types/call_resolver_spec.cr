@@ -207,7 +207,7 @@ describe Types::CallResolver do
     no_block = Types::CallSite.new([] of Types::CallArg, [] of {String, Types::CallArg}, false, false)
     with_block = Types::CallSite.new([] of Types::CallArg, [] of {String, Types::CallArg}, false, true)
     bind = ->(item : Items::Item, site : Types::CallSite) do
-      match = Types::MethodMatch.new(Semantics::Site.new(FileId.new(0), item), owner, {} of String => Types::TyId)
+      match = Types::MethodMatch.new(Semantics::Site.new(FileId.new(0), item), owner, Types::Subst::EMPTY)
       resolver.bind(match, table.unknown, site)
     end
     bind.call(plain, no_block).should_not be_nil

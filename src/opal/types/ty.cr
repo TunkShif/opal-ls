@@ -37,8 +37,11 @@ module Opal::Types
     getter names : Array(String)
     # TypeParam name.
     getter param : String?
+    # Method-level `forall` scope (`site.item.object_id`); 0 for type-level
+    # params (identified by `def_id`) and non-TypeParam types.
+    getter def_scope : UInt64
 
-    def initialize(@kind, @def_id = nil, @args = EMPTY_ARGS, @names = EMPTY_NAMES, @param = nil)
+    def initialize(@kind, @def_id = nil, @args = EMPTY_ARGS, @names = EMPTY_NAMES, @param = nil, @def_scope = 0_u64)
     end
   end
 
@@ -103,8 +106,8 @@ module Opal::Types
     end
 
     @aliases = {} of Semantics::TypeId => TyId
-    @generic_bindings_cache = {} of {Semantics::TypeId, Array(TyId)} => {Hash(String, TyId), Hash(Semantics::TypeId, Hash(String, TyId))}
-    @class_generic_bindings_cache = {} of {Semantics::TypeId, Array(TyId)} => {Hash(String, TyId), Hash(Semantics::TypeId, Hash(String, TyId))}
+    @generic_bindings_cache = {} of {Semantics::TypeId, Array(TyId)} => {Hash(TyId, TyId), Hash(Semantics::TypeId, Hash(TyId, TyId))}
+    @class_generic_bindings_cache = {} of {Semantics::TypeId, Array(TyId)} => {Hash(TyId, TyId), Hash(Semantics::TypeId, Hash(TyId, TyId))}
 
     # Expansion of an alias, computed once; while computing (recursive
     # aliases) the alias stays a nominal type.
@@ -120,8 +123,24 @@ module Opal::Types
       intern(Ty.new(TyKind::Metaclass, args: [instance]))
     end
 
-    def type_param(name : String) : TyId
-      intern(Ty.new(TyKind::TypeParam, param: name))
+    def type_param(name : String, owner : Semantics::TypeId? = nil, def_scope : UInt64 = 0_u64) : TyId
+      intern(Ty.new(TyKind::TypeParam, def_id: owner, param: name, def_scope: def_scope))
+    end
+
+    # TypeParam TyIds for *owner*'s own type parameters in declaration order.
+    def owner_type_params(owner : Semantics::TypeId) : Array(TyId)
+      @def_map[owner].type_params.map { |p| type_param(p, owner) }
+    end
+
+    # Builds a `name => scoped TypeParam TyId` map for *owner*'s own type
+    # parameters plus optional `forall` free vars scoped to *def_scope*.
+    def param_scope(owner : Semantics::TypeId?, free_vars : Enumerable(String)? = nil, def_scope : UInt64 = 0_u64) : Hash(String, TyId)
+      scope = {} of String => TyId
+      if owner && owner != Semantics::DefMap::PROGRAM
+        @def_map[owner].type_params.each { |p| scope[p] = type_param(p, owner) }
+      end
+      free_vars.try &.each { |p| scope[p] = type_param(p, nil, def_scope) }
+      scope
     end
 
     def tuple(elems : Array(TyId)) : TyId
@@ -299,8 +318,9 @@ module Opal::Types
     private def superclass_args(def_id : Semantics::TypeId, args : Array(TyId), sup : Semantics::TypeId) : Array(TyId)?
       info = @def_map[def_id]
       bindings = generic_bindings(def_id, args)
+      scope = param_scope(def_id)
       info.superclass_refs.each do |(text, site)|
-        p = TypeExprParser.parse(text, self, info.namespace || Semantics::DefMap::PROGRAM, info.type_params, file: site.file)
+        p = TypeExprParser.parse(text, self, info.namespace || Semantics::DefMap::PROGRAM, scope, file: site.file)
         pt = self[p]
         next unless pt.kind.named? && pt.def_id == sup
         return pt.args.map { |a| Subst.apply(self, a, bindings) }
@@ -312,14 +332,14 @@ module Opal::Types
     # → T = String), plus bindings inherited transitively through
     # superclasses and includes (`UserQuery < User::BaseQuery` →
     # `include Avram::Queryable(User)` → `include Enumerable(T)` → T = User).
-    def generic_bindings(def_id : Semantics::TypeId, args : Array(TyId)) : Hash(String, TyId)
+    def generic_bindings(def_id : Semantics::TypeId, args : Array(TyId)) : Hash(TyId, TyId)
       cached_generic_bindings(def_id, args)[0]
     end
 
     # Generic bindings specific to *ancestor* as inherited by *def_id*(*args*).
     # Preserves ancestor-specific bindings even when a type parameter name is
     # shadowed (e.g. `class Outer(T); include Parent(Array(T))`).
-    def generic_bindings_for(def_id : Semantics::TypeId, args : Array(TyId), ancestor : Semantics::TypeId) : Hash(String, TyId)
+    def generic_bindings_for(def_id : Semantics::TypeId, args : Array(TyId), ancestor : Semantics::TypeId) : Hash(TyId, TyId)
       flat, by_anc = cached_generic_bindings(def_id, args)
       anc = by_anc[ancestor]? || return flat
       return flat if anc.all? { |k, v| flat[k]? == v }
@@ -329,7 +349,7 @@ module Opal::Types
     # Generic bindings specific to *ancestor* for metaclass dispatch on
     # *def_id*(*args*), walking `superclass_chain` and `extend_refs` (plus
     # each extended module's `include_refs`) without polluting instance bindings.
-    def class_generic_bindings_for(def_id : Semantics::TypeId, args : Array(TyId), ancestor : Semantics::TypeId) : Hash(String, TyId)
+    def class_generic_bindings_for(def_id : Semantics::TypeId, args : Array(TyId), ancestor : Semantics::TypeId) : Hash(TyId, TyId)
       flat, by_anc = cached_class_generic_bindings(def_id, args)
       anc = by_anc[ancestor]? || return flat
       return flat if anc.all? { |k, v| flat[k]? == v }
@@ -339,7 +359,7 @@ module Opal::Types
     private def cached_class_generic_bindings(
       def_id : Semantics::TypeId,
       args : Array(TyId),
-    ) : {Hash(String, TyId), Hash(Semantics::TypeId, Hash(String, TyId))}
+    ) : {Hash(TyId, TyId), Hash(Semantics::TypeId, Hash(TyId, TyId))}
       key = {def_id, args}
       if cached = @class_generic_bindings_cache[key]?
         return cached
@@ -350,19 +370,24 @@ module Opal::Types
       visited = Set(Semantics::TypeId).new
       instantiated_chain(def_id, args).each do |(tid, targs)|
         info = @def_map[tid]
-        local = {} of String => TyId
-        info.type_params.each_with_index { |p, i| local[p] = targs[i]? || unknown }
+        local = {} of TyId => TyId
+        scope = {} of String => TyId
+        info.type_params.each_with_index do |p, i|
+          tp = type_param(p, tid)
+          scope[p] = tp
+          local[tp] = targs[i]? || unknown
+        end
         ns = info.namespace || Semantics::DefMap::PROGRAM
         self_t = named(tid, targs)
         info.extend_refs.reverse_each do |(text, site, resolved)|
           parent = if text == "self"
                      {tid, targs}
                    elsif text.includes?('(')
-                     resolve_generic_ref(text, tid, ns, info.type_params, local, self_type: self_t, file: site.file)
+                     resolve_generic_ref(text, tid, ns, scope, local, self_type: self_t, file: site.file)
                    elsif resolved
                      {resolved, [] of TyId}
                    else
-                     resolve_generic_ref(text, tid, ns, info.type_params, local, self_type: self_t, file: site.file)
+                     resolve_generic_ref(text, tid, ns, scope, local, self_type: self_t, file: site.file)
                    end
           walk_generic_bindings(parent[0], parent[1], visited, ext_flat, ext_by_anc) if parent
         end
@@ -373,13 +398,13 @@ module Opal::Types
     private def cached_generic_bindings(
       def_id : Semantics::TypeId,
       args : Array(TyId),
-    ) : {Hash(String, TyId), Hash(Semantics::TypeId, Hash(String, TyId))}
+    ) : {Hash(TyId, TyId), Hash(Semantics::TypeId, Hash(TyId, TyId))}
       key = {def_id, args}
       if cached = @generic_bindings_cache[key]?
         return cached
       end
-      flat = {} of String => TyId
-      by_anc = {} of Semantics::TypeId => Hash(String, TyId)
+      flat = {} of TyId => TyId
+      by_anc = {} of Semantics::TypeId => Hash(TyId, TyId)
       visited = Set(Semantics::TypeId).new
       walk_generic_bindings(def_id, args, visited, flat, by_anc)
       @generic_bindings_cache[key] = {flat, by_anc}
@@ -389,27 +414,30 @@ module Opal::Types
       cur_id : Semantics::TypeId,
       cur_args : Array(TyId),
       visited : Set(Semantics::TypeId),
-      flat : Hash(String, TyId),
-      by_anc : Hash(Semantics::TypeId, Hash(String, TyId)),
+      flat : Hash(TyId, TyId),
+      by_anc : Hash(Semantics::TypeId, Hash(TyId, TyId)),
     ) : Nil
       return unless visited.add?(cur_id)
       info = @def_map[cur_id]
-      local = {} of String => TyId
+      local = {} of TyId => TyId
+      scope = {} of String => TyId
       info.type_params.each_with_index do |p, i|
+        tp = type_param(p, cur_id)
         val = cur_args[i]? || unknown
-        local[p] = val
-        flat[p] = val unless flat.has_key?(p)
+        scope[p] = tp
+        local[tp] = val
+        flat[tp] = val unless flat.has_key?(tp)
       end
       by_anc[cur_id] = local unless local.empty?
 
       ns = info.namespace || Semantics::DefMap::PROGRAM
       info.include_refs.each do |(text, site)|
-        if parent = resolve_generic_ref(text, cur_id, ns, info.type_params, local, file: site.file)
+        if parent = resolve_generic_ref(text, cur_id, ns, scope, local, file: site.file)
           walk_generic_bindings(parent[0], parent[1], visited, flat, by_anc)
         end
       end
       info.superclass_refs.each do |(text, site)|
-        if parent = resolve_generic_ref(text, ns, ns, info.type_params, local, file: site.file)
+        if parent = resolve_generic_ref(text, ns, ns, scope, local, file: site.file)
           walk_generic_bindings(parent[0], parent[1], visited, flat, by_anc)
         end
       end
@@ -419,8 +447,8 @@ module Opal::Types
       text : String,
       primary_ns : Semantics::TypeId,
       fallback_ns : Semantics::TypeId,
-      type_params : Array(String),
-      local : Hash(String, TyId),
+      type_params : Hash(String, TyId),
+      local : Hash(TyId, TyId),
       *,
       self_type : TyId? = nil,
       file : FileId? = nil,

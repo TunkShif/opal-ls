@@ -4,7 +4,7 @@ module Opal::Types
   # Candidate methods for a call on a receiver type.
   # `class_method` is true for metaclass-dispatched defs (`def self.x` and
   # `extend`ed module defs) whose `self_type` is unwrapped to the instance type.
-  record MethodMatch, site : Semantics::Site, owner : Semantics::TypeId, bindings : Hash(String, TyId), class_method : Bool = false
+  record MethodMatch, site : Semantics::Site, owner : Semantics::TypeId, bindings : Hash(TyId, TyId), class_method : Bool = false
 
   # One call argument as seen by the resolver.
   record CallArg, type : TyId, splat : Bool = false, literal : Syntax::Kind? = nil
@@ -432,25 +432,28 @@ module Opal::Types
       result
     end
 
-    # Type parameter names visible in a method's signature: the owner's own
-    # type params, the method's `forall` free vars, plus any inherited generic
-    # type params present in *bindings* (e.g. `include Queryable(User)` making
-    # `T` visible in both macro-emitted and hand-written defs of the includer),
-    # without shadowing a type directly declared on *owner_id*.
+    # Scoped type parameters visible in a method's signature: the owner's own
+    # type params, the method's `forall` free vars (scoped to *def_scope* so
+    # they never collide with caller or owner params), plus any inherited
+    # generic type params present in *bindings* (e.g. `include Queryable(User)`
+    # making `T` visible in both macro-emitted and hand-written defs of the
+    # includer), without shadowing a type directly declared on *owner_id*.
     def self.signature_tparams(
       map : Semantics::DefMap,
       table : TypeTable,
       owner_id : Semantics::TypeId,
       sig : Items::Signature,
-      bindings : Hash(String, TyId),
-    ) : Array(String)
+      bindings : Hash(TyId, TyId),
+      def_scope : UInt64 = 0_u64,
+    ) : Hash(String, TyId)
       owner = map[owner_id]
-      tparams = owner.type_params + sig.free_vars
+      tparams = table.param_scope(owner_id, sig.free_vars, def_scope)
       bindings.each do |k, v|
         next if table.unknown?(v)
-        next if tparams.includes?(k)
-        next if owner.types.has_key?(k)
-        tparams << k
+        name = table[k].param || next
+        next if tparams.has_key?(name)
+        next if owner.types.has_key?(name)
+        tparams[name] = k
       end
       tparams
     end
@@ -465,12 +468,9 @@ module Opal::Types
           sig = c.signature.not_nil!
           text = sig.params[pi].restriction
           if text
-            tparams = CallResolver.signature_tparams(map, @table, c.match.owner, sig, c.match.bindings)
+            tparams = CallResolver.signature_tparams(map, @table, c.match.owner, sig, c.match.bindings, c.match.site.item.object_id)
             t = TypeExprParser.parse(text, @table, c.match.owner, tparams, c.self_type, file: c.match.site.file)
             bindings = free_owner_params(c, sig) || c.match.bindings
-            unless sig.free_vars.empty?
-              bindings = bindings.reject { |k, _| sig.free_vars.includes?(k) }
-            end
             Subst.apply(@table, t, bindings)
           end
         end
@@ -480,13 +480,13 @@ module Opal::Types
     # Bindings without the receiver's own type params, for a class method
     # (or constructor) of the receiver's type called on it bare; nil for
     # other calls.
-    private def free_owner_params(c : CallCandidate, sig : Items::Signature) : Hash(String, TyId)?
+    private def free_owner_params(c : CallCandidate, sig : Items::Signature) : Hash(TyId, TyId)?
       return nil unless sig.receiver || c.match.class_method || c.item.name == "initialize"
       st = @table[c.self_type]
       return nil unless st.kind.named? && st.args.empty? && st.def_id == c.match.owner
-      params = map[c.match.owner].type_params
-      return nil if params.empty?
-      c.match.bindings.reject { |k, _| params.includes?(k) }
+      owner = c.match.owner
+      return nil if map[owner].type_params.empty?
+      c.match.bindings.reject { |k, _| @table[k].def_id == owner }
     end
 
     # `matches` without autocasting: the value already has the

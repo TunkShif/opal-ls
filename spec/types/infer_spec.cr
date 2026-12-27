@@ -25,7 +25,7 @@ private def infer(src : String, line_of_def = 0, flags = Set(String).new) : {Typ
   tree.root.walk { |n| defs << n if n.kind.method_def?; true }
   node = defs[line_of_def]
   ns = map.namespace_at(FileId.new(1), node.start_byte)
-  self_t = ns == Semantics::DefMap::PROGRAM ? table.unknown : table.named(ns, map[ns].type_params.map { |p| table.type_param(p) })
+  self_t = ns == Semantics::DefMap::PROGRAM ? table.unknown : table.named(ns, table.owner_type_params(ns))
   body = HIR::LowerBody.lower(node)
   ctx = Types::DefContext.new(ns, self_t, map[ns].type_params)
   inf = Types::Infer.new(body, ctx, table)

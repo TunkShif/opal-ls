@@ -40,7 +40,7 @@ module Opal
         t = table[ty]
         return ty unless t.kind.named? && t.args.empty?
         if (id = t.def_id) && !(params = def_map[id].type_params).empty?
-          table.named(id, params.map { |p| table.type_param(p) })
+          table.named(id, table.owner_type_params(id))
         else
           ty
         end
@@ -207,19 +207,14 @@ module Opal
         params.each_with_index do |p, i|
           next unless p == text
           arg = table[scope_t].args[i]?
-          return new(table, def_map, node_loader, arg || table.type_param(p), file_path: file_path)
+          return new(table, def_map, node_loader, arg || table.type_param(p, scope_def == Semantics::DefMap::PROGRAM ? nil : scope_def), file_path: file_path)
         end
 
-        all_params = if bindings && !bindings.empty?
-                       (params + bindings.keys).uniq
-                     else
-                       params
-                     end
-        if res = resolve_in_ns(table, def_map, node_loader, text, scope_def, all_params, bindings, staged, file_path, file)
+        if res = resolve_in_ns(table, def_map, node_loader, text, scope_def, params, bindings, staged, file_path, file)
           return res
         end
         if owner_ns && owner_ns != scope_def
-          return resolve_in_ns(table, def_map, node_loader, text, owner_ns, all_params, bindings, staged, file_path, file)
+          return resolve_in_ns(table, def_map, node_loader, text, owner_ns, params, bindings, staged, file_path, file)
         end
         nil
       end
@@ -230,7 +225,7 @@ module Opal
         node_loader : Semantics::Site -> Syntax::Node?,
         text : String,
         ns : Semantics::TypeId,
-        all_params : Array(String),
+        params : Array(String),
         bindings : Hash(String, TId)?,
         staged : Hash({Semantics::TypeId, String}, Macros::Value)?,
         file_path : FileId -> String?,
@@ -239,8 +234,16 @@ module Opal
         if owner = def_map.shadowing_constant_owner(text, ns, file: file)
           return resolve_constant_in(table, def_map, node_loader, owner, text, staged, file_path, file: owner == Semantics::DefMap::PROGRAM ? file : nil, include_private: true)
         end
-        ty = Types::TypeExprParser.parse(text, table, ns, all_params, file: file)
-        ty = Types::Subst.apply(table, ty, bindings) if bindings && !bindings.empty?
+        param_scope = {} of String => TId
+        ty_bindings = {} of TId => TId
+        owner_id = ns == Semantics::DefMap::PROGRAM ? nil : ns
+        params.each { |p| param_scope[p] = table.type_param(p, owner_id) }
+        bindings.try &.each do |k, v|
+          tp = param_scope[k]? || (param_scope[k] = table.type_param(k))
+          ty_bindings[tp] = v
+        end
+        ty = Types::TypeExprParser.parse(text, table, ns, param_scope, file: file)
+        ty = Types::Subst.apply(table, ty, ty_bindings) unless ty_bindings.empty?
         unless deep_unknown?(table, ty)
           return new(table, def_map, node_loader, ty, file_path: file_path)
         end
@@ -440,7 +443,7 @@ module Opal
       end
 
       def self.bare(table : Types::TypeTable, def_map : Semantics::DefMap, id : Semantics::TypeId) : TId
-        table.named(id, def_map[id].type_params.map { |p| table.type_param(p) })
+        table.named(id, table.owner_type_params(id))
       end
 
       # The `value` child of a `const_assign` node.
@@ -573,7 +576,7 @@ module Opal
             b_params = @def_map[b].type_params
             unless b_params.empty?
               bindings = @table.generic_bindings_for(a, tsub.args, b)
-              b_args = b_params.map { |p| bindings[p]? || @table.unknown }
+              b_args = b_params.map { |p| bindings[@table.type_param(p, b)]? || @table.unknown }
               anc = @table.named(b, b_args)
               return implements_ty?(anc, sup) unless MacroTypeRef.deep_unknown?(@table, anc)
             end

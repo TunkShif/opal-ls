@@ -8,7 +8,20 @@ require "./summaries"
 
 module Opal::Types
   # Where a def lives, for return-type parsing and `self`.
-  record DefContext, ns : Semantics::TypeId, self_type : TyId, type_params : Array(String)
+  record DefContext,
+    ns : Semantics::TypeId,
+    self_type : TyId,
+    type_params : Array(String),
+    param_scope : Hash(String, TyId) = EMPTY_PARAM_SCOPE do
+    def scope(table : TypeTable) : Hash(String, TyId)
+      return @param_scope unless @param_scope.empty?
+      return EMPTY_PARAM_SCOPE if @type_params.empty?
+      owner = @ns == Semantics::DefMap::PROGRAM ? nil : @ns
+      h = {} of String => TyId
+      @type_params.each { |p| h[p] = table.type_param(p, owner) }
+      h
+    end
+  end
 
   # Immutable cached output of `Infer#run` (stored in `IDE::Typing#@results`).
   # Carries only queryable results so transient CFG/worklist/solver state,
@@ -429,7 +442,7 @@ module Opal::Types
       sig = item.signature || return nil
       return nil if sig.is_abstract
       text = sig.return_type || return nil
-      declared = TypeExprParser.parse(text, table, ctx.ns, ctx.type_params, file: site.file)
+      declared = TypeExprParser.parse(text, table, ctx.ns, ctx.scope(table), file: site.file)
       return nil if declared == table.void
       return nil unless narrowed_by_body?(table, declared)
       name = item.name
@@ -1284,7 +1297,7 @@ module Opal::Types
         bindings = generic_bindings_for(def_id, ty.args, enum_id)
         tparam = map[enum_id].type_params.first? || return nil
         # Bindings propagate through `include Enumerable(T)` refs.
-        bindings[tparam]?
+        bindings[@table.type_param(tparam, enum_id)]?
       end
     end
 
@@ -1356,8 +1369,9 @@ module Opal::Types
         self_inst = self_for(@ctx.self_type)
         st = @table[self_inst]
         if st.kind.named? && (sid = st.def_id) && !map[sid].types.has_key?(text)
-          if (bt = generic_bindings(sid, st.args)[text]?) && !@table.unknown?(bt)
-            return @table.metaclass(bt)
+          gb = generic_bindings(sid, st.args)
+          if found = gb.each.find { |(k, v)| @table[k].param == text && !@table.unknown?(v) }
+            return @table.metaclass(found[1])
           end
         end
       end
@@ -1425,7 +1439,7 @@ module Opal::Types
     private def generic_self(id : Semantics::TypeId, e : HIR::Expr) : TyId
       text = e.name.not_nil!
       return @table.named(id) unless text.includes?('(')
-      TypeExprParser.parse(text, @table, lookup_ns, @ctx.type_params, typeofs: typeof_map(e), file: @file)
+      TypeExprParser.parse(text, @table, lookup_ns, @ctx.scope(@table), typeofs: typeof_map(e), file: @file)
     end
 
     @const_cache = {} of {Int32, UInt32, String} => TyId
@@ -1669,7 +1683,7 @@ module Opal::Types
           next unless s.item.kind.def?
           next if s.item.annotations.any?(&.includes?("Primitive"))
           site ||= value_call_site(table, text) || return false
-          c = resolver.bind(MethodMatch.new(s, id, {} of String => TyId), t, site) || next
+          c = resolver.bind(MethodMatch.new(s, id, Subst::EMPTY), t, site) || next
           next unless resolver.compat(c, site, c.arg_types).compatible?
           custom = if r = s.item.signature.try(&.return_type)
                      TypeExprParser.parse(r, table, id, map[id].type_params, t, file: s.file) != t
@@ -1846,7 +1860,7 @@ module Opal::Types
       return literal_expr_type(text, table, anc) unless summaries
       return table.unknown if text.bytesize > MAX_CONST_BYTES
       info = map[anc]
-      inst_t = table.named(anc, info.type_params.map { |p| table.type_param(p) })
+      inst_t = table.named(anc, table.owner_type_params(anc))
       self_t = if def_self
                  site.item.doc.try(&.starts_with?("self.")) ? table.metaclass(inst_t) : inst_t
                else
@@ -2036,7 +2050,9 @@ module Opal::Types
           r = csite.item.signature.try(&.return_type) || next
           ret = TypeExprParser.parse(r, table, site_owner, map[site_owner].type_params, tt, file: csite.file)
           if site_owner == id && !tr.args.empty? && tr.args.size == map[id].type_params.size
-            ret = Subst.apply(table, ret, map[id].type_params.zip(tr.args).to_h)
+            sub_bindings = {} of TyId => TyId
+            map[id].type_params.each_with_index { |p, i| sub_bindings[table.type_param(p, id)] = tr.args[i] }
+            ret = Subst.apply(table, ret, sub_bindings)
           end
           return ret
         end
@@ -2526,7 +2542,7 @@ module Opal::Types
         next if map.abstract?(d)
         site = map.lookup_member(d, name).find { |s| s.item.kind.def? && !s.item.signature.try(&.is_abstract) } || next
         info = map[d]
-        sub = @table.named(d, info.type_params.map { |p| @table.type_param(p) })
+        sub = @table.named(d, @table.owner_type_params(d))
         cand = resolver.bind(MethodMatch.new(site, d, generic_bindings(d, [] of TyId)), sub,
           CallSite.new(c.arg_types[0, c.arg_params.size].map { |t| CallArg.new(t) }, [] of {String, CallArg}, false, !block_ret.nil?)) || next
         rows << unpack(block_types_for([cand], block_ret), arity)
@@ -2693,23 +2709,24 @@ module Opal::Types
       def_id = it.def_id.not_nil!
       tparams = map[def_id].type_params
       return inst if tparams.empty?
-      open = @table.named(def_id, tparams.map { |p| @table.type_param(p) })
+      open = @table.named(def_id, @table.owner_type_params(def_id))
       gb = generic_bindings(def_id, @table[open].args)
       inits = Constructors.of(map, def_id).select(&.generated?).compact_map do |ctor|
         MethodMatch.new(ctor.site || next, ctor.owner, gb)
       end
       res = resolver.resolve([{open, inits}], call_site(call))
-      bindings = {} of String => TyId
+      bindings = {} of TyId => TyId
       res.candidates.each do |c|
         sig = c.match.site.item.signature || next
+        tscope = @table.param_scope(c.match.owner, sig.free_vars, c.match.site.item.object_id)
         (c.arg_params + c.named_params).each_with_index do |pi, i|
           next unless pi && (r = sig.params[pi].restriction) && (a = c.arg_types[i]?)
           next if @table.unknown?(a) || !sig.params[pi].kind.positional?
-          pattern = TypeExprParser.parse(r, @table, c.match.owner, map[c.match.owner].type_params + sig.free_vars, file: c.match.site.file)
+          pattern = TypeExprParser.parse(r, @table, c.match.owner, tscope, file: c.match.site.file)
           Subst.unify(@table, pattern, a, bindings)
         end
       end
-      args = tparams.map { |p| bindings[p]? }
+      args = tparams.map { |p| bindings[@table.type_param(p, def_id)]? }
       return inst if args.any?(&.nil?)
       @table.named(def_id, args.compact)
     end
@@ -2773,7 +2790,7 @@ module Opal::Types
 
     # A C call's declaration as its (unique) resolution.
     private def record_c_target(e : HIR::Expr, site : Semantics::Site, owner : Semantics::TypeId, self_t : TyId) : Nil
-      m = MethodMatch.new(site, owner, {} of String => TyId)
+      m = MethodMatch.new(site, owner, Subst::EMPTY)
       n = e.children.size
       arg_params = Array(Int32?).new(n) { |i| i.as(Int32?) }
       c = CallCandidate.new(m, self_t, arg_params, Array(Int32?).new, Compatibility::Compatible)
@@ -2836,7 +2853,7 @@ module Opal::Types
         bindings = if st.kind.named?
                      is_class ? class_generic_bindings_for(st.def_id.not_nil!, st.args, m_owner) : generic_bindings_for(st.def_id.not_nil!, st.args, m_owner)
                    else
-                     {} of String => TyId
+                     Subst::EMPTY
                    end
         MethodMatch.new(s, m_owner, bindings, class_method: is_class)
       end
@@ -3245,6 +3262,7 @@ module Opal::Types
       end
       return @table.unknown unless parse_ok
       type_params = @ctx.type_params
+      param_scope = @ctx.scope(@table)
       compute = -> {
         src = "def __expand(#{params.join(", ")})\n#{text}\nend\n"
         Syntax::Parser.with_tree(src) do |dtree|
@@ -3254,7 +3272,7 @@ module Opal::Types
           body = HIR::LowerBody.lower(def_node)
           # `return`/`yield` would bind to the synthetic def, not the caller's.
           next nil.as(Summaries::Summary?) if body.exprs.any? { |x| x.kind.return? || x.kind.yield? }
-          inner = Infer.new(body, DefContext.new(ns, self_t, type_params), @table)
+          inner = Infer.new(body, DefContext.new(ns, self_t, type_params, param_scope), @table)
           inner.source_loader = @source_loader
           inner.summaries = @summaries
           inner.summary_depth = summary_depth
@@ -3499,7 +3517,7 @@ module Opal::Types
               end
               next if sites.empty?
               info = map[d]
-              sub = @table.named(d, info.type_params.map { |p| @table.type_param(p) })
+              sub = @table.named(d, @table.owner_type_params(d))
               impls << {sub, sites.map { |s| owner = owner_of(d, s); MethodMatch.new(s, owner, generic_bindings_for(d, [] of TyId, owner)) }}
               if impls.size > MAX_VIRTUAL
                 too_many = true
@@ -3517,9 +3535,16 @@ module Opal::Types
           def_id = Types.structural_def(map, t) || next
           bindings = generic_bindings(def_id, [] of TyId).dup
           if t.kind.proc? && !t.args.empty?
-            bindings["R"] = t.args.last
+            bindings[@table.type_param("R", def_id)] = t.args.last
           elsif t.kind.tuple? && !t.args.empty?
-            bindings["T"] = union_or_unknown(t.args)
+            elem_u = union_or_unknown(t.args)
+            bindings[@table.type_param("T", def_id)] = elem_u
+            map.ancestors(def_id).each do |anc|
+              next if anc == def_id
+              map[anc].type_params.each do |p|
+                bindings[@table.type_param(p, anc)] = elem_u if p == "T"
+              end
+            end
           end
           map.lookup_member(def_id, name).each do |site|
             next unless site.item.kind.def? || site.item.kind.macro?
@@ -3582,7 +3607,7 @@ module Opal::Types
             map.lookup_member(cls, name).each do |site|
               next unless site.item.kind.def? || site.item.kind.macro?
               next unless member_macro_visible?(site, allow_private_macro)
-              ms << MethodMatch.new(site, owner_of(cls, site), {} of String => TyId)
+              ms << MethodMatch.new(site, owner_of(cls, site), Subst::EMPTY)
             end
             unless ms.empty?
               groups << {member, ms}
@@ -3643,15 +3668,15 @@ module Opal::Types
             sites.each do |s|
               if s.item.kind.def?
                 if s.item.visibility.private?
-                  priv_defs << MethodMatch.new(s, anc, {} of String => TyId) if s.file == file
+                  priv_defs << MethodMatch.new(s, anc, Subst::EMPTY) if s.file == file
                 else
-                  pub_defs << MethodMatch.new(s, anc, {} of String => TyId)
+                  pub_defs << MethodMatch.new(s, anc, Subst::EMPTY)
                 end
               elsif s.item.kind.macro?
                 if s.item.visibility.private?
-                  priv_macros << MethodMatch.new(s, anc, {} of String => TyId) if s.file == file
+                  priv_macros << MethodMatch.new(s, anc, Subst::EMPTY) if s.file == file
                 else
-                  pub_macros << MethodMatch.new(s, anc, {} of String => TyId)
+                  pub_macros << MethodMatch.new(s, anc, Subst::EMPTY)
                 end
               end
             end
@@ -3660,13 +3685,13 @@ module Opal::Types
           else
             sites.each do |s|
               next unless s.item.kind.def? || s.item.kind.macro?
-              result << MethodMatch.new(s, anc, {} of String => TyId)
+              result << MethodMatch.new(s, anc, Subst::EMPTY)
             end
           end
         else
           sites.each do |s|
             next unless s.item.kind.def? || s.item.kind.macro?
-            result << MethodMatch.new(s, anc, {} of String => TyId)
+            result << MethodMatch.new(s, anc, Subst::EMPTY)
           end
         end
         # Nearer declarations shadow included ones of the same name.
@@ -3683,15 +3708,15 @@ module Opal::Types
     # Generic params of *def_id* bound to *args* (`Array(T)` + `[String]`
     # → T = String), plus bindings inherited through generic superclasses
     # and includes such as `Indexable(T)`.
-    private def generic_bindings(def_id : Semantics::TypeId, args : Array(TyId)) : Hash(String, TyId)
+    private def generic_bindings(def_id : Semantics::TypeId, args : Array(TyId)) : Hash(TyId, TyId)
       @table.generic_bindings(def_id, args)
     end
 
-    private def generic_bindings_for(def_id : Semantics::TypeId, args : Array(TyId), ancestor : Semantics::TypeId) : Hash(String, TyId)
+    private def generic_bindings_for(def_id : Semantics::TypeId, args : Array(TyId), ancestor : Semantics::TypeId) : Hash(TyId, TyId)
       @table.generic_bindings_for(def_id, args, ancestor)
     end
 
-    private def class_generic_bindings_for(def_id : Semantics::TypeId, args : Array(TyId), ancestor : Semantics::TypeId) : Hash(String, TyId)
+    private def class_generic_bindings_for(def_id : Semantics::TypeId, args : Array(TyId), ancestor : Semantics::TypeId) : Hash(TyId, TyId)
       @table.class_generic_bindings_for(def_id, args, ancestor)
     end
 
@@ -3708,7 +3733,8 @@ module Opal::Types
           return ts unless ts.empty?
           next
         end
-        tparams = CallResolver.signature_tparams(map, @table, m.owner, sig, m.bindings)
+        def_scope = m.site.item.object_id
+        tparams = CallResolver.signature_tparams(map, @table, m.owner, sig, m.bindings, def_scope)
         t = TypeExprParser.parse(r, @table, m.owner, tparams, c.self_type, file: m.site.file)
         pt = @table[t]
         next unless pt.kind.proc?
@@ -3718,19 +3744,17 @@ module Opal::Types
         bindings = arg_bindings(c)
         return pt.args[0...-1].map do |a|
           x = Subst.apply(@table, a, bindings)
-          # Keep open vars inside generic code (`forall U` callers can still
-          # read `U`); only the def's own unbound vars become unknown when
-          # the caller has no type params of that name.
-          sig.free_vars.any? { |fv| mentions_param?(x, fv) && !@ctx.type_params.includes?(fv) } ? @table.unknown : x
+          # Only this callee's own unbound `forall` vars become unknown;
+          # caller TypeParams (which have a different owner/def_scope) stay intact.
+          sig.free_vars.any? { |fv| mentions_param?(x, @table.type_param(fv, nil, def_scope)) } ? @table.unknown : x
         end
       end
       [] of TyId
     end
 
-    private def mentions_param?(t : TyId, name : String) : Bool
-      ty = @table[t]
-      return ty.param == name if ty.kind.type_param?
-      ty.args.any? { |x| mentions_param?(x, name) }
+    private def mentions_param?(t : TyId, target : TyId) : Bool
+      return true if t == target
+      @table[t].args.any? { |x| mentions_param?(x, target) }
     end
 
     # Receiver bindings plus `forall` vars bound from the restrictions of
@@ -3738,15 +3762,15 @@ module Opal::Types
     # generic (`#open_owner_params`) the owner's params are bound the same
     # way; those still unbound stay open with *keep_open* (the block's
     # value may bind them), else unknown as in the receiver.
-    private def arg_bindings(c : CallCandidate, keep_open = false) : Hash(String, TyId)
+    private def arg_bindings(c : CallCandidate, keep_open = false) : Hash(TyId, TyId)
       m = c.match
       bindings = m.bindings.dup
       sig = m.site.item.signature || return bindings
       open = open_owner_params(c)
       return bindings if sig.free_vars.empty? && open.nil?
-      open.try &.each { |p| bindings.delete(p) }
-      sig.free_vars.each { |p| bindings.delete(p) }
-      tparams = CallResolver.signature_tparams(map, @table, m.owner, sig, m.bindings)
+      open.try &.each { |p| bindings.delete(@table.type_param(p, m.owner)) }
+      def_scope = m.site.item.object_id
+      tparams = CallResolver.signature_tparams(map, @table, m.owner, sig, m.bindings, def_scope)
       (c.arg_params + c.named_params).each_with_index do |pi, i|
         next unless pi && (r = sig.params[pi].restriction) && (a = c.arg_types[i]?)
         next if sig.params[pi].kind.double_splat?
@@ -3761,10 +3785,13 @@ module Opal::Types
     # argument has no type: other overloads may fit too, and one binding
     # T from the wrong argument would be a wrong answer (`Slice.new(msg,
     # n)` with an unknown `msg` also fits `new(size, value : T)`).
-    private def close_owner_params(c : CallCandidate, bindings : Hash(String, TyId)) : Nil
+    private def close_owner_params(c : CallCandidate, bindings : Hash(TyId, TyId)) : Nil
       open = open_owner_params(c) || return
       ambiguous = c.arg_types.any? { |t| @table.unknown?(t) }
-      open.each { |p| bindings[p] = @table.unknown if ambiguous || !bindings.has_key?(p) }
+      open.each do |p|
+        tp = @table.type_param(p, c.match.owner)
+        bindings[tp] = @table.unknown if ambiguous || !bindings.has_key?(tp)
+      end
     end
 
     # Owner params of a class method called on a bare generic
@@ -3800,14 +3827,14 @@ module Opal::Types
       end
       return actual unless map.ancestors(aid).includes?(pid)
       gb = generic_bindings_for(aid, a.args, pid)
-      @table.named(pid, map[pid].type_params.map { |tp| gb[tp]? || @table.unknown })
+      @table.named(pid, map[pid].type_params.map { |tp| gb[@table.type_param(tp, pid)]? || @table.unknown })
     end
 
     # `self` of an open-owner call with *bindings* (`#free_var_bindings`)
     # applied; nil while a param is unknown.
-    private def bound_self(c : CallCandidate, bindings : Hash(String, TyId)) : TyId?
+    private def bound_self(c : CallCandidate, bindings : Hash(TyId, TyId)) : TyId?
       params = open_owner_params(c) || return nil
-      args = params.map { |p| bindings[p]?.try { |t| @table.unknown?(t) ? nil : t } || return nil }
+      args = params.map { |p| bindings[@table.type_param(p, c.match.owner)]?.try { |t| @table.unknown?(t) ? nil : t } || return nil }
       @table.named(c.match.owner, args)
     end
 
@@ -3857,7 +3884,7 @@ module Opal::Types
           t = summary(c, block_ret).returns
           unless t == @table.pending || @table.unknown?(t) || @table[self_for(t)].def_id == @table[self_t].def_id
             r = Subst.apply(@table, t, free_var_bindings(c, block_ret))
-            return r unless still_open?(r)
+            return r unless still_open?(r, c)
           end
           return bound_self(c, free_var_bindings(c, block_ret)) || self_t
         end
@@ -3871,21 +3898,21 @@ module Opal::Types
         return t if t == @table.no_return || t == @table.pending
         return nil if @table.unknown?(t)
         r = Subst.apply(@table, t, free_var_bindings(c, block_ret))
-        return still_open?(r) ? nil : r
+        return still_open?(r, c) ? nil : r
       end
-      tparams = CallResolver.signature_tparams(map, @table, m.owner, sig, m.bindings)
+      tparams = CallResolver.signature_tparams(map, @table, m.owner, sig, m.bindings, m.site.item.object_id)
       ret = TypeExprParser.parse(text, @table, m.owner, tparams, self_t, file: m.site.file)
       # `def f : Void` returns nil (the compiler's `Void` return).
       return nil_t if ret == @table.void
       declared = Subst.apply(@table, ret, free_var_bindings(c, block_ret))
-      return nil if still_open?(declared)
+      return nil if still_open?(declared, c)
       # An abstract def with an annotation narrows to the join of its
       # implementations' returns when the annotation could be narrowed
       # (`abstract def area : Number` with Float64 impls gives Float64);
       # otherwise the annotation.
       if sig.is_abstract
         if narrowed_by_body?(declared) && (vr = virtual_return(c, block_ret)) &&
-           !@table.unknown?(vr) && !still_open?(vr) && !bare_generic?(vr) &&
+           !@table.unknown?(vr) && !still_open?(vr, c) && !bare_generic?(vr) &&
            subtypes?(vr, declared) && !subtype?(declared, vr)
           return vr
         end
@@ -3903,7 +3930,7 @@ module Opal::Types
       # (`@raw.as?(Hash)`) keeps the annotation.
       if item.kind.def? && body_source?(item) && narrowed_by_body?(declared) && body_statements?(m.site) && !overridden_below?(c)
         body = Subst.apply(@table, summary(c, block_ret).returns, free_var_bindings(c, block_ret))
-        if !still_open?(body) && !@table.unknown?(body) && !bare_generic?(body) && subtypes?(body, declared) && !subtype?(declared, body)
+        if !still_open?(body, c) && !@table.unknown?(body) && !bare_generic?(body) && subtypes?(body, declared) && !subtype?(declared, body)
           return body
         end
       end
@@ -3966,7 +3993,7 @@ module Opal::Types
                              s = sites.find { |x| x.item.kind.def? && !x.item.signature.try(&.is_abstract) } || next
                              {s, d}
                            end
-        sub = @table.named(d, info.type_params.map { |p| @table.type_param(p) })
+        sub = @table.named(d, @table.owner_type_params(d))
         bindings = class_side ? class_generic_bindings_for(d, [] of TyId, site_owner) : generic_bindings(d, [] of TyId)
         cand = resolver.bind(MethodMatch.new(site, site_owner, bindings, class_method: class_side), sub,
           CallSite.new(c.arg_types[0, c.arg_params.size].map { |t| CallArg.new(t) }, [] of {String, CallArg}, false, !block_ret.nil?)) || next
@@ -3979,13 +4006,13 @@ module Opal::Types
 
     # Receiver and argument bindings, plus `forall` vars bound from the
     # block's value (`& : T -> U`).
-    private def free_var_bindings(c : CallCandidate, block_ret : TyId?) : Hash(String, TyId)
+    private def free_var_bindings(c : CallCandidate, block_ret : TyId?) : Hash(TyId, TyId)
       open = open_owner_params(c)
       bindings = arg_bindings(c, keep_open: true)
       m = c.match
       sig = m.site.item.signature || return bindings
       if (!sig.free_vars.empty? || open) && block_ret && (bp = sig.params.find(&.kind.block?)) && (r = bp.restriction)
-        tparams = CallResolver.signature_tparams(map, @table, m.owner, sig, m.bindings)
+        tparams = CallResolver.signature_tparams(map, @table, m.owner, sig, m.bindings, m.site.item.object_id)
         pt = TypeExprParser.parse(r, @table, m.owner, tparams, c.self_type, file: m.site.file)
         if @table[pt].kind.proc?
           ret_pat = @table[pt].args.last
@@ -3996,13 +4023,28 @@ module Opal::Types
       bindings
     end
 
-    # A type param left after substitution that is not one of the current
-    # body's own type params (`T` inside `Array(T)` code is meaningful;
-    # an unbound `U` from a callee's `forall` is not).
-    private def still_open?(t : TyId) : Bool
+    # A type param left after substitution that belongs to the callee (e.g.
+    # an unbound `forall` var or open owner param), rather than a caller's
+    # own TypeParam flowing through.
+    private def still_open?(t : TyId, c : CallCandidate? = nil) : Bool
+      if c
+        callee_scope = c.match.site.item.object_id
+        open_owner = open_owner_params(c) ? c.match.owner : nil
+        return contains_callee_param?(t, callee_scope, open_owner)
+      end
       ty = @table[t]
-      return !@ctx.type_params.includes?(ty.param.not_nil!) if ty.kind.type_param?
+      return !@ctx.scope(@table).values.includes?(t) if ty.kind.type_param?
       ty.args.any? { |x| still_open?(x) }
+    end
+
+    private def contains_callee_param?(t : TyId, callee_scope : UInt64, open_owner : Semantics::TypeId?) : Bool
+      ty = @table[t]
+      if ty.kind.type_param?
+        return true if callee_scope != 0_u64 && ty.def_scope == callee_scope
+        return true if open_owner && ty.def_id == open_owner && ty.def_scope == 0_u64
+        return false
+      end
+      ty.args.any? { |x| contains_callee_param?(x, callee_scope, open_owner) }
     end
 
     # `self` in a method's signature: the receiver instance type.
@@ -4159,11 +4201,11 @@ module Opal::Types
       cache.get(m.site, body_self, shape, fallback: fallback, omitted: omitted, fallback_omitted: fallback_omitted) do |eff_args, eff_omitted|
         node = loader.call(m.site) || next nil
         owner = map[m.owner]
-        # Type params the receiver carries from the caller (`Pointer(UC)`
-        # inside a `forall UC` def) are meaningful in the callee too.
-        tparams = owner.type_params + (sig.try(&.free_vars) || [] of String)
+        fvars = sig.try(&.free_vars) || [] of String
+        tparams = owner.type_params + fvars
         param_names(c.self_type, tparams)
-        ctx = DefContext.new(m.owner, body_self, tparams)
+        pscope = @table.param_scope(m.owner, fvars, m.site.item.object_id)
+        ctx = DefContext.new(m.owner, body_self, tparams, pscope)
         n = sig.try(&.params.size) || 0
         pargs = positional_param_args(sig, eff_args.size > n ? eff_args[0, n] : eff_args)
         pomitted = positional_omitted_params(sig, eff_omitted)
@@ -4177,15 +4219,7 @@ module Opal::Types
                   else
                     c.self_type
                   end
-          macro_bindings : Hash(String, TyId)? = nil
-          m.bindings.each do |k, v|
-            next if @table.unknown?(v) || v == @table.pending
-            (macro_bindings ||= {} of String => TyId)[k] = v
-          end
-          free_var_bindings(c, block_ret).each do |k, v|
-            next if @table.unknown?(v) || v == @table.pending
-            (macro_bindings ||= {} of String => TyId)[k] = v
-          end
+          macro_bindings = to_macro_bindings(m.bindings, free_var_bindings(c, block_ret), m.owner, m.site.item.object_id)
           if expanded_src = expander.call(m.site, node, m.owner, scope, macro_bindings)
             expanded_summary = Syntax::Parser.with_tree(expanded_src) do |etree|
               next nil.as(Summaries::Summary?) if etree.has_error?
@@ -4371,7 +4405,7 @@ module Opal::Types
       cand = c || return [] of TyId
       summary(cand, block_ret, for_yields: true).yields.map do |t|
         r = Subst.apply(@table, t, m.bindings)
-        still_open?(r) ? @table.unknown : r
+        still_open?(r, cand) ? @table.unknown : r
       end
     end
 
@@ -4419,8 +4453,37 @@ module Opal::Types
       ty.kind.named? && ty.args.size == 1 ? ty.args[0] : @table.unknown
     end
 
+    private def to_macro_bindings(
+      recv_bindings : Hash(TyId, TyId),
+      call_bindings : Hash(TyId, TyId),
+      owner : Semantics::TypeId,
+      def_scope : UInt64,
+    ) : Hash(String, TyId)?
+      result = {} of String => TyId
+      # Inherited bindings first, then owner's own params, then method `forall` vars.
+      3.times do |tier|
+        {recv_bindings, call_bindings}.each do |src|
+          src.each do |k, v|
+            next if @table.unknown?(v) || v == @table.pending
+            kt = @table[k]
+            name = kt.param || next
+            k_tier = if def_scope != 0_u64 && kt.def_scope == def_scope
+                       2
+                     elsif kt.def_id == owner && kt.def_scope == 0_u64
+                       1
+                     else
+                       0
+                     end
+            next unless k_tier == tier
+            result[name] = v
+          end
+        end
+      end
+      result.empty? ? nil : result
+    end
+
     private def parse_type(text : String, e : HIR::Expr? = nil) : TyId
-      TypeExprParser.parse(text, @table, lookup_ns, @ctx.type_params, @ctx.self_type, typeofs: typeof_map(e), file: @file)
+      TypeExprParser.parse(text, @table, lookup_ns, @ctx.scope(@table), @ctx.self_type, typeofs: typeof_map(e), file: @file)
     end
 
     # `typeof(...)` slices of *e*'s type text to their instance types

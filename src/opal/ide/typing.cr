@@ -345,11 +345,13 @@ module Opal::IDE
           node = n.parent
         end
       end
-      ctx = Types::DefContext.new(ns, self_t, info.type_params + free)
+      cur_def = def_site(state, ns, body.range)
+      def_scope = cur_def.try(&.item.object_id) || 0_u64
+      ctx = Types::DefContext.new(ns, self_t, info.type_params + free, @table.param_scope(ns, free, def_scope))
       inf = Types::Infer.new(body, ctx, @table)
       inf.source_loader = ->(site : Semantics::Site) { def_node(site) }
       inf.summaries = @summaries
-      inf.current_def = def_site(state, ns, body.range)
+      inf.current_def = cur_def
       inf.macro_expander = ->(site : Semantics::Site, call : Syntax::Node, file : FileId?, locals : Set(String), scope : Types::TyId) do
         expand_macro(site, call, file, locals, scope)
       end
@@ -580,9 +582,9 @@ module Opal::IDE
       if info.kind.module? || info.kind.lib?
         # Instance methods of a module run on includers: unknown self, but
         # its own methods are still found via `extend self`-style lookups.
-        return @table.named(ns, info.type_params.map { |p| @table.type_param(p) })
+        return @table.named(ns, @table.owner_type_params(ns))
       end
-      @table.named(ns, info.type_params.map { |p| @table.type_param(p) })
+      @table.named(ns, @table.owner_type_params(ns))
     end
 
     # CST node of the def at *site*. Open files use their tree; other files
