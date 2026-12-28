@@ -17,7 +17,7 @@ Opal is a Crystal semantic front-end and LSP server written in Crystal, built on
   - Dispose transient `Syntax::Tree` instances (`Syntax::Parser.with_tree` / `#dispose`) and borrow pooled parsers (`Syntax::Parser.borrow`).
   - Keep `Types::Infer` transient (cache `Types::InferResult`); `Cooperative` checkpoints must raise `Cooperative::Abort`, never `Fiber.yield`.
   - Never use `lib` or `out` as Crystal local/param names (reserved words).
-- **Git & formatting:** Use conventional commits whose body explains *why* (`Refs #N` / `Fixes #N`). Run `make format-check` before committing. **Never push.**
+- **Git & formatting:** Commit incrementally as you develop — make one small, self-contained conventional commit per meaningful step (verified with `make format-check` and targeted tests) whose body explains *why* (`Refs #N` / `Fixes #N`). **Never push.**
 
 ## Where to Look Next
 
