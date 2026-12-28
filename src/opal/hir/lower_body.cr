@@ -226,7 +226,7 @@ module Opal::HIR
           name = key.try { |k| k.kind.string_node? ? Syntax::Literals.string_value(k) : k.text } || "?"
           names << {name, value ? lower(value) : add(ExprKind::Missing, c.range)}
         elsif c.kind.splat?
-          # `[*xs, 1]`, `{*t, 1}` (grammar `opal` B1).
+          # `[*xs, 1]`, `{*t, 1}`.
           inner = c.named_children.find { |x| !x.kind.comment? }
           kids << add(ExprKind::Splat, c.range, children: [inner ? lower(inner) : add(ExprKind::Missing, c.range)])
         elsif c.kind.hash_entry?
@@ -406,11 +406,7 @@ module Opal::HIR
       type = node.field_text(Syntax::Field::Type)
       kids = value ? [value] : [] of ExprId
       if var && var.kind.identifier?
-        # A keyword name (`foo begin : T`) is one token with its ` : `.
         vtext, vrange = var.text, var.range
-        if vtext.ends_with?(' ') && (kw = vtext[/\A[a-z_]+/]?)
-          vtext, vrange = kw, TextRange.new(var.start_byte, var.start_byte + kw.bytesize.to_u32)
-        end
         b = lookup(vtext) || declare(vtext, BindingKind::TypeDecl, node.range, vrange, type)
         record_ref(b, vrange, RefKind::Write) unless binding(b).name_range == vrange
         add(ExprKind::TypeDecl, node.range, name: vtext, name_range: vrange, binding: b, children: kids, type_ofs: lower_type_ofs(node.field(Syntax::Field::Type)))

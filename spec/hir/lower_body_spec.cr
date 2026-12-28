@@ -394,4 +394,22 @@ describe "HIR::LowerBody heredocs" do
     args = body.block_args(blk.scope)
     args.map { |id| body.binding(id).name }.should eq ["_", "a", "_"]
   end
+
+  # Regression coverage for #96: keyword type_declaration names emit clean
+  # identifier tokens via scanner lookahead (no trailing ` : ` stripping).
+  it "lowers keyword type declaration names with exact identifier ranges" do
+    body, src = body_of(<<-SRC)
+      def m
+        foo begin : Int32
+        foo when : String
+        foo end : Bool
+      end
+      SRC
+    decls = body.exprs.select(&.kind.type_decl?)
+    decls.map(&.name).should eq ["begin", "when", "end"]
+    decls.each do |d|
+      nr = d.name_range.not_nil!
+      src.byte_slice(nr.start, nr.size).should eq d.name
+    end
+  end
 end

@@ -590,9 +590,8 @@ module Opal::Macros
       spec = parse_params(macro_def)
 
       # Fail closed if the call's arguments contain parse errors (e.g.
-      # keyword named-argument keys like `m(as: 3)` or `m as: 3` that
-      # recover as ERROR nodes). Ignore errors isolated inside the
-      # receiver, method name, or block body.
+      # half-typed or malformed argument syntax that recovers as ERROR nodes).
+      # Ignore errors isolated inside the receiver, method name, or block body.
       if @call.has_error?
         recv_node = @call.field(Syntax::Field::Receiver)
         meth_node = @call.field(Syntax::Field::Method)

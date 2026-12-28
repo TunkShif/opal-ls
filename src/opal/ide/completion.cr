@@ -71,15 +71,15 @@ module Opal::IDE
 
   # Completion at a cursor.
   #
-  # Incomplete code (`s.`, `IO::`) parses badly: Tree-sitter often pulls the
-  # next line's word in as the method name. We therefore analyse a copy of
-  # the text with a placeholder identifier inserted at the cursor, which
-  # turns `s.|` into `s.__cl__`, `IO::|` into `IO::CL__`, and keeps the
-  # surrounding statements intact. Nothing from that copy is cached.
+  # Incomplete member expressions (`s.`, `&.`, `when .`) and partial keywords
+  # (`if|`, `in|`, `do|`) can swallow the next line's token or degrade the
+  # enclosing block. We therefore analyse a copy of the text with a placeholder
+  # identifier (or synthetic clause) inserted at the cursor, turning `s.|` into
+  # `s.__cl__` while keeping surrounding statements intact. `IO::|` resolves
+  # directly from text without reparsing. Nothing from patched copies is cached.
   class Completion
-    PLACEHOLDER       = "__cl__"
-    CONST_PLACEHOLDER = "CL__"
-    MAX_ITEMS         = 400
+    PLACEHOLDER = "__cl__"
+    MAX_ITEMS   = 400
 
     def initialize(@state : FileState, @index : Workspace::Index, @typing : Typing, @options = CompletionOptions.new)
     end
