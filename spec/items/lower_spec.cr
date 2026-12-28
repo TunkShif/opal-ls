@@ -1546,4 +1546,91 @@ describe Items do
     {iv.call("@@chook").kind, iv.call("@@chook").origin, iv.call("@@chook").detail}.should eq({ItemKind::ClassVar, Origin::Param, ": String -> Bool"})
     {iv.call("@assigned").origin, iv.call("@assigned").detail}.should eq({Origin::Assigned, ": -> Nil"})
   end
+
+  # Regression coverage for #83: generic headers recovered inside ERROR nodes
+  # preserve base path, global flag, type_params, splat_index, abstract, superclass, and enum base.
+  it "recovers generic type headers from ERROR nodes with dangling member access" do
+    t = items_of(<<-CR + "\n")
+      class Pool(T)
+        def release(resource : T) : Nil
+          if resource.responds_to?(:closed?) && resource.
+          end
+        end
+      end
+      CR
+    t.recovered.should be_true
+    pool = find(t, "Pool")
+    pool.kind.should eq ItemKind::Class
+    hdr = pool.header.not_nil!
+    hdr.path.should eq ["Pool"]
+    hdr.global.should be_false
+    hdr.type_params.should eq ["T"]
+    hdr.splat_index.should be_nil
+    pool.children.map(&.name).should eq ["release"]
+
+    t2 = items_of(<<-CR + "\n")
+      abstract class Base(K, V) < Parent(K)
+        def get(k : K) : V?
+          if k.responds_to?(:foo) && k.
+          end
+        end
+      end
+      class Sibling; end
+      CR
+    t2.recovered.should be_true
+    base = find(t2, "Base")
+    bh = base.header.not_nil!
+    bh.path.should eq ["Base"]
+    bh.type_params.should eq ["K", "V"]
+    bh.is_abstract.should be_true
+    bh.superclass.should eq "Parent(K)"
+    base.children.map(&.name).should eq ["get", "Sibling"]
+
+    t3 = items_of(<<-CR + "\n")
+      struct ::Ns::Box(*T)
+        def unwrap
+          if x.responds_to?(:foo) && x.
+          end
+        end
+      end
+      class Sibling; end
+      CR
+    t3.recovered.should be_true
+    box = find(t3, "Box")
+    box.kind.should eq ItemKind::Struct
+    xh = box.header.not_nil!
+    xh.path.should eq ["Ns", "Box"]
+    xh.global.should be_true
+    xh.type_params.should eq ["T"]
+    xh.splat_index.should eq 0
+
+    t4 = items_of(<<-CR + "\n")
+      module Mix(A, B)
+        def run(a : A)
+          if a.responds_to?(:foo) && a.
+          end
+        end
+      end
+      class Sibling; end
+      CR
+    t4.recovered.should be_true
+    mix = find(t4, "Mix")
+    mix.kind.should eq ItemKind::Module
+    mix.header.not_nil!.type_params.should eq ["A", "B"]
+
+    t5 = items_of(<<-CR + "\n")
+      enum Code : UInt8
+        Ok = 1
+        def check
+          if x.responds_to?(:foo) && x.
+          end
+        end
+      end
+      class Sibling; end
+      CR
+    t5.recovered.should be_true
+    code = find(t5, "Code")
+    code.kind.should eq ItemKind::Enum
+    code.header.not_nil!.base_type.should eq "UInt8"
+  end
 end

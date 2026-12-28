@@ -145,6 +145,11 @@ module Opal::Items
     # `{% unless flag?(:x) %}{% skip_file %}{% end %}`. An unconditional
     # one ends the file. An unknown condition keeps the rest (as before).
     private def lower_top(root : Syntax::Node, dest : Array(Item)) : Nil
+      if root.kind.error?
+        @recovered = true
+        lower_error(root, dest, nil, Visibility::Public)
+        return
+      end
       pushed = 0
       pending_annotations = [] of String
       root.named_children.each do |node|
@@ -400,9 +405,7 @@ module Opal::Items
 
     # -- types --------------------------------------------------------------
 
-    private def lower_type(node : Syntax::Node, kind : ItemKind, vis : Visibility, owner : Item?) : Item
-      ord = next_order
-      name_node = node.field(Syntax::Field::Name)
+    private def parse_type_name(name_node : Syntax::Node?) : {Array(String), Bool, Array(String), Int32?}
       path_text = name_node.try(&.text) || ""
       params = [] of String
       splat = nil
@@ -420,6 +423,13 @@ module Opal::Items
       global = path_text.starts_with?("::")
       path = path_text.lchop("::").split("::").reject(&.empty?)
       path = ["?"] if path.empty?
+      {path, global, params, splat}
+    end
+
+    private def lower_type(node : Syntax::Node, kind : ItemKind, vis : Visibility, owner : Item?) : Item
+      ord = next_order
+      name_node = node.field(Syntax::Field::Name)
+      path, global, params, splat = parse_type_name(name_node)
       is_abstract = node.children.any? { |c| !c.named? && c.type == "abstract" }
       header = TypeHeader.new(path, global, params, splat,
         node.field_text(Syntax::Field::Superclass), is_abstract,
@@ -1221,11 +1231,27 @@ module Opal::Items
         if !child.named? && (kind = ERROR_KEYWORDS[child.type]?) &&
            (name = children[i + 1]?) && (name.kind.constant? || name.kind.generic_type?)
           ord = next_order
-          path = name.text.lchop("::").split("::")
-          header = TypeHeader.new(path, name.text.starts_with?("::"), [] of String, nil, nil, false, nil)
-          ns = Item.new(kind, path.last, TextRange.new(child.start_byte, node.end_byte), name.range,
-            visibility: vis, doc: doc_for(child), conditions: @conds.dup, header: header, order: ord)
-          rest = children[(i + 2)..]
+          is_abstract = i > 0 && !children[i - 1].named? && children[i - 1].type == "abstract"
+          anchor = is_abstract ? children[i - 1] : child
+          path, global, params, splat = parse_type_name(name)
+          body_start = i + 2
+          superclass = nil
+          enum_base = nil
+          if (kind.class? || kind.struct?) &&
+             (op = children[body_start]?) && !op.named? && op.type == "<" &&
+             (sup = children[body_start + 1]?) && sup.named? && !sup.trivia?
+            superclass = sup.text
+            body_start += 2
+          elsif kind.enum? &&
+                (op = children[body_start]?) && !op.named? && op.type == ":" &&
+                (base = children[body_start + 1]?) && base.named? && !base.trivia?
+            enum_base = base.text
+            body_start += 2
+          end
+          header = TypeHeader.new(path, global, params, splat, superclass, is_abstract, enum_base)
+          ns = Item.new(kind, path.last, TextRange.new(anchor.start_byte, node.end_byte), name.range,
+            visibility: vis, doc: doc_for(anchor), conditions: @conds.dup, header: header, order: ord)
+          rest = children[body_start..]
           with_child_scope do
             rest.each { |c| lower_stmt(c, ns.children, ns, Visibility::Public) if c.named? && !c.trivia? }
           end
