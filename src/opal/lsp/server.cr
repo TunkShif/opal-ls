@@ -498,7 +498,7 @@ module Opal::LSP
       idx.flush_cache
       @indexes.delete(idx)
       @last_index = nil if @last_index.same?(idx)
-      @typings.reject! { |_, (m, _)| @indexes.none?(&.live_map?(m)) }
+      prune_dead_typings
       # A job on the dropped index answers from stale views.
       @jobs.each_value { |j| j.cancel(ErrorCode::ContentModified, "workspace folder removed during #{j.method.split('/').last}") }
       forget_root(root)
@@ -632,7 +632,7 @@ module Opal::LSP
       end
       @indexes.clear
       @last_index = nil
-      @typings.clear
+      clear_all_typings
       @warned_capped_roots.clear
       @warned_entry_roots.clear
       load_index(token: progress_token(params.as_h?.try(&.["workDoneToken"]?)))
@@ -792,9 +792,11 @@ module Opal::LSP
                 else
                   Semantics::DefMapBuilder::DefChanges.new(merged_removed, merged_names)
                 end
+      prune_dead_typings if decls_changed
       @typings.each_value do |(m, t)|
         next unless @indexes.any?(&.live_map?(m))
-        t.invalidate_summaries(
+        @typing_selective_invalidations += 1
+        @typing_summaries_invalidated += t.invalidate_summaries(
           state.id,
           removed_items: changes.try(&.removed_items),
           changed_names: changes.try(&.changed_names),
@@ -883,7 +885,7 @@ module Opal::LSP
         @indexes.each(&.remove(closed_id))
       end
       @indexes.each(&.evict_idle_views)
-      @typings.reject! { |_, (m, _)| @indexes.none?(&.live_map?(m)) }
+      prune_dead_typings
     end
 
     # FileChangeType: 1 created, 2 changed, 3 deleted.

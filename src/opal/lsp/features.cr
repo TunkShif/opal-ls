@@ -618,6 +618,48 @@ module Opal::LSP
     # (declarations changed) means a fresh type table and caches.
     @typings = {} of UInt64 => {Semantics::DefMap, IDE::Typing}
     @typing_sources = IDE::Typing::SourceCache.new
+    @typing_created = 0_i64
+    @typing_discarded = 0_i64
+    @typing_summaries_discarded = 0_i64
+    @typing_selective_invalidations = 0_i64
+    @typing_summaries_invalidated = 0_i64
+
+    private def prune_dead_typings : Nil
+      @typings.reject! do |_, (m, t)|
+        dead = @indexes.none?(&.live_map?(m))
+        if dead
+          @typing_discarded += 1
+          @typing_summaries_discarded += t.summaries.size
+        end
+        dead
+      end
+    end
+
+    private def clear_all_typings : Nil
+      @typings.each_value do |(_, t)|
+        @typing_discarded += 1
+        @typing_summaries_discarded += t.summaries.size
+      end
+      @typings.clear
+    end
+
+    private def typing_churn_stats
+      {
+        created:                 @typing_created,
+        discarded:               @typing_discarded,
+        summaries_discarded:     @typing_summaries_discarded,
+        selective_invalidations: @typing_selective_invalidations,
+        summaries_invalidated:   @typing_summaries_invalidated,
+      }
+    end
+
+    private def reset_typing_perf_telemetry : Nil
+      @typing_created = 0_i64
+      @typing_discarded = 0_i64
+      @typing_summaries_discarded = 0_i64
+      @typing_selective_invalidations = 0_i64
+      @typing_summaries_invalidated = 0_i64
+    end
 
     private def typing(file : FileId) : IDE::Typing
       map = index.def_map_for(file)
@@ -628,7 +670,8 @@ module Opal::LSP
       # Drop typings of maps no view uses any more (declarations changed).
       # Live views keep theirs: a references search walks many views, and
       # evicting by count threw their summary caches away every search.
-      @typings.reject! { |_, (m, _)| @indexes.none?(&.live_map?(m)) }
+      prune_dead_typings
+      @typing_created += 1
       @typings[key] = {map, IDE::Typing.new(map, @vfs, index.project.crystal_version, sources: @typing_sources)}
       @typings[key][1]
     end

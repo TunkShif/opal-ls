@@ -46,6 +46,7 @@ module Opal::LSP
         typings:        {
           count:   typing_entries.size,
           entries: typing_entries,
+          churn:   typing_churn_stats,
         },
         warmup: {
           done:              @warmup_done,

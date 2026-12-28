@@ -886,7 +886,7 @@ module Opal::IDE
       file : FileId,
       removed_items : Enumerable(UInt64)? = nil,
       changed_names : Enumerable(String)? = nil,
-    ) : Nil
+    ) : Int32
       @fingerprints.delete(file)
       dropped = @summaries.invalidate_file(file, removed_items: removed_items, changed_names: changed_names)
       if !dropped.empty? && !@result_reads.empty?
@@ -900,6 +900,7 @@ module Opal::IDE
         @expansions.clear
         invalidate_call_facts_for_names(file, changed_names)
       end
+      dropped.size
     end
 
     private def invalidate_call_facts_for_names(edited_file : FileId, changed_names : Enumerable(String)) : Nil
