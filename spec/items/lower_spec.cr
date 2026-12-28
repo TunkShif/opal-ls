@@ -1633,4 +1633,25 @@ describe Items do
     code.kind.should eq ItemKind::Enum
     code.header.not_nil!.base_type.should eq "UInt8"
   end
+
+  # Regression coverage for #96: lower_error routes recovered bodies through
+  # lower_nodes so annotations on members inside ERROR nodes are preserved.
+  it "preserves annotations on declarations recovered inside ERROR nodes" do
+    t = items_of(<<-CR + "\n")
+      class A
+        @[NoInline]
+        def foo
+          x.
+        end
+
+        @[AlwaysInline]
+        def bar; end
+      end
+      CR
+    t.recovered.should be_true
+    a = find(t, "A")
+    a.children.map(&.name).should eq ["foo", "bar"]
+    find(t, "foo").annotations.should eq ["NoInline"]
+    find(t, "bar").annotations.should eq ["AlwaysInline"]
+  end
 end

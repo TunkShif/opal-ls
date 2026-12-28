@@ -1225,6 +1225,9 @@ module Opal::Items
     # them as that namespace's body.
     private def lower_error(node : Syntax::Node, dest : Array(Item), owner : Item?, vis : Visibility) : Nil
       children = node.children
+      macro_dest = owner ? owner.macro_calls : @macro_calls
+      inline_dest = owner ? owner.inline_macros : @inline_macros
+      pending_annotations = [] of String
       i = 0
       while i < children.size
         child = children[i]
@@ -1251,14 +1254,30 @@ module Opal::Items
           header = TypeHeader.new(path, global, params, splat, superclass, is_abstract, enum_base)
           ns = Item.new(kind, path.last, TextRange.new(anchor.start_byte, node.end_byte), name.range,
             visibility: vis, doc: doc_for(anchor), conditions: @conds.dup, header: header, order: ord)
-          rest = children[body_start..]
+          ns.annotations.concat(pending_annotations) unless pending_annotations.empty?
+          rest = children[body_start..].select { |c| c.named? && !c.trivia? }
           with_child_scope do
-            rest.each { |c| lower_stmt(c, ns.children, ns, Visibility::Public) if c.named? && !c.trivia? }
+            lower_nodes(rest, ns.children, ns, vis: Visibility::Public)
           end
           dest << ns
           return
         end
-        lower_stmt(child, dest, owner, vis) if child.named? && !child.trivia?
+        if child.named? && !child.trivia?
+          if child.kind.annotation_node?
+            pending_annotations << annotation_text(child)
+          else
+            start = dest.size
+            mc_start = macro_dest.size
+            im_start = inline_dest.size
+            lower_stmt(child, dest, owner, vis)
+            unless pending_annotations.empty?
+              (start...dest.size).each { |idx| dest[idx].annotations.concat(pending_annotations) }
+              (mc_start...macro_dest.size).each { |idx| macro_dest[idx].annotations.concat(pending_annotations) }
+              (im_start...inline_dest.size).each { |idx| inline_dest[idx].annotations.concat(pending_annotations) }
+              pending_annotations = [] of String
+            end
+          end
+        end
         i += 1
       end
     end

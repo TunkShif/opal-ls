@@ -1,3 +1,3 @@
 module Opal
-  VERSION = "0.29.10"
+  VERSION = "0.29.11"
 end
