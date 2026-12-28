@@ -26,6 +26,19 @@ describe "background warm-up" do
         raise "warm-up did not restart" if Time.instant > deadline
         sleep 20.milliseconds
       end
+      perf = c.request("opal/perfStats", {} of String => String)
+      w = perf["warmup"]
+      w["restarts"].as_i64.should eq 1
+      w["recent_restarts"].as_a.size.should eq 1
+      w["recent_restarts"][0]["trigger"].as_s.should eq "decls_changed"
+      w["recent_restarts"][0]["file"].as_s.should eq "src/model.cr"
+      w["recent_restarts"][0]["reason"].as_s.should eq "rebuild_decl_changed"
+      w["recent_restarts"][0]["detail"].as_s.should eq "decl_changed"
+      w["slowest_files"].as_a.should_not be_empty
+
+      ms = c.request("opal/memoryStats", {} of String => String)
+      ms["warmup"]["restarts"].as_i64.should eq 1
+
       refs = c.request("textDocument/references", {textDocument: {uri: u}, position: c.pos("src/model.cr", "name"), context: {includeDeclaration: false}})
       refs.as_a.size.should eq 2
     ensure
@@ -79,6 +92,10 @@ describe "background warm-up" do
       end
       c.server.warmup_yields.should be > 0
       c.server.warmup_bodies.should eq 0
+      c.server.warmup_incomplete_bodies.should be > 0
+      perf = c.request("opal/perfStats", {} of String => String)
+      perf["warmup"]["aborted_slices"].as_i64.should be > 0
+      perf["warmup"]["incomplete_bodies"].as_i64.should be > 0
       u = c.open("src/model.cr")
       refs = c.request("textDocument/references", {textDocument: {uri: u}, position: c.pos("src/model.cr", "name"), context: {includeDeclaration: false}})
       refs.as_a.size.should eq 2

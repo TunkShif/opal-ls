@@ -527,4 +527,192 @@ describe "DefIds and the word index" do
       seen.first.entries.should be_empty
     end
   end
+
+  it "classifies edit and invalidation reasons with early-cutoff rejection details" do
+    # Regression coverage for #95 (observability for #94).
+    app_src = <<-CR
+      macro wrap(&block)
+        {{ yield }}
+      end
+
+      macro make_flag(name)
+        def {{ name.id }}? : Bool
+          true
+        end
+      end
+
+      class Demo
+        def plain : Int32
+          1
+        end
+
+        wrap do
+          def wrapped : Int32
+            2
+          end
+        end
+      end
+
+      make_flag :ready
+      CR
+    with_project({
+      "shard.yml"    => "name: reason_demo\nversion: 0.1.0\ntargets:\n  reason_demo:\n    main: src/app.cr\n",
+      "src/app.cr"   => app_src,
+      "src/other.cr" => "class Other; end\n",
+    }) do |root|
+      vfs = VFS.new
+      idx = Index.new(project(root), vfs)
+      idx.load(workers: 1)
+
+      idx.update_reason_counts["invalidate_initial_load"].should eq 1_i64
+      idx.reset_perf_telemetry
+      idx.update_reason_counts.should be_empty
+      idx.recent_invalidations.should be_empty
+
+      app_uri = VFS.uri_for(File.join(root, "src/app.cr"))
+      v = 1_i64
+      # Opening with identical text is Unchanged.
+      state = vfs.open(app_uri, app_src, v)
+      idx.update(state).should be_false
+      idx.last_update_reason.should eq Index::UpdateReason::Unchanged
+
+      # Editing a declaration before any DefMap is built reports RebuildNoLiveMap.
+      v += 1
+      idx.update(vfs.change(app_uri, v, [{nil, nil, app_src + "\nclass PreBuild; end\n"}], PositionEncoding::UTF16)).should be_true
+      idx.last_update_reason.should eq Index::UpdateReason::RebuildNoLiveMap
+
+      # Reset back to base and build a live DefMap.
+      v += 1
+      idx.update(vfs.change(app_uri, v, [{nil, nil, app_src}], PositionEncoding::UTF16)).should be_true
+      idx.def_map
+      idx.reset_perf_telemetry
+
+      # Shifting positions inside a method body is PositionsOnly.
+      v += 1
+      shifted = app_src.sub("    1\n", "    1 + 2\n")
+      idx.update(vfs.change(app_uri, v, [{nil, nil, shifted}], PositionEncoding::UTF16)).should be_false
+      idx.last_update_reason.should eq Index::UpdateReason::PositionsOnly
+
+      # Trailing EOL dot before a macro call hits DanglingCutoff.
+      v += 1
+      dangling = shifted.sub("make_flag :ready", "x = Demo.new.\nmake_flag :ready")
+      idx.update(vfs.change(app_uri, v, [{nil, nil, dangling}], PositionEncoding::UTF16)).should be_false
+      idx.last_update_reason.should eq Index::UpdateReason::DanglingCutoff
+
+      # Restore shifted before next edits.
+      v += 1
+      idx.update(vfs.change(app_uri, v, [{nil, nil, shifted}], PositionEncoding::UTF16)).should be_false
+
+      # Adding a plain def hits EarlyCutoffPlainDef.
+      v += 1
+      with_plain = shifted.sub("  def plain : Int32", "  def added : Int32\n    0\n  end\n\n  def plain : Int32")
+      idx.update(vfs.change(app_uri, v, [{nil, nil, with_plain}], PositionEncoding::UTF16)).should be_false
+      idx.last_update_reason.should eq Index::UpdateReason::EarlyCutoffPlainDef
+
+      # Editing inside a macro call block body hits EarlyCutoffInPlace.
+      v += 1
+      in_wrap = with_plain.sub("      2\n", "      2 + 3\n")
+      idx.update(vfs.change(app_uri, v, [{nil, nil, in_wrap}], PositionEncoding::UTF16)).should be_false
+      idx.last_update_reason.should eq Index::UpdateReason::EarlyCutoffInPlace
+
+      # Adding a doc comment directly above a macro call rejects with MacroCallDocChanged.
+      v += 1
+      with_doc = in_wrap.sub("make_flag :ready", "# doc comment\nmake_flag :ready")
+      idx.update(vfs.change(app_uri, v, [{nil, nil, with_doc}], PositionEncoding::UTF16)).should be_true
+      idx.last_update_reason.should eq Index::UpdateReason::RebuildMacroCallChanged
+      idx.last_update_detail.should eq "macro_call_doc_changed"
+      idx.def_map
+
+      # Swallowing a macro call via trailing assignment rejects with MacroCallMissing.
+      v += 1
+      swallowed = with_doc.sub("# doc comment\nmake_flag :ready", "x =\nmake_flag :ready")
+      idx.update(vfs.change(app_uri, v, [{nil, nil, swallowed}], PositionEncoding::UTF16)).should be_true
+      idx.last_update_reason.should eq Index::UpdateReason::RebuildMacroCallChanged
+      idx.last_update_detail.should eq "macro_call_missing"
+      idx.def_map
+
+      # Adding a new class rejects with RebuildDeclChanged.
+      v += 1
+      idx.update(vfs.change(app_uri, v, [{nil, nil, swallowed + "\nclass Added; end\n"}], PositionEncoding::UTF16)).should be_true
+      idx.last_update_reason.should eq Index::UpdateReason::RebuildDeclChanged
+      idx.last_update_detail.should eq "decl_changed"
+      idx.def_map
+
+      # Adding a require reports RebuildRequiresChanged.
+      v += 1
+      idx.update(vfs.change(app_uri, v, [{nil, nil, %(require "./other"\n) + swallowed}], PositionEncoding::UTF16)).should be_true
+      idx.last_update_reason.should eq Index::UpdateReason::RebuildRequiresChanged
+      idx.def_map
+
+      # Opening a brand-new file reports RebuildNewEntry.
+      fresh_uri = VFS.uri_for(File.join(root, "src/brand_new.cr"))
+      idx.update(vfs.open(fresh_uri, "class BrandNew; end\n", 1)).should be_true
+      idx.last_update_reason.should eq Index::UpdateReason::RebuildNewEntry
+
+      # Recent invalidations only contain rebuild events, with relative paths.
+      events = idx.recent_invalidations
+      events.should_not be_empty
+      events.all?(&.reason.rebuild?).should be_true
+      events.any? { |e| e.file == "src/app.cr" && e.reason.rebuild_macro_call_changed? && e.detail == "macro_call_doc_changed" }.should be_true
+      events.any? { |e| e.file == "src/app.cr" && e.reason.rebuild_macro_call_changed? && e.detail == "macro_call_missing" }.should be_true
+      events.any? { |e| e.file == "src/brand_new.cr" && e.reason.rebuild_new_entry? }.should be_true
+    end
+  end
+
+  it "classifies def-guard and reflected-body rebuilds and bounds the invalidation ring" do
+    src = <<-CR
+      class Hooked
+        macro method_added(method)
+        end
+
+        def alpha : Int32
+          1
+        end
+      end
+
+      class Reflected
+        def body_fn : Int32
+          10
+        end
+
+        {% for m in @type.methods %}
+          def reflected_{{ m.name.id }} : Int32
+            {{ m.body }}
+          end
+        {% end %}
+      end
+      CR
+    with_project({
+      "shard.yml"  => "name: guard_demo\nversion: 0.1.0\ntargets:\n  guard_demo:\n    main: src/app.cr\n",
+      "src/app.cr" => src,
+    }) do |root|
+      vfs = VFS.new
+      idx = Index.new(project(root), vfs).tap(&.load(workers: 1))
+      idx.def_map
+      idx.reset_perf_telemetry
+
+      uri = VFS.uri_for(File.join(root, "src/app.cr"))
+      vfs.open(uri, src, 1)
+
+      # Adding a plain def inside a class with `method_added` hits RebuildDefGuard.
+      with_beta = src.sub("  def alpha : Int32", "  def beta : Int32\n    2\n  end\n\n  def alpha : Int32")
+      idx.update(vfs.change(uri, 2, [{nil, nil, with_beta}], PositionEncoding::UTF16)).should be_true
+      idx.last_update_reason.should eq Index::UpdateReason::RebuildDefGuard
+      idx.last_update_detail.should eq "method_added_hook"
+      idx.def_map
+
+      # Editing a reflected def's body hits RebuildReflectedBody.
+      edited_body = with_beta.sub("    10\n", "    20\n")
+      idx.update(vfs.change(uri, 3, [{nil, nil, edited_body}], PositionEncoding::UTF16)).should be_true
+      idx.last_update_reason.should eq Index::UpdateReason::RebuildReflectedBody
+      idx.def_map
+
+      # Ring buffer stays bounded at MAX_INVALIDATION_EVENTS.
+      (Index::MAX_INVALIDATION_EVENTS + 8).times do |i|
+        idx.update(vfs.change(uri, (4 + i).to_i64, [{nil, nil, edited_body + "\nclass C#{i}; end\n"}], PositionEncoding::UTF16)).should be_true
+        idx.def_map
+      end
+      idx.recent_invalidations.size.should eq Index::MAX_INVALIDATION_EVENTS
+    end
+  end
 end

@@ -60,20 +60,120 @@ describe "opal/memoryStats" do
       stages["after_gc"]["gc"]["gc_no"].as_i64.should be >= stages["before"]["gc"]["gc_no"].as_i64
       stages["after_trim"]["trees_live"].as_i64.should be >= 0
 
-      # Per-method timing and capturing_names rebuild counter.
+      # Per-method timing, phase breakdown, invalidation reasons, typing churn, and capturing_names rebuild counter.
       perf = c.request("opal/perfStats", {} of String => String)
       perf["methods"]["textDocument/inlayHint"]["count"].as_i64.should eq 2
       perf["methods"]["textDocument/inlayHint"]["max_ms"].as_f.should be >= 0.0
+      phases = perf["methods"]["textDocument/inlayHint"]["phases"]
+      phases["def_map_ms"].as_f.should be >= 0.0
+      phases["lower_ms"].as_f.should be >= 0.0
+      phases["infer_ms"].as_f.should be >= 0.0
+      phases["other_ms"].as_f.should be >= 0.0
       perf["capturing_names_rebuilds"].as_i64.should be >= 0
       perf["indexes"].as_a.size.should eq 1
+      perf["indexes"][0]["update_reasons"].as_h.should_not be_empty
+      perf["typing"]["created"].as_i64.should be >= 1
+      perf["typing"]["selective_invalidations"].as_i64.should be >= 1
+      perf["warmup"]["restarts"].as_i64.should eq 0
 
-      # Reset clears accumulated method counters.
+      # Reset clears accumulated method counters, slow requests, invalidation history, and churn counters.
       c.request("opal/perfStats", {reset: true})
       after_reset = c.request("opal/perfStats", {} of String => String)
       after_reset["methods"].as_h.empty?.should be_true
+      after_reset["slow_requests"].as_a.empty?.should be_true
+      after_reset["indexes"][0]["update_reasons"].as_h.empty?.should be_true
+      after_reset["indexes"][0]["recent_invalidations"].as_a.empty?.should be_true
+      after_reset["typing"]["created"].as_i64.should eq 0
+      after_reset["typing"]["discarded"].as_i64.should eq 0
+      after_reset["typing"]["selective_invalidations"].as_i64.should eq 0
     ensure
       c.cleanup
     end
+  end
+
+  it "tracks Typing churn, invalidation reasons, and slow-request phase breakdown in opal/perfStats" do
+    c = FeatureClient.new({
+      "shard.yml"  => "name: obs\nversion: 0.1.0\ntargets:\n  obs:\n    main: src/app.cr\n",
+      "src/app.cr" => "class App\n  def helper(n : Int32)\n    n + 1\n  end\n\n  def run\n    helper(1)\n  end\nend\n",
+    })
+    begin
+      c.server.slow_ring_threshold_ms = 0.0
+      u = c.open("src/app.cr")
+      c.request("textDocument/hover", {textDocument: {uri: u}, position: c.pos("src/app.cr", "helper(1)")})
+      c.request("opal/perfStats", {reset: true})
+
+      # Body-only edit: selective summary invalidation, zero Typing discards, zero rebuilds.
+      body_edited = File.read(File.join(c.root, "src/app.cr")).sub("n + 1", "n + 20")
+      c.notify("textDocument/didChange", {
+        textDocument:   {uri: u, version: 2},
+        contentChanges: [{text: body_edited}],
+      })
+      c.request("textDocument/hover", {textDocument: {uri: u}, position: c.pos("src/app.cr", "helper(1)")})
+
+      after_body = c.request("opal/perfStats", {} of String => String)
+      after_body["indexes"][0]["update_reasons"]["positions_only"].as_i64.should eq 1
+      after_body["indexes"][0]["recent_invalidations"].as_a.should be_empty
+      after_body["typing"]["discarded"].as_i64.should eq 0
+      after_body["typing"]["selective_invalidations"].as_i64.should eq 1
+      after_body["slow_requests"].as_a.size.should eq 1
+      after_body["slow_requests"][0]["method"].as_s.should eq "textDocument/hover"
+      after_body["slow_requests"][0]["def_map_ms"].as_f.should eq 0.0
+      after_body["slow_requests"][0]["infer_ms"].as_f.should be >= 0.0
+
+      # Declaration edit: immediately discards old Typing, records RebuildDeclChanged,
+      # and next request records non-zero def_map_ms while rebuilding DefMap.
+      c.notify("textDocument/didChange", {
+        textDocument:   {uri: u, version: 3},
+        contentChanges: [{text: body_edited + "\nclass Added; end\n"}],
+      })
+      after_decl_edit = c.request("opal/perfStats", {} of String => String)
+      after_decl_edit["typing"]["discarded"].as_i64.should eq 1
+      after_decl_edit["indexes"][0]["update_reasons"]["rebuild_decl_changed"].as_i64.should eq 1
+      after_decl_edit["indexes"][0]["recent_invalidations"].as_a.size.should eq 1
+      after_decl_edit["indexes"][0]["recent_invalidations"][0]["reason"].as_s.should eq "rebuild_decl_changed"
+      after_decl_edit["indexes"][0]["recent_invalidations"][0]["detail"].as_s.should eq "decl_changed"
+
+      # memoryStats also exposes typing churn.
+      ms = c.request("opal/memoryStats", {} of String => String)
+      ms["typings"]["churn"]["discarded"].as_i64.should eq 1
+
+      # Next request rebuilds the DefMap and creates a fresh Typing.
+      c.request("textDocument/hover", {textDocument: {uri: u}, position: c.pos("src/app.cr", "helper(1)")})
+      after_rebuild = c.request("opal/perfStats", {} of String => String)
+      after_rebuild["typing"]["created"].as_i64.should eq 1
+      after_rebuild["slow_requests"].as_a.size.should eq 2
+      after_rebuild["slow_requests"][1]["def_map_ms"].as_f.should be > 0.0
+    ensure
+      c.cleanup
+    end
+  end
+
+  it "isolates PhaseTimer across fibers and prevents nested phase double-counting" do
+    p1 = PhaseTimer::Phases.new
+    p2 = PhaseTimer::Phases.new
+    ch = Channel(Nil).new
+
+    PhaseTimer.track(p1) do
+      PhaseTimer.measure_infer do
+        # Nested call should not double-count.
+        PhaseTimer.measure_infer do
+          sleep 2.milliseconds
+        end
+        spawn do
+          PhaseTimer.track(p2) do
+            PhaseTimer.measure_def_map { sleep 2.milliseconds }
+          end
+          ch.send(nil)
+        end
+        ch.receive
+      end
+    end
+
+    p1.infer_ms.should be >= 2.0
+    p1.def_map_ms.should eq 0.0
+    p2.def_map_ms.should be >= 2.0
+    p2.infer_ms.should eq 0.0
+    PhaseTimer.current?.should be_nil
   end
 
   it "caches immutable InferResult values and bounds Typing#@results with an LRU" do
