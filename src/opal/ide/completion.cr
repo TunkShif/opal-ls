@@ -315,16 +315,38 @@ module Opal::IDE
                  implicit_receiver_type(state, call_node)
                end
         return [] of CompletionItem unless recv
-        recv_t, inf = recv
+        recv_t, inf, responds_caps = recv
         # In Crystal, `self` is the one explicit receiver allowed to call
         # private defs and private `new` (but macros cannot be called on `self.`).
         self_recv = recv_node.try(&.kind.self_node?) || false
         scope = @typing.def_map.namespace_at(@state.id, start)
-        items = method_items(recv_t, prefix, include_private: self_recv, include_private_macros: false, scope: scope)
+        items = if @typing.table.unknown?(recv_t)
+                  [] of CompletionItem
+                else
+                  method_items(recv_t, prefix, include_private: self_recv, include_private_macros: false, scope: scope)
+                end
+        # Flow-sensitive `responds_to?(:m)` capabilities proven on the receiver
+        # local (important for open receivers such as generic `T`, `Object`,
+        # abstract classes, and unrestricted locals).
+        if responds_caps && !responds_caps.empty?
+          own = items.map(&.label).to_set
+          added = false
+          responds_caps.each do |name|
+            next unless !name.empty? && name.starts_with?(prefix) && !own.includes?(name)
+            tier = name[0].letter? || name[0] == '_' ? 0 : 2
+            items << CompletionItem.new(name, CompletionKind::Method, detail: "#{name} (responds_to?)",
+              sort_text: "#{tier}00#{name}", nullary: name.in?("!", "~"))
+            added = true
+          end
+          if added
+            items.sort_by!(&.sort_text.not_nil!)
+            items = items.first(MAX_ITEMS) if items.size > MAX_ITEMS
+          end
+        end
         # `forward_missing_to`: the target's methods, after the type's own.
         # The forwarded call expands inside the receiver's `method_missing`, so
         # protected access is evaluated from the forwarding type, not the caller.
-        if fwd = inf.forward_target(recv_t)
+        if !@typing.table.unknown?(recv_t) && (fwd = inf.forward_target(recv_t))
           own = items.map(&.label).to_set
           fwd_scope = forward_scope(recv_t) || scope
           method_items(fwd, prefix, scope: fwd_scope).each { |i| items << i.copy_with(sort_text: "3#{i.sort_text}") unless own.includes?(i.label) }
@@ -408,23 +430,28 @@ module Opal::IDE
       end
     end
 
-    private def implicit_receiver_type(state : FileState, call : Syntax::Node) : {Types::TyId, Types::Infer}?
+    private def implicit_receiver_type(state : FileState, call : Syntax::Node) : {Types::TyId, Types::Infer, Set(String)?}?
       bodies = Bodies.new(state)
       _, inf = @typing.infer_at_live(state, bodies, call.start_byte) || return nil
       body = bodies.at(call.start_byte) || return nil
       expr = body.find_expr(call.range, &.kind.call?) || return nil
       t = inf.implicit_receiver_type(expr.id) || return nil
-      @typing.table.unknown?(t) ? nil : {t, inf}
+      @typing.table.unknown?(t) ? nil : {t, inf, nil}
     end
 
-    # Type of the receiver expression in the patched copy.
-    private def receiver_type(state : FileState, recv : Syntax::Node) : {Types::TyId, Types::Infer}?
+    # Type of the receiver expression in the patched copy, plus any
+    # flow-sensitive `responds_to?` capabilities proven for a local receiver.
+    private def receiver_type(state : FileState, recv : Syntax::Node) : {Types::TyId, Types::Infer, Set(String)?}?
       bodies = Bodies.new(state)
       _, inf = @typing.infer_at_live(state, bodies, recv.start_byte) || return nil
       body = bodies.at(recv.start_byte) || return nil
       expr = body.find_expr(recv.range) { |e| !e.kind.seq? } || return nil
       t = inf.type_of(expr.id)
-      @typing.table.unknown?(t) ? nil : {t, inf}
+      caps = if expr.kind.local_ref? && (b = expr.binding)
+               inf.responds_to_before(expr.id, b)
+             end
+      return nil if @typing.table.unknown?(t) && (caps.nil? || caps.empty?)
+      {t, inf, caps}
     end
 
     def method_items(

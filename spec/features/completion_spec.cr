@@ -1473,4 +1473,207 @@ describe "completion lookahead and named argument context" do
       top_mix.should contain("top_mix_prot")
     end
   end
+
+  # Regression coverage for #83: generic TypeParam dot-completion, error recovery on open,
+  # union intersection, Metaclass(TypeParam), and flow-sensitive responds_to? capabilities.
+  it "completes responds_to? capabilities and Object/Class methods on generic T and open receivers" do
+    # File opened directly with dangling `resource.\n end` (no prior clean tree).
+    mre_files = {
+      "shard.yml"   => "name: pool_demo\nversion: 0.1.0\n",
+      "src/pool.cr" => <<-CR,
+        class Pool(T)
+          def release(resource : T) : Nil
+            if resource.responds_to?(:closed?) && resource.
+            end
+          end
+        end
+        CR
+    }
+    with_client(mre_files, PRELUDE_FILES) do |c|
+      c.open("src/pool.cr")
+      items = c.completion_items("src/pool.cr", c.pos("src/pool.cr", "&& resource.\n", 12))
+      ls = items.map(&.["label"].as_s)
+      ls.should contain("closed?")
+      ls.should contain("to_s")
+      ls.should contain("inspect")
+      # Proven responds_to? method ranks ahead of universal Object methods.
+      ls.index!("closed?").should be < ls.index!("to_s")
+    end
+
+    matrix_files = {
+      "shard.yml"     => "name: resp_matrix\nversion: 0.1.0\n",
+      "src/matrix.cr" => <<-CR,
+        struct Nil
+          def nil_only_helper : Int32
+            1
+          end
+        end
+
+        class Pool(T)
+          def plain(resource : T)
+            _ = resource.to_s
+          end
+
+          def metaclass_plain
+            _ = T.name
+          end
+
+          def metaclass_guard
+            klass = T
+            if klass.responds_to?(:from_json)
+              _ = klass.name
+            end
+          end
+
+          def union_str(x : T | String)
+            _ = x.to_s
+          end
+
+          def nilable_t(x : T?)
+            _ = x.to_s
+          end
+
+          def nilable_guard(x : T | Nil)
+            if x.responds_to?(:closed?)
+              _ = x.to_s
+            end
+          end
+
+          def compound_and(x : T)
+            if x.responds_to?(:closed?) && x.responds_to?(:close)
+              _ = x.to_s
+            end
+          end
+
+          def unless_else(x : T)
+            unless x.responds_to?(:reset)
+              _ = x.to_s
+            else
+              _ = x.to_s
+            end
+          end
+
+          def guard_clause(x : T)
+            return unless x.responds_to?(:flush)
+            _ = x.to_s
+          end
+
+          def case_when(x : T)
+            case x
+            when .responds_to?(:shutdown)
+              _ = x.to_s
+            end
+          end
+
+          def while_loop(x : T)
+            while x.responds_to?(:step)
+              _ = x.to_s
+              break
+            end
+          end
+
+          def inline_assign(resource : T)
+            if (r = resource).responds_to?(:ping) && r.to_s
+            end
+          end
+
+          def reassigned(x : T, other : T)
+            if x.responds_to?(:closed?)
+              x = other
+              _ = x.to_s
+            end
+          end
+
+          def dedup_object(x : T)
+            if x.responds_to?(:to_s)
+              _ = x.to_s
+            end
+          end
+
+          def setter_cap(x : T)
+            if x.responds_to?(:value=)
+              _ = x.val
+            end
+          end
+        end
+
+        def unrestricted_guard(x)
+          if x.responds_to?(:closed?)
+            _ = x.to_s
+          end
+        end
+
+        def unrestricted_plain(x)
+          _ = x.to_s
+        end
+        CR
+    }
+    with_client(matrix_files, PRELUDE_FILES) do |c|
+      c.open("src/matrix.cr")
+      items_at = ->(needle : String, offset : Int32) do
+        c.completion_items("src/matrix.cr", c.pos("src/matrix.cr", needle, offset))
+      end
+      labels_at = ->(needle : String, offset : Int32) do
+        items_at.call(needle, offset).map(&.["label"].as_s)
+      end
+
+      # Plain T gets Object methods, not arbitrary names.
+      plain = labels_at.call("def plain(resource : T)\n    _ = resource.", 41)
+      plain.should contain("to_s")
+      plain.should contain("inspect")
+      plain.should_not contain("closed?")
+
+      # T. gets Class methods; local metaclass with responds_to? gets both.
+      labels_at.call("def metaclass_plain\n    _ = T.", 30).should contain("name")
+      mc = labels_at.call("if klass.responds_to?(:from_json)\n      _ = klass.", 50)
+      mc.should contain("from_json")
+      mc.should contain("name")
+
+      # T | String does not leak String-only methods; T? does not leak Nil-only methods.
+      us = labels_at.call("def union_str(x : T | String)\n    _ = x.", 40)
+      us.should contain("to_s")
+      us.should_not contain("upcase")
+      nt = labels_at.call("def nilable_t(x : T?)\n    _ = x.", 32)
+      nt.should contain("to_s")
+      nt.should_not contain("nil_only_helper")
+
+      # T | Nil guarded by responds_to?(:closed?) narrows to T and suggests closed? + Object methods.
+      ng = labels_at.call("def nilable_guard(x : T | Nil)\n    if x.responds_to?(:closed?)\n      _ = x.", 75)
+      ng.should contain("closed?")
+      ng.should contain("to_s")
+      ng.should_not contain("nil_only_helper")
+
+      # Compound && accumulates both capabilities.
+      ca = labels_at.call("if x.responds_to?(:closed?) && x.responds_to?(:close)\n      _ = x.", 66)
+      ca.should contain("closed?")
+      ca.should contain("close")
+
+      # unless/else: absent in then, present in else.
+      labels_at.call("unless x.responds_to?(:reset)\n      _ = x.", 42).should_not contain("reset")
+      labels_at.call("unless x.responds_to?(:reset)\n      _ = x.to_s\n    else\n      _ = x.", 68).should contain("reset")
+
+      # Guard clause, case when .responds_to?, while, inline assignment.
+      labels_at.call("return unless x.responds_to?(:flush)\n    _ = x.", 47).should contain("flush")
+      labels_at.call("when .responds_to?(:shutdown)\n      _ = x.", 42).should contain("shutdown")
+      labels_at.call("while x.responds_to?(:step)\n      _ = x.", 40).should contain("step")
+      labels_at.call("if (r = resource).responds_to?(:ping) && r.", 43).should contain("ping")
+
+      # Reassignment clears capabilities.
+      re = labels_at.call("x = other\n      _ = x.", 22)
+      re.should contain("to_s")
+      re.should_not contain("closed?")
+
+      # Known Object method is not duplicated when also checked with responds_to?.
+      dedup = labels_at.call("if x.responds_to?(:to_s)\n      _ = x.", 37)
+      dedup.count("to_s").should eq 1
+
+      # Setter capability gets setter snippet shaping (`value = `).
+      setter_item = items_at.call("if x.responds_to?(:value=)\n      _ = x.val", 42).find { |i| i["label"].as_s == "value=" }.not_nil!
+      setter_item["textEdit"]["newText"].as_s.should eq "value = "
+
+      # Unrestricted (Unknown) local surfaces proven responds_to? capability, while unguarded stays empty.
+      labels_at.call("def unrestricted_guard(x)\n  if x.responds_to?(:closed?)\n    _ = x.", 66).should eq ["closed?"]
+      labels_at.call("def unrestricted_plain(x)\n  _ = x.", 34).should be_empty
+    end
+  end
 end

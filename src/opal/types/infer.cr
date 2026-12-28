@@ -118,6 +118,8 @@ module Opal::Types
     MAX_VISITS = 8
 
     alias Env = Hash(HIR::BindingId, TyId)
+    alias RespondsEnv = Hash(HIR::BindingId, Set(String))
+    EMPTY_RESPONDS = {} of HIR::BindingId => Set(String)
 
     # Loads a def's source (body lowering for yield summaries). Provided by
     # the caller; returns nil when the file cannot be read.
@@ -155,13 +157,16 @@ module Opal::Types
     property def_body_expander : DefBodyExpander? = nil
 
     @env = {} of HIR::BindingId => TyId
+    @responds = {} of HIR::BindingId => Set(String)
 
     getter! cfg : Flow::CFG
     # Block entry states: reachable blocks, then unreachable ones (second pass).
     @in = {} of Int32 => Env
+    @in_responds = {} of Int32 => RespondsEnv
     # State at each analysed block's end, also when its end is unreachable
     # (rescue dispatch and dead code start from it).
     @end_env = {} of Int32 => Env
+    @end_responds = {} of Int32 => RespondsEnv
     # Blocks whose end is reachable.
     @live_out = Set(Int32).new
     @visits = Hash(Int32, Int32).new(0)
@@ -228,7 +233,9 @@ module Opal::Types
     # and resolutions are overwritten by it).
     private def reset_solution : Nil
       @in.clear
+      @in_responds.clear
       @end_env.clear
+      @end_responds.clear
       @live_out.clear
       @visits.clear
       @reentries.clear
@@ -525,12 +532,34 @@ module Opal::Types
       env_at(offset).try(&.[b]?)
     end
 
+    # Methods proven via `responds_to?(:m)` for *b* right before *id* is
+    # evaluated, or nil when none are proven there.
+    def responds_to_before(id : HIR::ExprId, b : HIR::BindingId) : Set(String)?
+      op_expr = id.as(HIR::ExprId?)
+      while (x = op_expr) && !cfg.eval_block.has_key?(x)
+        op_expr = @parent[x]?
+      end
+      target = op_expr || return nil
+      blk = cfg[cfg.eval_block[target]]
+      entry = @in[blk.id.value]? || return nil
+      entry_resp = @in_responds[blk.id.value]? || EMPTY_RESPONDS
+      return nil unless entry_resp.has_key?(b)
+      _, resp = replay_state(blk, entry, entry_resp) { |op| op.kind.eval? && op.expr == target }
+      resp[b]?
+    end
+
     @replaying = false
 
     private def replay(blk : Flow::Block, entry : Env, & : Flow::Op -> Bool) : Env
+      replay_state(blk, entry, EMPTY_RESPONDS) { |op| yield op }[0]
+    end
+
+    private def replay_state(blk : Flow::Block, entry : Env, entry_resp : RespondsEnv, & : Flow::Op -> Bool) : {Env, RespondsEnv}
       saved_env = @env
+      saved_resp = @responds
       @replaying = true
       @env = entry.dup
+      @responds = entry_resp.empty? ? {} of HIR::BindingId => Set(String) : entry_resp.dup
       blk.ops.each do |op|
         break if yield op
         case op.kind
@@ -539,9 +568,10 @@ module Opal::Types
         in .eval?         then eval_expr(op.expr)
         end
       end
-      @env
+      {@env, @responds}
     ensure
       @env = saved_env.not_nil!
+      @responds = saved_resp.not_nil!
       @replaying = false
     end
 
@@ -602,6 +632,7 @@ module Opal::Types
         declared = @env[b]? || parse_type(r)
         ty = declared_flow(declared, dt)
         @env[b] = ty
+        @responds.delete(b)
         @binding_types[b] = ty unless @replaying && !@collecting
       else
         assign(b, dt)
@@ -648,6 +679,7 @@ module Opal::Types
         ty = join(all, ty)
       end
       @env[b] = ty
+      @responds.delete(b)
       return if @replaying && !@collecting
       # Unreachable code (after a jump, an inactive `{% if %}` branch)
       # types a local only where it has no reachable assignment.
@@ -673,6 +705,31 @@ module Opal::Types
       end
       b.each do |k, t|
         result[k] = join(t, nil_t) unless a.has_key?(k)
+      end
+      result
+    end
+
+    # Joins two incoming capability maps: a `responds_to?` method is proven
+    # after a merge only when proven on every incoming path (intersection).
+    private def join_responds(a : RespondsEnv, b : RespondsEnv) : RespondsEnv
+      return EMPTY_RESPONDS if a.empty? || b.empty?
+      result = {} of HIR::BindingId => Set(String)
+      a.each do |k, sa|
+        if sb = b[k]?
+          inter = sa & sb
+          result[k] = inter unless inter.empty?
+        end
+      end
+      result
+    end
+
+    private def merge_responds(base : RespondsEnv, added : RespondsEnv) : RespondsEnv
+      return base if added.empty?
+      return added if base.empty?
+      result = base.dup
+      added.each do |k, set|
+        prev = result[k]?
+        result[k] = prev ? (prev | set) : set
       end
       result
     end
@@ -720,6 +777,7 @@ module Opal::Types
     private def solve(entry : Env) : Nil
       compute_order
       @in[0] = entry
+      @in_responds[0] = EMPTY_RESPONDS
       @pending[0] = true
       # Hard cap on block transfers: oscillating values (block results that
       # feed back into their own parameters) must not hang the server.
@@ -728,7 +786,7 @@ module Opal::Types
         Cooperative.checkpoint
         @pending[r] = false
         b = cfg.blocks[@by_rank[r]]
-        alive = transfer(b, @in[b.id.value])
+        alive = transfer(b, @in[b.id.value], @in_responds[b.id.value]? || EMPTY_RESPONDS)
         propagate(b, alive)
       end
     end
@@ -743,8 +801,9 @@ module Opal::Types
     @enter_block = {} of HIR::ExprId => Int32
     @reentries = Hash(Int32, Int32).new(0)
 
-    private def transfer(b : Flow::Block, env : Env) : Bool
+    private def transfer(b : Flow::Block, env : Env, resp : RespondsEnv) : Bool
       @env = env.dup
+      @responds = resp.empty? ? {} of HIR::BindingId => Set(String) : resp.dup
       alive = true
       b.ops.each do |op|
         case op.kind
@@ -766,6 +825,7 @@ module Opal::Types
         notify_consumer(op.expr, b.id) if @main_pass && prev && prev != t
       end
       @end_env[b.id.value] = @env
+      @end_responds[b.id.value] = @responds.empty? ? EMPTY_RESPONDS : @responds
       @live_out << b.id.value if alive && @main_pass
       alive
     end
@@ -795,50 +855,62 @@ module Opal::Types
 
     private def propagate(b : Flow::Block, alive : Bool) : Nil
       out_env = @end_env[b.id.value]
+      out_resp = @end_responds[b.id.value]? || EMPTY_RESPONDS
       if alive
         b.succs.each_with_index do |s, i|
-          env = refine(out_env, b, i) || next
-          merge_into(s.value, env)
+          refined = refine(out_env, out_resp, b, i) || next
+          merge_into(s.value, refined[0], refined[1])
         end
       end
       if h = b.handler
         # An exception may occur anywhere in the block.
-        merge_into(h.value, join_env(@in[b.id.value], out_env))
+        in_resp = @in_responds[b.id.value]? || EMPTY_RESPONDS
+        merge_into(h.value, join_env(@in[b.id.value], out_env), join_responds(in_resp, out_resp))
       end
     end
 
-    private def merge_into(s : Int32, env : Env) : Nil
+    private def merge_into(s : Int32, env : Env, resp : RespondsEnv) : Nil
       old = @in[s]?
-      new = old ? join_env(old, env) : env
-      return if old == new
+      old_resp = @in_responds[s]? || EMPTY_RESPONDS
+      new_env = old ? join_env(old, env) : env
+      new_resp = old ? join_responds(old_resp, resp) : resp
+      return if old && old == new_env && old_resp == new_resp
       @visits[s] += 1
       if old && @visits[s] > MAX_VISITS
-        new = new.to_h { |k, t| {k, old[k]? == t ? t : @table.unknown} }
-        return if old == new
+        new_env = new_env.to_h { |k, t| {k, old[k]? == t ? t : @table.unknown} }
+        new_resp = EMPTY_RESPONDS if new_resp != old_resp
+        return if old == new_env && old_resp == new_resp
       end
-      @in[s] = new
+      @in[s] = new_env
+      @in_responds[s] = new_resp
       enqueue(s)
     end
 
     # State along successor *i* of *b* (0 = true edge of a branch), or nil
     # when the edge is infeasible.
-    private def refine(env : Env, b : Flow::Block, i : Int32) : Env?
-      return env unless b.terminator == Flow::Terminator::Branch
-      test = b.test || return env
+    private def refine(env : Env, resp : RespondsEnv, b : Flow::Block, i : Int32) : {Env, RespondsEnv}?
+      return {env, resp} unless b.terminator == Flow::Terminator::Branch
+      test = b.test || return {env, resp}
       @env = env
-      facts = edge_facts(test, i == 0)
+      truthy = i == 0
+      facts = edge_facts(test, truthy)
       # Captured locals are not narrowed by truthiness (`if x`, if_var.md);
-      # the compiler still narrows them by `is_a?`, `nil?` and `case`.
+      # the compiler still narrows them by `is_a?`, `nil?`, `responds_to?` and `case`.
       if test.kind.truthy? && !@captured.empty?
         truthy_locals(test.cond).each { |k| facts.delete(k) if @captured.includes?(k) }
       end
-      return env if facts.empty?
-      refined = env.dup
-      facts.each do |k, t|
-        return nil if t == @table.no_return
-        refined[k] = t
-      end
-      refined
+      refined_env = if facts.empty?
+                      env
+                    else
+                      r = env.dup
+                      facts.each do |k, t|
+                        return nil if t == @table.no_return
+                        r[k] = t
+                      end
+                      r
+                    end
+      refined_resp = merge_responds(resp, edge_responds(test, truthy))
+      {refined_env, refined_resp}
     end
 
     private def edge_facts(test : Flow::Test, truthy : Bool) : Env
@@ -848,9 +920,16 @@ module Opal::Types
       end
     end
 
-    # `case x` / `when T`, `when nil`, `when .nil?`, `when .is_a?(T)`, and
-    # `in T`: refines the subject local. Value conditions (`when 1`) only
-    # narrow on a match, to the value's type.
+    private def edge_responds(test : Flow::Test, truthy : Bool) : RespondsEnv
+      case test.kind
+      in .truthy?    then responds_facts(test.cond, truthy)
+      in .case_when? then case_responds(test.cond, test.subject.not_nil!, truthy)
+      end
+    end
+
+    # `case x` / `when T`, `when nil`, `when .nil?`, `when .is_a?(T)`,
+    # `when .responds_to?(:m)`, and `in T`: refines the subject local. Value
+    # conditions (`when 1`) only narrow on a match, to the value's type.
     private def case_facts(cond : HIR::ExprId, subject : HIR::ExprId, truthy : Bool) : Env
       result = {} of HIR::BindingId => TyId
       s = @body.expr(subject)
@@ -864,12 +943,7 @@ module Opal::Types
         end
         return result
       end
-      # `case x = expr`: the assigned local.
-      if s.kind.assign? && (tgt = s.children[0]?) && @body.expr(tgt).kind.local_ref?
-        s = @body.expr(tgt)
-      end
-      return result unless s.kind.local_ref?
-      b = s.binding || return result
+      b = expr_local_binding(subject) || return result
       t = @env[b]? || return result
       target = case c.kind
                when .const?
@@ -889,6 +963,11 @@ module Opal::Types
                    case c.name
                    when "nil?"  then nil_t
                    when "is_a?" then c.type_text.try { |tt| parse_type(tt, c) }
+                   when "responds_to?"
+                     if (arg = c.children[0]?) && (sym = symbol_text(arg))
+                       (rn = responds_narrowing(t, sym, truthy)) && (result[b] = rn)
+                     end
+                     return result
                    end
                  elsif c.bare_call? && c.name == "_"
                    nil
@@ -899,6 +978,27 @@ module Opal::Types
       result
     end
 
+    private def case_responds(cond : HIR::ExprId, subject : HIR::ExprId, truthy : Bool) : RespondsEnv
+      return EMPTY_RESPONDS unless truthy
+      s = @body.expr(subject)
+      c = @body.expr(cond)
+      if s.kind.collection? && s.syntax.tuple_node? && c.kind.collection? && c.syntax.tuple_node?
+        return EMPTY_RESPONDS unless s.children.size == c.children.size
+        result = EMPTY_RESPONDS
+        s.children.zip(c.children) do |se, ce|
+          result = merge_responds(result, case_responds(ce, se, true))
+        end
+        return result
+      end
+      b = expr_local_binding(subject) || return EMPTY_RESPONDS
+      if c.kind.call? && c.receiver.nil? && c.syntax.implicit_object_call? && c.name == "responds_to?"
+        if (arg = c.children[0]?) && (sym = symbol_text(arg)) && !sym.empty?
+          return {b => Set{sym}}
+        end
+      end
+      EMPTY_RESPONDS
+    end
+
     # Blocks the main pass never reached (after jumps, behind infeasible
     # edges), in rank order: start from analysed predecessors, else from the
     # block they follow lexically, else from the rescued blocks, else empty.
@@ -907,23 +1007,33 @@ module Opal::Types
         next if @in.has_key?(bi)
         b = cfg.blocks[bi]
         env = nil.as(Env?)
+        resp = nil.as(RespondsEnv?)
         b.preds.each do |p|
           e = @end_env[p.value]? || next
-          e = refine(e, cfg[p], cfg[p].succs.index!(b.id)) || e
+          r = @end_responds[p.value]? || EMPTY_RESPONDS
+          if refined = refine(e, r, cfg[p], cfg[p].succs.index!(b.id))
+            e, r = refined
+          end
           env = env ? join_env(env, e) : e
+          resp = resp ? join_responds(resp, r) : r
         end
         if env.nil? && (f = b.fallback)
           env = @end_env[f.value]?
+          resp = @end_responds[f.value]? || EMPTY_RESPONDS if env
         end
         if env.nil?
           b.exc_preds.each do |p|
             e = @end_env[p.value]? || next
+            r = @end_responds[p.value]? || EMPTY_RESPONDS
             env = env ? join_env(env, e) : e
+            resp = resp ? join_responds(resp, r) : r
           end
         end
         env ||= {} of HIR::BindingId => TyId
+        resp ||= EMPTY_RESPONDS
         @in[bi] = env
-        transfer(b, env)
+        @in_responds[bi] = resp
+        transfer(b, env, resp)
       end
     end
 
@@ -2275,16 +2385,35 @@ module Opal::Types
 
     # -- narrowing ----------------------------------------------------------------
 
+    # Local binding referenced by a simple receiver/subject expression:
+    # `x`, `(x = expr)`, or a single-element parenthesised sequence (matching
+    # Crystal's `MainVisitor#get_expression_var`).
+    private def expr_local_binding(id : HIR::ExprId) : HIR::BindingId?
+      e = @body.expr(id)
+      case e.kind
+      when .local_ref?
+        e.binding
+      when .assign?
+        (tgt = e.children[0]?) && @body.expr(tgt).kind.local_ref? ? @body.expr(tgt).binding : nil
+      when .seq?
+        e.children.size == 1 ? expr_local_binding(e.children[0]) : nil
+      else
+        nil
+      end
+    end
+
     # Narrowing facts for a condition on simple locals: `x` (truthy → not
     # nil, falsy → its Nil/Bool part), `x.nil?`, `x.is_a?(T)`, `!cond`,
-    # `a && b`, `a || b`, `x = v`. Reads `@env` (the state at the end of the
-    # condition's block).
-    private def narrowing(cond : HIR::ExprId, truthy : Bool) : Hash(HIR::BindingId, TyId)
+    # `a && b`, `a || b`, `x = v`. Reads *env* (default `@env`, the state
+    # at the end of the condition's block) and threads sequential narrowings
+    # through compound `&&` / `||` conditions so later terms refine rather
+    # than overwrite earlier ones.
+    private def narrowing(cond : HIR::ExprId, truthy : Bool, env : Env = @env) : Hash(HIR::BindingId, TyId)
       e = @body.expr(cond)
       result = {} of HIR::BindingId => TyId
       case e.kind
       when .local_ref?
-        if (b = e.binding) && (t = @env[b]?) && !@table.unknown?(t)
+        if (b = e.binding) && (t = env[b]?) && !@table.unknown?(t)
           if truthy
             result[b] = @table.without_nil(t)
           else
@@ -2293,26 +2422,42 @@ module Opal::Types
           end
         end
       when .not?
-        e.children[0]?.try { |c| result.merge!(narrowing(c, !truthy)) }
+        e.children[0]?.try { |c| result.merge!(narrowing(c, !truthy, env)) }
       when .and?
         if truthy
-          e.children.each { |c| result.merge!(narrowing(c, true)) }
+          cur = env
+          e.children.each do |c|
+            sub = narrowing(c, true, cur)
+            next if sub.empty?
+            cur = cur.dup if cur.same?(env)
+            sub.each do |k, v|
+              result[k] = v
+              cur[k] = v
+            end
+          end
         end
       when .or?
         unless truthy
-          e.children.each { |c| result.merge!(narrowing(c, false)) }
+          cur = env
+          e.children.each do |c|
+            sub = narrowing(c, false, cur)
+            next if sub.empty?
+            cur = cur.dup if cur.same?(env)
+            sub.each do |k, v|
+              result[k] = v
+              cur[k] = v
+            end
+          end
         end
       when .seq?
-        e.children.last?.try { |c| result.merge!(narrowing(c, truthy)) }
+        e.children.last?.try { |c| result.merge!(narrowing(c, truthy, env)) }
       when .assign?
         # `if x = foo`: x is truthy in the then-branch.
-        if truthy && (tgt = e.children[0]?) && (b = @body.expr(tgt).binding) && (t = @env[b]?) && !@table.unknown?(t)
+        if truthy && (tgt = e.children[0]?) && (b = @body.expr(tgt).binding) && (t = env[b]?) && !@table.unknown?(t)
           result[b] = @table.without_nil(t)
         end
       when .call?
-        recv = e.receiver.try { |r| @body.expr(r) }
-        b = recv.try(&.binding)
-        if recv && recv.kind.local_ref? && b && (t = @env[b]?)
+        if (r = e.receiver) && (b = expr_local_binding(r)) && (t = env[b]?)
           case e.name
           when "nil?"
             result[b] = truthy ? @table.named!("Nil") : @table.without_nil(t)
@@ -2324,12 +2469,43 @@ module Opal::Types
           when "responds_to?"
             # `x.responds_to?(:m)`: the members that have a method `m`.
             if (arg = e.children[0]?) && (sym = symbol_text(arg))
-              (r = responds_narrowing(t, sym, truthy)) && (result[b] = r)
+              (rn = responds_narrowing(t, sym, truthy)) && (result[b] = rn)
             end
           end
         end
       end
       result
+    end
+
+    # Proven `responds_to?(:m)` capabilities established on the edge where
+    # *cond* evaluates to *truthy*.
+    private def responds_facts(cond : HIR::ExprId, truthy : Bool) : RespondsEnv
+      e = @body.expr(cond)
+      case e.kind
+      when .not?
+        e.children[0]?.try { |c| responds_facts(c, !truthy) } || EMPTY_RESPONDS
+      when .and?
+        return EMPTY_RESPONDS unless truthy
+        result = EMPTY_RESPONDS
+        e.children.each { |c| result = merge_responds(result, responds_facts(c, true)) }
+        result
+      when .or?
+        return EMPTY_RESPONDS if truthy
+        result = EMPTY_RESPONDS
+        e.children.each { |c| result = merge_responds(result, responds_facts(c, false)) }
+        result
+      when .seq?
+        e.children.last?.try { |c| responds_facts(c, truthy) } || EMPTY_RESPONDS
+      when .call?
+        return EMPTY_RESPONDS unless truthy && e.name == "responds_to?"
+        if (r = e.receiver) && (b = expr_local_binding(r)) && (arg = e.children[0]?) && (sym = symbol_text(arg)) && !sym.empty?
+          {b => Set{sym}}
+        else
+          EMPTY_RESPONDS
+        end
+      else
+        EMPTY_RESPONDS
+      end
     end
 
     # Locals that *cond* tests by truthiness (`x`, `x = v`, through `!`,

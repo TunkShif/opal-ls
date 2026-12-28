@@ -59,3 +59,34 @@ end
 
 analyze(true, "abc")
 analyze(false, -7)
+
+class ResourcePool(T)
+  def release(resource : T) : Nil
+    str = resource.to_s
+    # ^ hover:String
+    tname = T.name
+    # ^ hover:String
+    if resource.responds_to?(:closed?) && resource.closed?
+      _ = resource
+    end
+    # scratch_pool
+    case resource
+    when .responds_to?(:closed?)
+      # scratch_case
+    end
+    _ = {str, tname}
+  end
+
+  def check_union(x : T | String) : Nil
+    # scratch_union
+  end
+end
+
+class CloseableConn
+  def closed? : Bool
+    false
+  end
+end
+
+ResourcePool(CloseableConn).new.release(CloseableConn.new)
+ResourcePool(CloseableConn).new.check_union("ok")

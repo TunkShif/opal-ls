@@ -3890,7 +3890,7 @@ describe "Types::Infer generics, unions, structural receivers, and collection li
   end
 
   # Regression coverage for #83: TypeParam -> ::Object, Metaclass(TypeParam) -> ::Class,
-  # and three-valued responds_narrowing on TypeParam unions, open types, and macros.
+  # sound responds_narrowing, compound narrowing, case .responds_to?, and flow-sensitive capabilities.
   it "resolves Object/Class methods on generic TypeParam and Metaclass(TypeParam)" do
     r = infer(<<-CR, 0)
       class Pool(T)
@@ -3913,7 +3913,7 @@ describe "Types::Infer generics, unions, structural receivers, and collection li
     type_of_local(r, "made").should eq "T"
   end
 
-  it "narrows responds_to? soundly on TypeParam unions, open types, and macros" do
+  it "narrows responds_to? soundly on TypeParam unions, open types, macros, case when, and compound conditions" do
     r = infer(<<-CR, 3)
       class Closer
         def closed? : Bool
@@ -3949,6 +3949,8 @@ describe "Types::Infer generics, unions, structural receivers, and collection li
           plain : T,
           mac_mix : MacroOnly | DefOnly,
           base_opt : BaseRes | Nil,
+          combo : Int32 | String | Nil,
+          val : Int32 | String,
         )
           if opt.responds_to?(:closed?)
             opt_yes = opt
@@ -3980,7 +3982,26 @@ describe "Types::Infer generics, unions, structural receivers, and collection li
             base_no = base_opt
           end
 
-          {opt_yes, opt_no, mix_yes, mix_no, plain_yes, plain_no, mac_yes, mac_no, base_yes, base_no}
+          if (combo.is_a?(String) && combo) && true
+            combo_and = combo
+          end
+
+          if !(combo.nil? || !combo.is_a?(String)) && true
+            combo_or = combo
+          end
+
+          case val
+          when .responds_to?(:upcase)
+            case_yes = val
+          else
+            case_no = val
+          end
+
+          if (assigned = val).responds_to?(:upcase)
+            assign_yes = assigned
+          end
+
+          {opt_yes, opt_no, mix_yes, mix_no, plain_yes, plain_no, mac_yes, mac_no, base_yes, base_no, combo_and, combo_or, case_yes, case_no, assign_yes}
         end
       end
       CR
@@ -3994,5 +4015,99 @@ describe "Types::Infer generics, unions, structural receivers, and collection li
     type_of_local(r, "mac_no").should eq "MacroOnly"
     type_of_local(r, "base_yes").should eq "BaseRes"
     type_of_local(r, "base_no").should eq "BaseRes?"
+    type_of_local(r, "combo_and").should eq "String"
+    type_of_local(r, "combo_or").should eq "String"
+    type_of_local(r, "case_yes").should eq "String"
+    type_of_local(r, "case_no").should eq "Int32"
+    type_of_local(r, "assign_yes").should eq "String"
+  end
+
+  it "tracks flow-sensitive responds_to? capabilities across branches, joins, loops, case, guards, and reassignment" do
+    src = <<-CR
+      class Pool(T)
+        def exercise(x : T, other : T, flag : Bool)
+          if x.responds_to?(:closed?) && x.to_s
+            in_then = x
+          else
+            in_else = x
+          end
+          after_if = x
+
+          if x.responds_to?(:closed?) && x.responds_to?(:close)
+            both_caps = x
+          end
+
+          if !x.responds_to?(:closed?) || x.to_s
+            _ = 1
+          end
+
+          unless x.responds_to?(:reset)
+            unless_then = x
+          else
+            unless_else = x
+          end
+
+          while x.responds_to?(:next_item)
+            in_while = x
+            break
+          end
+
+          case x
+          when .responds_to?(:flush)
+            in_case = x
+          when .responds_to?(:a), .responds_to?(:b)
+            in_multi_case = x
+          end
+
+          if x.responds_to?(:closed?)
+            x = other
+            after_reassign = x
+          end
+
+          if flag
+            return unless x.responds_to?(:shared_cap)
+          else
+            return unless x.responds_to?(:shared_cap)
+          end
+          joined_cap = x
+
+          return unless x.responds_to?(:after_guard_cap)
+          after_guard = x
+        end
+      end
+      CR
+    inf, body, _, _ = infer(src, 0)
+    caps_at_assign = ->(local_name : String) do
+      # Find the `local_name = x` assignment and query responds_to_before on its RHS `x`.
+      assign = body.exprs.find! do |e|
+        e.kind.assign? &&
+          (lhs = e.children[0]?) &&
+          (b = body.expr(lhs).binding) &&
+          body.binding(b).name == local_name
+      end
+      rhs = body.expr(assign.children[1])
+      inf.responds_to_before(rhs.id, rhs.binding.not_nil!)
+    end
+
+    caps_at_assign.call("in_then").should eq Set{"closed?"}
+    caps_at_assign.call("in_else").should be_nil
+    caps_at_assign.call("after_if").should be_nil
+    caps_at_assign.call("both_caps").should eq Set{"closed?", "close"}
+    caps_at_assign.call("unless_then").should be_nil
+    caps_at_assign.call("unless_else").should eq Set{"reset"}
+    caps_at_assign.call("in_while").should eq Set{"next_item"}
+    caps_at_assign.call("in_case").should eq Set{"flush"}
+    caps_at_assign.call("in_multi_case").should be_nil
+    caps_at_assign.call("after_reassign").should be_nil
+    caps_at_assign.call("joined_cap").should eq Set{"shared_cap"}
+    caps_at_assign.call("after_guard").should eq Set{"shared_cap", "after_guard_cap"}
+
+    # Verify RHS of `&&` and `||` directly on the `x.to_s` receiver expressions.
+    to_s_calls = body.exprs.select { |e| e.kind.call? && e.name == "to_s" }
+    to_s_calls.size.should eq 2
+    to_s_calls.each do |call|
+      recv = body.expr(call.receiver.not_nil!)
+      inf.responds_to_before(recv.id, recv.binding.not_nil!).should eq Set{"closed?"}
+    end
   end
 end
