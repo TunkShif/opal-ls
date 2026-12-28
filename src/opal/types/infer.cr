@@ -2359,12 +2359,68 @@ module Opal::Types
       yes = [] of TyId
       no = [] of TyId
       @table.members(t).each do |m|
-        groups = method_groups(m, name)
-        has = groups.any? { |(_, ms)| !ms.empty? } || !primitive_op(m, name, [] of TyId).nil?
-        (has ? yes : no) << m
+        case member_responds_to?(m, name)
+        when true  then yes << m
+        when false then no << m
+        when nil
+          yes << m
+          no << m
+        end
       end
       kept = truthy ? yes : no
       kept.empty? ? nil : @table.union(kept)
+    end
+
+    # Three-valued check for `x.responds_to?(:name)` on one union member:
+    # - `true`  : definitely defines a `def` named *name* (or primitive op)
+    # - `false` : definitely does not
+    # - `nil`   : open receiver (`TypeParam`, `Metaclass(TypeParam)`,
+    #             `Object`/`Reference`/`Value`/`Struct`, abstract class,
+    #             module, or base class with a descendant defining *name*)
+    #             whose runtime value may or may not respond to *name*.
+    private def member_responds_to?(m : TyId, name : String) : Bool?
+      t = @table[m]
+      case t.kind
+      when .type_param?
+        groups = method_groups(m, name)
+        groups.any? { |(_, ms)| ms.any?(&.site.item.kind.def?) } ? true : nil
+      when .metaclass?
+        inner = @table[t.args[0]]
+        if inner.kind.type_param?
+          groups = method_groups(m, name)
+          return groups.any? { |(_, ms)| ms.any?(&.site.item.kind.def?) } ? true : nil
+        end
+        groups = method_groups(m, name)
+        return true if groups.any? { |(_, ms)| ms.any?(&.site.item.kind.def?) }
+        if inner.kind.named? && (def_id = inner.def_id)
+          return nil if open_responds_type?(def_id)
+        end
+        false
+      when .named?
+        def_id = t.def_id.not_nil!
+        if s = @summaries
+          s.note_call_name(name)
+          s.note_call_name("initialize") if name == "new"
+        end
+        if map.lookup_member(def_id, name).any?(&.item.kind.def?) || !primitive_op(m, name, [] of TyId).nil?
+          return true
+        end
+        return nil if open_responds_type?(def_id)
+        if !map.subtypes(def_id).empty? &&
+           map.descendants(def_id).any? { |d| map.lookup_member(d, name).any?(&.item.kind.def?) }
+          return nil
+        end
+        false
+      else
+        groups = method_groups(m, name)
+        groups.any? { |(_, ms)| ms.any?(&.site.item.kind.def?) } || !primitive_op(m, name, [] of TyId).nil?
+      end
+    end
+
+    private def open_responds_type?(def_id : Semantics::TypeId) : Bool
+      info = map[def_id]
+      return true if info.kind.module? || map.abstract?(def_id)
+      info.full_name.in?("Object", "Reference", "Value", "Struct")
     end
 
     private def narrow_to(current : TyId, target : TyId) : TyId
@@ -3585,58 +3641,69 @@ module Opal::Types
             end
             ms << MethodMatch.new(site, owner, bindings)
           end
+        when .type_param?
+          if obj = map.lookup_path("::Object")
+            map.lookup_member(obj, name).each do |site|
+              next unless site.item.kind.def? || site.item.kind.macro?
+              next unless member_macro_visible?(site, allow_private_macro)
+              ms << MethodMatch.new(site, owner_of(obj, site), Subst::EMPTY)
+            end
+          end
         when .metaclass?
           inst = @table[t.args[0]]
-          next unless inst.kind.named?
-          def_id = inst.def_id.not_nil!
-          if name == "new"
-            # Hand-written and generated (`initialize`) constructors.
-            Constructors.of(map, def_id).each do |ctor|
-              ms << MethodMatch.new(ctor.site || next, ctor.owner, generic_bindings_for(def_id, inst.args, ctor.owner),
-                class_method: !ctor.generated?)
-            end
-            map.superclass_chain(def_id).each do |tid|
-              map.extends(tid).reverse_each do |ext|
-                map.ancestors(ext).each do |anc|
-                  map[anc].members["new"]?.try &.each do |site|
-                    next unless site.item.kind.def? || site.item.kind.macro?
-                    next unless member_macro_visible?(site, allow_private_macro)
-                    ms << MethodMatch.new(site, anc, class_generic_bindings_for(def_id, inst.args, anc),
-                      class_method: true)
+          if inst.kind.named?
+            def_id = inst.def_id.not_nil!
+            if name == "new"
+              # Hand-written and generated (`initialize`) constructors.
+              Constructors.of(map, def_id).each do |ctor|
+                ms << MethodMatch.new(ctor.site || next, ctor.owner, generic_bindings_for(def_id, inst.args, ctor.owner),
+                  class_method: !ctor.generated?)
+              end
+              map.superclass_chain(def_id).each do |tid|
+                map.extends(tid).reverse_each do |ext|
+                  map.ancestors(ext).each do |anc|
+                    map[anc].members["new"]?.try &.each do |site|
+                      next unless site.item.kind.def? || site.item.kind.macro?
+                      next unless member_macro_visible?(site, allow_private_macro)
+                      ms << MethodMatch.new(site, anc, class_generic_bindings_for(def_id, inst.args, anc),
+                        class_method: true)
+                    end
                   end
                 end
               end
-            end
-          else
-            class_members = map.lookup_class_member(def_id, name)
-            class_members.each do |(site, owner)|
-              next unless site.item.kind.def? || site.item.kind.macro?
-              next unless member_macro_visible?(site, allow_private_macro)
-              ms << MethodMatch.new(site, owner, class_generic_bindings_for(def_id, inst.args, owner),
-                class_method: true)
-            end
-            # Macros are metaclass members in the compiler (`Type#lookup_macro`
-            # walks the instance parents); here they are instance members, so a
-            # type-body call (`namespace :dian`) only finds them this way. That
-            # walk stops at a type that defines the method: the nearer level
-            # wins and a macro wins at its own level. `self.` defs count;
-            # extended modules are not on that path.
-            macros = macro_sites(def_id, name, allow_private_macro).map do |site, owner|
-              MethodMatch.new(site, owner, generic_bindings_for(def_id, inst.args, owner))
-            end
-            unless macros.empty?
-              ancestors = map.ancestors(def_id)
-              level = ->(owner : Semantics::TypeId) { ancestors.index(owner) || ancestors.size }
-              macro_level = macros.min_of { |m| level.call(m.owner) }
-              def_level = class_members.select { |(s, _)| s.item.kind.def? }
-                .compact_map { |(_, o)| ancestors.index(o) }
-                .min?
-              if def_level.nil? || macro_level <= def_level
-                ms = macros
+            else
+              class_members = map.lookup_class_member(def_id, name)
+              class_members.each do |(site, owner)|
+                next unless site.item.kind.def? || site.item.kind.macro?
+                next unless member_macro_visible?(site, allow_private_macro)
+                ms << MethodMatch.new(site, owner, class_generic_bindings_for(def_id, inst.args, owner),
+                  class_method: true)
+              end
+              # Macros are metaclass members in the compiler (`Type#lookup_macro`
+              # walks the instance parents); here they are instance members, so a
+              # type-body call (`namespace :dian`) only finds them this way. That
+              # walk stops at a type that defines the method: the nearer level
+              # wins and a macro wins at its own level. `self.` defs count;
+              # extended modules are not on that path.
+              macros = macro_sites(def_id, name, allow_private_macro).map do |site, owner|
+                MethodMatch.new(site, owner, generic_bindings_for(def_id, inst.args, owner))
+              end
+              unless macros.empty?
+                ancestors = map.ancestors(def_id)
+                level = ->(owner : Semantics::TypeId) { ancestors.index(owner) || ancestors.size }
+                macro_level = macros.min_of { |m| level.call(m.owner) }
+                def_level = class_members.select { |(s, _)| s.item.kind.def? }
+                  .compact_map { |(_, o)| ancestors.index(o) }
+                  .min?
+                if def_level.nil? || macro_level <= def_level
+                  ms = macros
+                end
               end
             end
+          elsif !inst.kind.type_param?
+            next
           end
-          # A type is also a `Class` instance (`Foo.name`, `Foo.class`).
+          # A type is also a `Class` instance (`Foo.name`, `Foo.class`, `T.name`, `T.class`).
           if ms.empty? && (cls = map.lookup_path("::Class"))
             map.lookup_member(cls, name).each do |site|
               next unless site.item.kind.def? || site.item.kind.macro?

@@ -446,11 +446,20 @@ module Opal::IDE
       by_name = {} of String => {Array(Semantics::Site), Int32}
       depth_of = {} of String => Int32
       ctors = nil.as(Array(Types::Constructor)?)
-      table.members(recv_t).each do |member|
+      all_members = table.members(recv_t)
+      members = all_members.reject { |m| table.nil_type?(m) && all_members.size > 1 }
+      members.each do |member|
         t = table[member]
         owner, class_side = case t.kind
-                            when .named?     then {t.def_id.not_nil!, false}
-                            when .metaclass? then table[t.args[0]].def_id.try { |d| {d, true} } || next
+                            when .named?      then {t.def_id.not_nil!, false}
+                            when .type_param? then {map.lookup_path("::Object") || next, false}
+                            when .metaclass?
+                              inner = table[t.args[0]]
+                              case inner.kind
+                              when .named?      then {inner.def_id.not_nil!, true}
+                              when .type_param? then {map.lookup_path("::Class") || next, false}
+                              else                   next
+                              end
                             when .tuple?, .named_tuple?, .proc?
                               {Types.structural_def(map, t) || next, false}
                             else next
@@ -536,7 +545,6 @@ module Opal::IDE
       # A union (`Bar | Baz`) offers what every member responds to, like
       # the compiler's virtual type of the common ancestor: a method only
       # one member has would not compile.
-      members = table.members(recv_t).reject { |m| table.nil_type?(m) && table.members(recv_t).size > 1 }
       if members.size > 1
         by_name.select! { |name, _| members.all? { |m| member_has?(m, name, include_private: include_private, include_private_macros: include_private_macros, scope: scope) } }
       end
@@ -693,32 +701,24 @@ module Opal::IDE
       table = @typing.table
       map = @typing.def_map
       t = table[member]
-      owner = case t.kind
-              when .named?                        then t.def_id
-              when .metaclass?                    then table[t.args[0]].def_id
-              when .tuple?, .named_tuple?, .proc? then Types.structural_def(map, t)
-              end
-      return true unless owner
-      unless t.kind.metaclass?
-        blocked = [] of Array(String)
-        map.ancestors(owner).each do |anc|
-          sites = map[anc].members[name]? || next
-          allow_prot = protected_access?(scope, anc)
-          prev_blocked = blocked.size
-          sites.each do |s|
-            next unless s.item.kind.def?
-            if (s.item.visibility.private? && !include_private) || (s.item.visibility.protected? && !allow_prot)
-              if k = def_redef_key(s)
-                blocked << k
-              end
-            elsif prev_blocked > 0 && (k = def_redef_key(s)) && blocked[0, prev_blocked].includes?(k)
-              next
-            else
-              return true
-            end
-          end
-        end
-        return false
+      owner, class_side = case t.kind
+                          when .named?      then {t.def_id, false}
+                          when .type_param? then {map.lookup_path("::Object"), false}
+                          when .metaclass?
+                            inner = table[t.args[0]]
+                            case inner.kind
+                            when .named?      then {inner.def_id, true}
+                            when .type_param? then {map.lookup_path("::Class"), false}
+                            else                   {nil, false}
+                            end
+                          when .tuple?, .named_tuple?, .proc?
+                            {Types.structural_def(map, t), false}
+                          else
+                            {nil, false}
+                          end
+      return false unless owner
+      unless class_side
+        return instance_member_has?(owner, name, include_private: include_private, scope: scope)
       end
       return !visible_constructors(owner, include_private: include_private, scope: scope).empty? if name == "new"
       macro_owners = [owner]
@@ -742,7 +742,40 @@ module Opal::IDE
           return true if include_private_macros || !s.item.visibility.private?
         end
       end
-      macro_owners.any? { |o| map.lookup_member(o, name).any? { |s| s.item.kind.macro? && (include_private_macros || !s.item.visibility.private?) } }
+      return true if macro_owners.any? { |o| map.lookup_member(o, name).any? { |s| s.item.kind.macro? && (include_private_macros || !s.item.visibility.private?) } }
+      if cls = map.lookup_path("::Class")
+        return instance_member_has?(cls, name, include_private: include_private, scope: scope)
+      end
+      false
+    end
+
+    private def instance_member_has?(
+      owner : Semantics::TypeId,
+      name : String,
+      *,
+      include_private : Bool = false,
+      scope : Semantics::TypeId? = nil,
+    ) : Bool
+      map = @typing.def_map
+      blocked = [] of Array(String)
+      map.ancestors(owner).each do |anc|
+        sites = map[anc].members[name]? || next
+        allow_prot = protected_access?(scope, anc)
+        prev_blocked = blocked.size
+        sites.each do |s|
+          next unless s.item.kind.def?
+          if (s.item.visibility.private? && !include_private) || (s.item.visibility.protected? && !allow_prot)
+            if k = def_redef_key(s)
+              blocked << k
+            end
+          elsif prev_blocked > 0 && (k = def_redef_key(s)) && blocked[0, prev_blocked].includes?(k)
+            next
+          else
+            return true
+          end
+        end
+      end
+      false
     end
 
     private def member_tier(name : String, sites : Array(Semantics::Site)) : Int32

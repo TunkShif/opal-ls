@@ -3888,4 +3888,111 @@ describe "Types::Infer generics, unions, structural receivers, and collection li
     type_of_local(r, "over5").should eq "Bool"
     type_of_local(r, "rewrapped").should eq "StaticArray(String, 4)"
   end
+
+  # Regression coverage for #83: TypeParam -> ::Object, Metaclass(TypeParam) -> ::Class,
+  # and three-valued responds_narrowing on TypeParam unions, open types, and macros.
+  it "resolves Object/Class methods on generic TypeParam and Metaclass(TypeParam)" do
+    r = infer(<<-CR, 0)
+      class Pool(T)
+        def check(resource : T)
+          s = resource.to_s
+          i = resource.inspect
+          cls = resource.class
+          tname = T.name
+          tcls = T.class
+          made = T.new
+          {s, i, cls, tname, tcls, made}
+        end
+      end
+      CR
+    type_of_local(r, "s").should eq "String"
+    type_of_local(r, "i").should eq "String"
+    type_of_local(r, "cls").should eq "T.class"
+    type_of_local(r, "tname").should eq "String"
+    type_of_local(r, "tcls").should eq "Class"
+    type_of_local(r, "made").should eq "T"
+  end
+
+  it "narrows responds_to? soundly on TypeParam unions, open types, and macros" do
+    r = infer(<<-CR, 3)
+      class Closer
+        def closed? : Bool
+          true
+        end
+      end
+
+      class MacroOnly
+        macro ping
+          1
+        end
+      end
+
+      class DefOnly
+        def ping : Int32
+          1
+        end
+      end
+
+      abstract class BaseRes
+      end
+
+      class SubRes < BaseRes
+        def closed? : Bool
+          false
+        end
+      end
+
+      class Pool(T)
+        def check(
+          opt : T | Nil,
+          mix : T | Closer,
+          plain : T,
+          mac_mix : MacroOnly | DefOnly,
+          base_opt : BaseRes | Nil,
+        )
+          if opt.responds_to?(:closed?)
+            opt_yes = opt
+          else
+            opt_no = opt
+          end
+
+          if mix.responds_to?(:closed?)
+            mix_yes = mix
+          else
+            mix_no = mix
+          end
+
+          if plain.responds_to?(:closed?)
+            plain_yes = plain
+          else
+            plain_no = plain
+          end
+
+          if mac_mix.responds_to?(:ping)
+            mac_yes = mac_mix
+          else
+            mac_no = mac_mix
+          end
+
+          if base_opt.responds_to?(:closed?)
+            base_yes = base_opt
+          else
+            base_no = base_opt
+          end
+
+          {opt_yes, opt_no, mix_yes, mix_no, plain_yes, plain_no, mac_yes, mac_no, base_yes, base_no}
+        end
+      end
+      CR
+    type_of_local(r, "opt_yes").should eq "T"
+    type_of_local(r, "opt_no").should eq "T?"
+    type_of_local(r, "mix_yes").should eq "T | Closer"
+    type_of_local(r, "mix_no").should eq "T"
+    type_of_local(r, "plain_yes").should eq "T"
+    type_of_local(r, "plain_no").should eq "T"
+    type_of_local(r, "mac_yes").should eq "DefOnly"
+    type_of_local(r, "mac_no").should eq "MacroOnly"
+    type_of_local(r, "base_yes").should eq "BaseRes"
+    type_of_local(r, "base_no").should eq "BaseRes?"
+  end
 end
