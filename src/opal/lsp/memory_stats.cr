@@ -48,8 +48,11 @@ module Opal::LSP
           entries: typing_entries,
         },
         warmup: {
-          done:   @warmup_done,
-          bodies: @warmup_bodies,
+          done:              @warmup_done,
+          bodies:            @warmup_bodies,
+          restarts:          @warmup_restarts,
+          aborted_slices:    @warmup_aborted_slices,
+          incomplete_bodies: @warmup_incomplete_bodies,
         },
         jobs_active: @jobs.size,
         stages:      stages,

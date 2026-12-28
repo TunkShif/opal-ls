@@ -28,30 +28,157 @@ module Opal::LSP
     # (a body that never fits is skipped rather than retried forever).
     MAX_SLICES = 200
 
+    MAX_WARMUP_RESTART_EVENTS = 32
+    MAX_WARMUP_SLOWEST_FILES  =  8
+
+    enum WarmupRestartTrigger
+      DeclsChanged
+      FileRemoved
+      Settings
+      ClearCache
+      Folders
+
+      def snake_name : String
+        to_s.underscore
+      end
+    end
+
+    record WarmupRestartEvent,
+      trigger : WarmupRestartTrigger,
+      file : String?,
+      reason : String?,
+      detail : String?,
+      generation : Int32,
+      timestamp_ms : Int64
+
+    record WarmupSlowFile,
+      file : String,
+      ms : Float64,
+      bodies : Int32,
+      incomplete : Int32
+
     private def warmup_enabled? : Bool
       @warmup_allowed && @settings.bool("warmup.enabled")
     end
 
     getter warmup_done = false
     getter warmup_bodies = 0
+    getter warmup_restarts = 0_i64
     # Bodies aborted by a slice boundary (resumed later).
-    getter warmup_yields = 0
+    getter warmup_aborted_slices = 0_i64
+    getter warmup_incomplete_bodies = 0_i64
     property warmup_slice : Time::Span = SLICE
     property warmup_max_slices : Int32 = MAX_SLICES
     property warmup_interval : Int32 = Cooperative::INTERVAL
     @last_activity = Time.instant
     @warmup_generation = 0
+    @warmup_restart_events = Deque(WarmupRestartEvent).new(MAX_WARMUP_RESTART_EVENTS)
+    @warmup_slowest_files = [] of WarmupSlowFile
+
+    def warmup_yields : Int32
+      @warmup_aborted_slices.to_i32
+    end
 
     # Called for every incoming message.
     private def touch_activity : Nil
       @last_activity = Time.instant
     end
 
-    private def warmup_restart : Nil
+    private def warmup_restart(
+      trigger : WarmupRestartTrigger = WarmupRestartTrigger::DeclsChanged,
+      *,
+      file : String? = nil,
+      reason : String? = nil,
+      detail : String? = nil,
+    ) : Nil
       return unless warmup_enabled? && !@indexes.empty?
       @warmup_generation += 1
       @warmup_done = false
+      @warmup_restarts += 1
+      display_file = file ? display_path_for_telemetry(file) : nil
+      @warmup_restart_events.shift if @warmup_restart_events.size >= MAX_WARMUP_RESTART_EVENTS
+      @warmup_restart_events << WarmupRestartEvent.new(
+        trigger: trigger,
+        file: display_file,
+        reason: reason,
+        detail: detail,
+        generation: @warmup_generation,
+        timestamp_ms: Time.utc.to_unix_ms,
+      )
+      Log.debug do
+        String.build do |io|
+          io << "warmup_restart gen=" << @warmup_generation << " trigger=" << trigger.snake_name
+          io << " file=" << display_file if display_file
+          if r = reason
+            io << " reason=" << r
+            io << '(' << detail << ')' if detail
+          end
+        end
+      end
       start_warmup
+    end
+
+    private def display_path_for_telemetry(path : String) : String
+      if own = owner_index(path)
+        root = own.project.root
+        prefix = root.ends_with?('/') ? root : root + "/"
+        return path[prefix.size..] if path.starts_with?(prefix)
+      end
+      path
+    end
+
+    private def record_warmup_file_timing(path : String, ms : Float64, bodies : Int32, incomplete : Int32) : Nil
+      display = display_path_for_telemetry(path)
+      if idx = @warmup_slowest_files.index { |e| e.file == display }
+        prev = @warmup_slowest_files[idx]
+        return if ms <= prev.ms && incomplete <= prev.incomplete
+        @warmup_slowest_files[idx] = WarmupSlowFile.new(display, Math.max(ms, prev.ms), bodies, incomplete)
+      elsif @warmup_slowest_files.size < MAX_WARMUP_SLOWEST_FILES
+        @warmup_slowest_files << WarmupSlowFile.new(display, ms, bodies, incomplete)
+      elsif ms > @warmup_slowest_files.last.ms
+        @warmup_slowest_files[-1] = WarmupSlowFile.new(display, ms, bodies, incomplete)
+      else
+        return
+      end
+      @warmup_slowest_files.sort_by! { |e| -e.ms }
+    end
+
+    private def warmup_perf_stats
+      {
+        enabled:           warmup_enabled?,
+        done:              @warmup_done,
+        generation:        @warmup_generation,
+        bodies:            @warmup_bodies,
+        restarts:          @warmup_restarts,
+        aborted_slices:    @warmup_aborted_slices,
+        incomplete_bodies: @warmup_incomplete_bodies,
+        recent_restarts:   @warmup_restart_events.map do |ev|
+          {
+            trigger:      ev.trigger.snake_name,
+            file:         ev.file,
+            reason:       ev.reason,
+            detail:       ev.detail,
+            generation:   ev.generation,
+            timestamp_ms: ev.timestamp_ms,
+          }
+        end.to_a,
+        slowest_files: @warmup_slowest_files.map do |f|
+          {
+            file:       f.file,
+            ms:         f.ms.round(2),
+            bodies:     f.bodies,
+            incomplete: f.incomplete,
+          }
+        end,
+      }
+    end
+
+    private def reset_warmup_perf_telemetry : Nil
+      @warmup_restarts = 0_i64
+      @warmup_aborted_slices = 0_i64
+      @warmup_incomplete_bodies = 0_i64
+      @warmup_restart_events.clear
+      @warmup_slowest_files.clear
     end
 
     private def start_warmup : Nil
@@ -95,6 +222,10 @@ module Opal::LSP
             # bodies it needs (lowering is cheap, inference is what's cached).
             file_bodies = IDE::Bodies.new(state)
             idx = index_for(state.id)
+            file_busy = Time::Span.zero
+            file_done_bodies = 0
+            file_incomplete = 0
+            t_typing = Time.instant
             typing = begin
               Cooperative.hook = -> {
                 raise Cooperative::Abort.new if gen != @warmup_generation || !@state.initialized?
@@ -107,6 +238,7 @@ module Opal::LSP
             ensure
               Cooperative.disarm
             end
+            file_busy += t_typing.elapsed
             # The file body as nil: offset 0 may be inside a leading def.
             starts = [nil] of UInt32?
             state.tree.walk_code { |n| starts << n.start_byte + 1 if n.kind.method_def?; true }
@@ -123,11 +255,20 @@ module Opal::LSP
               when .incomplete?
                 # The body used every slice; leave the file un-marked so
                 # `References` still inspects it instead of trusting partial facts.
+                @warmup_incomplete_bodies += 1
+                file_incomplete += 1
+                file_busy += t.elapsed
                 complete = false
               when .done?
-                busy += t.elapsed
+                elapsed = t.elapsed
+                busy += elapsed
+                file_busy += elapsed
                 bodies += 1
+                file_done_bodies += 1
               end
+            end
+            if file_done_bodies > 0 || file_incomplete > 0 || file_busy > Time::Span.zero
+              record_warmup_file_timing(path, file_busy.total_milliseconds, file_done_bodies, file_incomplete)
             end
             if complete && @vfs.revision_of(state.id) == state.revision
               typing.mark_call_facts_complete(state.id, state.revision)
@@ -169,7 +310,7 @@ module Opal::LSP
           end
           return BodyStep::Done
         rescue Cooperative::Abort
-          @warmup_yields += 1
+          @warmup_aborted_slices += 1
           slices += 1
           return BodyStep::Incomplete if slices >= @warmup_max_slices
           # Let the dispatcher serve whatever was queued, then carry on with

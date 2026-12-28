@@ -270,8 +270,19 @@ module Opal::LSP
     # change rebuilds the DefMaps every job works with, and an in-place def
     # change updates live DefMap members underneath running jobs, so all are
     # cancelled. Only a full rebuild restarts background warm-up.
-    private def edited(file : FileId, decls_changed : Bool, *, cancel_all_jobs : Bool = decls_changed) : Nil
-      warmup_restart if decls_changed
+    private def edited(
+      file : FileId,
+      decls_changed : Bool,
+      *,
+      cancel_all_jobs : Bool = decls_changed,
+      trigger : WarmupRestartTrigger = WarmupRestartTrigger::DeclsChanged,
+      reason : String? = nil,
+      detail : String? = nil,
+    ) : Nil
+      if decls_changed
+        path = VFS.path_for(@vfs.uri(file)) || @vfs.uri(file)
+        warmup_restart(trigger, file: path, reason: reason, detail: detail)
+      end
       return if @jobs.empty?
       if cancel_all_jobs
         @jobs.each_value { |j| j.cancel(ErrorCode::ContentModified, "declarations changed during #{j.method.split('/').last}") }
@@ -478,7 +489,7 @@ module Opal::LSP
       end
       # Keep the indexes in root order (the primary one first).
       @indexes.sort_by! { |i| @roots.index(i.project.root) || @roots.size }
-      warmup_restart unless fresh.empty?
+      warmup_restart(WarmupRestartTrigger::Folders) unless fresh.empty?
     end
 
     # Drops a root's index, its typings and its diagnostics.
@@ -625,7 +636,7 @@ module Opal::LSP
       @warned_capped_roots.clear
       @warned_entry_roots.clear
       load_index(token: progress_token(params.as_h?.try(&.["workDoneToken"]?)))
-      warmup_restart
+      warmup_restart(WarmupRestartTrigger::ClearCache)
       # This session's facts are current: keep them in the new index.
       unless @entry_facts.empty?
         write_all_facts
@@ -659,12 +670,12 @@ module Opal::LSP
     private def settings_changed(changed : Array(String)) : Nil
       refresh_views(["inlayHint"]) if changed.any?(&.starts_with?("inlayHints."))
       if changed.includes?("warmup.enabled")
-        @settings.bool("warmup.enabled") ? warmup_restart : (@warmup_generation += 1)
+        @settings.bool("warmup.enabled") ? warmup_restart(WarmupRestartTrigger::Settings, detail: "warmup.enabled") : (@warmup_generation += 1)
       end
       if changed.includes?("budgets.maxExpansions") || changed.includes?("budgets.macroExpansion")
         @warned_capped_roots.clear
         @indexes.each { |idx| apply_expansion_budgets(idx) }
-        warmup_restart
+        warmup_restart(WarmupRestartTrigger::Settings, detail: "expansion_budgets")
       end
     end
 
@@ -814,7 +825,13 @@ module Opal::LSP
       @typing_sources.evict_file(state.id)
       @typings.each_value { |(_, t)| t.evict_file(state.id, keep_revision: state.revision) }
       decls_changed, def_changes, update_reason, update_detail = apply_index_update(state)
-      edited(state.id, decls_changed, cancel_all_jobs: decls_changed || !def_changes.nil?)
+      edited(
+        state.id,
+        decls_changed,
+        cancel_all_jobs: decls_changed || !def_changes.nil?,
+        reason: update_reason.snake_name,
+        detail: update_detail,
+      )
       Log.debug do
         ranges = state.tree.changed_ranges.try(&.join(", ")) || "full"
         reason_str = update_detail ? "#{update_reason.snake_name}(#{update_detail})" : update_reason.snake_name
@@ -846,8 +863,14 @@ module Opal::LSP
         elsif state = @vfs.read_transient(uri)
           begin
             @typings.each_value { |(_, t)| t.evict_file(closed_id, keep_revision: state.revision) }
-            decls_changed, def_changes, _, _ = apply_index_update(state)
-            edited(state.id, decls_changed, cancel_all_jobs: decls_changed || !def_changes.nil?)
+            decls_changed, def_changes, update_reason, update_detail = apply_index_update(state)
+            edited(
+              state.id,
+              decls_changed,
+              cancel_all_jobs: decls_changed || !def_changes.nil?,
+              reason: update_reason.snake_name,
+              detail: update_detail,
+            )
           ensure
             state.tree.dispose
           end
@@ -856,7 +879,7 @@ module Opal::LSP
         end
       else
         @typings.each_value { |(_, t)| t.evict_file(closed_id) }
-        edited(closed_id, true)
+        edited(closed_id, true, trigger: WarmupRestartTrigger::FileRemoved, reason: "file_removed")
         @indexes.each(&.remove(closed_id))
       end
       @indexes.each(&.evict_idle_views)
@@ -876,8 +899,14 @@ module Opal::LSP
         if c["type"]?.try(&.as_i) == 3
           @indexes.each(&.remove(watched_id))
         elsif state = @vfs.load(uri)
-          decls_changed, def_changes, _, _ = apply_index_update(state)
-          edited(state.id, decls_changed, cancel_all_jobs: decls_changed || !def_changes.nil?)
+          decls_changed, def_changes, update_reason, update_detail = apply_index_update(state)
+          edited(
+            state.id,
+            decls_changed,
+            cancel_all_jobs: decls_changed || !def_changes.nil?,
+            reason: update_reason.snake_name,
+            detail: update_detail,
+          )
         end
       end
     end

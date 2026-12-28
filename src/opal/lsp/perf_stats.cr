@@ -105,10 +105,12 @@ module Opal::LSP
         methods:                  methods,
         capturing_names_rebuilds: Types::Infer.capturing_names_rebuilds,
         indexes:                  index_stats,
+        warmup:                   warmup_perf_stats,
       }
       if reset
         @perf_timings.clear
         @indexes.each(&.reset_perf_telemetry)
+        reset_warmup_perf_telemetry
       end
       result
     end
