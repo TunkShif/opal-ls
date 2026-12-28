@@ -12,6 +12,8 @@
 #   make grammar-test    run the grammar's corpus tests (tree-sitter test)
 #   make grammar-update  re-fetch vendor/tree-sitter-crystal at GRAMMAR_REV
 #   make syntax-gen      regenerate src/opal/syntax/kinds.cr
+#   make version-check   verify version numbers match across repo and VS Code extension
+#   make version-sync    sync shard.yml and VS Code extension versions from src/opal/version.cr
 #   make probes          build analysis probes into bin/probes/ (tools/README.md)
 #   make macro-parity    run all macro parity checks against Crystal (issue #49)
 #   make lsp-check       Python stdio LSP feature suite (tools/lsp_suite/)
@@ -63,7 +65,7 @@ SOURCES := $(shell find src -name '*.cr' 2>/dev/null)
 # (positions and layout matter) and stays as written.
 FORMAT_PATHS := src spec tools/build/gen_syntax.cr tools/probes
 
-.PHONY: all build release deps spec spec-fast format format-check verify-static grammar-check grammar-check-ext grammar-test grammar-update syntax-gen probes macro-parity lsp-check nvim-check showcase clean distclean
+.PHONY: all build release deps spec spec-fast format format-check verify-static grammar-check grammar-check-ext grammar-test grammar-update syntax-gen version-check version-sync probes macro-parity lsp-check nvim-check showcase clean distclean
 
 all: build
 
@@ -174,6 +176,12 @@ grammar-check-ext: | $(GRAMMAR_DIR)
 
 grammar-test: | $(GRAMMAR_DIR)
 	@cd $(GRAMMAR_DIR) && $(TREE_SITTER_CLI) test -r 2>&1 | grep -E 'Total parses|✗|failure' || true
+
+version-check:
+	@tools/build/version.sh --check
+
+version-sync:
+	@tools/build/version.sh --sync
 
 syntax-gen: | $(GRAMMAR_DIR)
 	$(CRYSTAL) run tools/build/gen_syntax.cr -- $(GRAMMAR_DIR)/src/node-types.json src/opal/syntax/kinds.cr

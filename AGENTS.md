@@ -10,7 +10,7 @@ Opal is a Crystal semantic front-end and LSP server written in Crystal, built on
   `CRYSTAL_CACHE_DIR=$PWD/.crystal-cache PKG_CONFIG_PATH=$PWD/build/pkgconfig`
   Otherwise Homebrew links dynamic `libtree-sitter` instead of the vendored static archive (`make verify-static` checks this).
 - **Release binary for timings and black-box suites:** `make spec` rebuilds debug `bin/opal`; run `make release` before `make lsp-check`, `make nvim-check`, or benchmarks.
-- **Keep versions and settings docs in sync:** `Opal::VERSION` (`src/opal/version.cr`) and `shard.yml` must stay equal (and bump patch when item lowering, grammar pin, cache codec/schema, stable hash, or compiler facts exporter change). After changing `settings.cr`, rebuild `bin/opal` and run `bin/opal settings-doc > docs/settings.md`.
+- **Keep versions and settings docs in sync:** `Opal::VERSION` (`src/opal/version.cr`), `shard.yml`, and `editors/vscode/package*.json` must stay equal (use `make version-sync` / `make version-check`) (and bump patch when item lowering, grammar pin, cache codec/schema, stable hash, or compiler facts exporter change). After changing `settings.cr`, rebuild `bin/opal` and run `bin/opal settings-doc > docs/settings.md`.
 - **Key runtime pitfalls:**
   - Never `Path#normalize` `CRYSTAL_PATH` (breaks `..` identity matching on Homebrew stdlib).
   - Omit optional LSP JSON fields; never emit `null` (breaks Neovim completion).

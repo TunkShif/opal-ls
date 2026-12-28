@@ -1,0 +1,10 @@
+node_modules/
+dist/
+out/
+*.vsix
+
+# Fetched at build time by scripts/fetch-grammars.mjs
+syntaxes/
+crystal-configuration.json
+ecr-configuration.json
+THIRD_PARTY_NOTICES.md

@@ -1,0 +1,373 @@
+{
+  "name": "opal-crystal",
+  "displayName": "Opal (Crystal Language Server)",
+  "description": "Error-tolerant semantic analysis, completion, hover, inlay hints, navigation, and refactoring for Crystal powered by opal.",
+  "version": "0.29.11",
+  "publisher": "tunkshif",
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#141821",
+    "theme": "dark"
+  },
+  "license": "MIT",
+  "repository": "TunkShif/opal-ls",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "crystal",
+    "crystal-lang",
+    "opal",
+    "lsp",
+    "language-server",
+    "ecr"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onLanguage:crystal",
+    "workspaceContains:**/shard.yml"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "crystal",
+        "aliases": [
+          "Crystal",
+          "crystal"
+        ],
+        "extensions": [
+          ".cr"
+        ],
+        "configuration": "./crystal-configuration.json"
+      },
+      {
+        "id": "ecr",
+        "aliases": [
+          "Embedded Crystal",
+          "ECR"
+        ],
+        "extensions": [
+          ".ecr"
+        ],
+        "configuration": "./ecr-configuration.json"
+      },
+      {
+        "id": "crystal-markdown-injection"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "crystal",
+        "scopeName": "source.crystal",
+        "path": "./syntaxes/crystal.json"
+      },
+      {
+        "language": "ecr",
+        "scopeName": "text.ecr",
+        "path": "./syntaxes/ecr.json"
+      },
+      {
+        "language": "crystal-markdown-injection",
+        "scopeName": "markdown.crystal.codeblock",
+        "path": "./syntaxes/codeblock.json",
+        "injectTo": [
+          "text.html.markdown"
+        ],
+        "embeddedLanguages": {
+          "meta.embedded.block.crystal": "crystal"
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "opal.restartServer",
+        "title": "Restart Language Server",
+        "category": "Opal"
+      },
+      {
+        "command": "opal.expandMacro",
+        "title": "Expand Macro",
+        "category": "Opal"
+      },
+      {
+        "command": "opal.clearCache",
+        "title": "Clear Cache",
+        "category": "Opal"
+      },
+      {
+        "command": "opal.showSyntaxTree",
+        "title": "Show Syntax Tree",
+        "category": "Opal"
+      },
+      {
+        "command": "opal.showOutput",
+        "title": "Show Server Logs",
+        "category": "Opal"
+      },
+      {
+        "command": "opal.updateServer",
+        "title": "Download / Update Language Server",
+        "category": "Opal"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "opal.expandMacro",
+          "when": "editorLangId == crystal",
+          "group": "z_commands"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Opal",
+      "properties": {
+        "opal.server.path": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Path to the opal executable (absolute, workspace-relative, or binary name on PATH). Leave empty to search PATH and auto-download from GitHub Releases."
+        },
+        "opal.server.autoDownload": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Automatically download the matching opal release binary from GitHub Releases when opal is not found on PATH."
+        },
+        "opal.server.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "resource",
+          "description": "Additional command-line arguments passed to `opal lsp`."
+        },
+        "opal.server.env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "scope": "resource",
+          "description": "Additional environment variables passed to the opal process (for example, `CRYSTAL` or `OPAL_CACHE_DIR`)."
+        },
+        "opal.server.logLevel": {
+          "type": "string",
+          "enum": [
+            "trace",
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ],
+          "default": "info",
+          "scope": "window",
+          "description": "Server log verbosity (`--log-level`)."
+        },
+        "opal.server.logFile": {
+          "type": "string",
+          "default": "",
+          "scope": "window",
+          "description": "Optional path to write server logs instead of the Opal output channel (`--log-file`)."
+        },
+        "opal.checkConflicts": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Warn once on startup if `crystal-lang-tools.crystal-lang` is installed alongside Opal."
+        },
+        "opal.compiler.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Background `crystal build --no-codegen` checks (diagnostics, compiler facts). Off: no compiler-derived data at all. Formatting and macro expansion use the compiler regardless. (Requires server restart.)"
+        },
+        "opal.compiler.path": {
+          "type": "string",
+          "default": "",
+          "description": "The `crystal` executable (default `$CRYSTAL`, else `crystal` on `PATH`). (Requires server restart.)"
+        },
+        "opal.compiler.entries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Program entry files, relative to the root, overriding `shard.yml` `targets` and conventional `src/<name>.cr`. Leave empty to use `shard.yml`. (Requires server restart.)"
+        },
+        "opal.compiler.debounceMs": {
+          "type": "integer",
+          "default": 150,
+          "minimum": 0,
+          "description": "Delay before a compiler check after a save, in milliseconds. (Requires server restart.)"
+        },
+        "opal.compiler.facts": {
+          "type": "boolean",
+          "default": true,
+          "description": "Add the facts exporter to each check: methods generated by macros and ivar types from the compiler. (Requires server restart.)"
+        },
+        "opal.references.includePossible": {
+          "type": "boolean",
+          "default": false,
+          "description": "References also list uses whose receiver type is unknown (same name, identity not confirmed)."
+        },
+        "opal.budgets.references": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "description": "Seconds a references search may run before stopping with a message (0: no limit)."
+        },
+        "opal.budgets.rename": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "description": "Seconds a rename search may run before stopping with a message (0: no limit)."
+        },
+        "opal.budgets.incomingCalls": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "description": "Seconds an incoming calls search may run before stopping with a message (0: no limit)."
+        },
+        "opal.budgets.maxCandidates": {
+          "type": "integer",
+          "default": 2000,
+          "minimum": 0,
+          "description": "Most candidate files one search reads; over it the search fails with a message."
+        },
+        "opal.budgets.maxExpansions": {
+          "type": "integer",
+          "default": 50000,
+          "minimum": 0,
+          "description": "Most declaration macro expansions per program view before later ones are skipped (0: no limit)."
+        },
+        "opal.budgets.macroExpansion": {
+          "type": "number",
+          "default": 30,
+          "minimum": 0,
+          "description": "Seconds declaration macro expansion may run per program view build before stopping (0: no limit)."
+        },
+        "opal.cache.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Persistent index cache (global stdlib/shard packs, project `.opal/cache/`). (Requires server restart.)"
+        },
+        "opal.cache.dir": {
+          "type": "string",
+          "default": "",
+          "description": "Global cache directory (default `$OPAL_CACHE_DIR`, else the platform cache dir + `opal`). (Requires server restart.)"
+        },
+        "opal.inlayHints.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable all Opal inlay hints."
+        },
+        "opal.inlayHints.locals": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inferred type after a local's first assignment."
+        },
+        "opal.inlayHints.blockParams": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inferred types of block parameters."
+        },
+        "opal.inlayHints.aliases": {
+          "type": "boolean",
+          "default": true,
+          "description": "Spell types written as an alias with its name in inlay hints and hover."
+        },
+        "opal.inlayHints.returnTypes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inferred return type after the parameter list of defs written without one."
+        },
+        "opal.inlayHints.ivars": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inferred type after an instance or class variable declared without one."
+        },
+        "opal.inlayHints.maxTypeLength": {
+          "type": "integer",
+          "default": 30,
+          "minimum": 0,
+          "description": "Maximum length of an inlay hint's type text before truncating with `...` (0: no limit)."
+        },
+        "opal.inlayHints.shortenTypes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Strip the shared lexical namespace prefix from inlay hint types when unambiguous in scope."
+        },
+        "opal.completion.blockSnippets": {
+          "type": "boolean",
+          "default": true,
+          "description": "Completing a method whose every overload takes a block inserts a block snippet."
+        },
+        "opal.completion.blockStyle": {
+          "type": "string",
+          "enum": [
+            "braces",
+            "do"
+          ],
+          "default": "braces",
+          "description": "Form of block snippets: `{ |x| }` or `do |x| ... end`."
+        },
+        "opal.completion.setterSnippets": {
+          "type": "boolean",
+          "default": true,
+          "description": "Complete setters as `x.name = `, binary operators as `x + `, and index operators as `x[]`."
+        },
+        "opal.completion.doSnippet": {
+          "type": "boolean",
+          "default": true,
+          "description": "Typing `do` after a call that takes a block offers `do |x| ... end` with block parameters."
+        },
+        "opal.completion.caseSnippets": {
+          "type": "boolean",
+          "default": true,
+          "description": "Typing `in` or `when` in a `case` whose subject type is known offers missing branches."
+        },
+        "opal.completion.definitionSnippets": {
+          "type": "boolean",
+          "default": false,
+          "description": "Complete `class`, `module`, `struct`, `enum`, `def`, `macro`, `lib`, `annotation` to a skeleton with `end`."
+        },
+        "opal.completion.controlFlowSnippets": {
+          "type": "boolean",
+          "default": false,
+          "description": "Complete `if`, `unless`, `while`, `until`, `case`, `begin` to a skeleton with `end`."
+        },
+        "opal.warmup.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Infer workspace bodies in the background while idle so the first references search is fast."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "fetch-grammars": "node scripts/fetch-grammars.mjs",
+    "build": "npm run fetch-grammars && esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
+    "build:prod": "npm run fetch-grammars && esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --minify",
+    "watch": "npm run fetch-grammars && esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "esbuild test/*.test.ts --bundle --outdir=out/test --format=cjs --platform=node && node --test out/test/*.test.js",
+    "vscode:prepublish": "npm run typecheck && npm run build:prod",
+    "package": "npm run vscode:prepublish && npx @vscode/vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.3.2",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

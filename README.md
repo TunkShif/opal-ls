@@ -77,8 +77,7 @@ tar -xzf opal-*-aarch64-apple-darwin.tar.gz
 ln -sf "$PWD/opal" ~/.local/bin/opal
 ```
 
-Each archive contains the `opal` binary and a short README, with a
-`.sha256` checksum file alongside it.
+Each archive contains the `opal` binary and a short README.
 
 To build from source instead:
 

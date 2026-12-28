@@ -66,6 +66,40 @@ vim.api.nvim_create_user_command("CrystalExpand", function()
 end, {})
 ```
 
+## VS Code
+
+Opal ships a standalone VS Code extension in [editors/vscode/](../editors/vscode/)
+that bundles Crystal and ECR syntax highlighting (fetched at build time from
+`crystal-lang-tools/vscode-crystal-lang`), all `opal.*` settings, and commands
+for macro expansion, cache clearing, and syntax tree inspection.
+
+**Install from GitHub Releases:** download `opal-crystal-<version>.vsix` from
+the [releases page](https://github.com/TunkShif/opal-ls/releases) and install
+it:
+
+```sh
+code --install-extension opal-crystal-<version>.vsix
+```
+
+Or build it locally from `editors/vscode/`:
+
+```sh
+cd editors/vscode
+npm ci
+npm run package
+code --install-extension opal-crystal-*.vsix
+```
+
+**Server binary:** by default the extension checks `opal.server.path`, then
+`opal` on `PATH`, and otherwise auto-downloads the matching SHA-256-verified
+release archive from GitHub Releases (Linux x86_64/ARM64, macOS Apple
+Silicon). Disable `crystal-lang-tools.crystal-lang` if it is installed so its
+compiler-based hover and definition providers do not override Opal.
+
+**Commands:** `Opal: Expand Macro`, `Opal: Clear Cache`,
+`Opal: Restart Language Server`, `Opal: Show Syntax Tree`,
+`Opal: Show Server Logs`, and `Opal: Download / Update Language Server`.
+
 ## Other editors
 
 Any LSP client that can start a stdio server works. Configure it to run
