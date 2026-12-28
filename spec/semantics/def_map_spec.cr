@@ -407,4 +407,121 @@ describe DefMap do
     map.shadowing_constant_owner("TOP", DefMap::PROGRAM, file: nil).should be_nil
     map.lookup_constant_site(DefMap::PROGRAM, "PUB", file: f0).not_nil![1].file.should eq f1
   end
+
+  # Regression coverage for #92.
+  it "evaluates protected access across hierarchies, namespaces, aliases, top-level, and file-private types" do
+    map = build({
+      "a.cr" => <<-CR,
+        class Object; end
+        class Reference < Object; end
+
+        module TopMix; end
+        include TopMix
+
+        class External; end
+
+        module App
+          module Sub1
+            class Deep; end
+          end
+          module Sub2
+            class Other; end
+          end
+          class Base < External; end
+          class Peer; end
+          alias PeerAlias = Peer
+        end
+
+        class SubOfAppBase < App::Base; end
+        class Unrelated; end
+        class Box(T); end
+
+        module ExtOnly; end
+        class ExtHost
+          extend ExtOnly
+        end
+
+        module SharedMod; end
+        class ModA
+          include SharedMod
+        end
+        class ModB
+          include SharedMod
+        end
+
+        private class PrivA
+          class Nested; end
+        end
+        private class PrivB; end
+        CR
+      "b.cr" => <<-CR,
+        private class PrivOther; end
+        CR
+    })
+    f0 = FileId.new(0_u32)
+    f1 = FileId.new(1_u32)
+
+    obj = map.lookup_path("Object").not_nil!
+    top_mix = map.lookup_path("TopMix").not_nil!
+    ext = map.lookup_path("External").not_nil!
+    app = map.lookup_path("App").not_nil!
+    deep = map.lookup_path("App::Sub1::Deep").not_nil!
+    other = map.lookup_path("App::Sub2::Other").not_nil!
+    base = map.lookup_path("App::Base").not_nil!
+    peer = map.lookup_path("App::Peer").not_nil!
+    peer_alias = map.lookup_path_raw("App::PeerAlias").not_nil!
+    sub_app = map.lookup_path("SubOfAppBase").not_nil!
+    unrelated = map.lookup_path("Unrelated").not_nil!
+    box = map.lookup_path("Box").not_nil!
+    ext_only = map.lookup_path("ExtOnly").not_nil!
+    ext_host = map.lookup_path("ExtHost").not_nil!
+    shared_mod = map.lookup_path("SharedMod").not_nil!
+    mod_a = map.lookup_path("ModA").not_nil!
+    mod_b = map.lookup_path("ModB").not_nil!
+    priv_a = map.lookup_path("PrivA", file: f0).not_nil!
+    priv_a_nested = map.lookup_path("PrivA::Nested", file: f0).not_nil!
+    priv_b = map.lookup_path("PrivB", file: f0).not_nil!
+    priv_other = map.lookup_path("PrivOther", file: f1).not_nil!
+
+    # Same type, alias, and nested same top-level namespace.
+    map.has_protected_access_to?(box, box).should be_true
+    map.has_protected_access_to?(peer, base).should be_true
+    map.has_protected_access_to?(peer_alias, base).should be_true
+    map.has_protected_access_to?(deep, other).should be_true
+    map.has_protected_access_to?(app, deep).should be_true
+    map.has_protected_access_to?(deep, app).should be_true
+
+    # Hierarchy (both directions) and module includers.
+    map.has_protected_access_to?(sub_app, base).should be_true
+    map.has_protected_access_to?(base, sub_app).should be_true
+    map.has_protected_access_to?(mod_a, shared_mod).should be_true
+    map.has_protected_access_to?(shared_mod, mod_a).should be_true
+    map.has_protected_access_to?(mod_b, shared_mod).should be_true
+    map.has_protected_access_to?(mod_a, mod_b).should be_false
+
+    # One-sided parent namespace rule: SubOfAppBase's parent is in App, but App::Peer does not reach External.
+    map.has_protected_access_to?(sub_app, peer).should be_true
+    map.has_protected_access_to?(peer, ext).should be_false
+
+    # Extended module is not in instance ancestors.
+    map.has_protected_access_to?(ext_host, ext_only).should be_false
+
+    # Unrelated top-level types and PROGRAM boundaries.
+    map.has_protected_access_to?(unrelated, peer).should be_false
+    map.has_protected_access_to?(unrelated, ext).should be_false
+    map.has_protected_access_to?(DefMap::PROGRAM, DefMap::PROGRAM).should be_true
+    map.has_protected_access_to?(DefMap::PROGRAM, top_mix).should be_true
+    map.has_protected_access_to?(DefMap::PROGRAM, peer).should be_false
+    map.has_protected_access_to?(DefMap::PROGRAM, obj).should be_false
+    map.has_protected_access_to?(unrelated, DefMap::PROGRAM).should be_false
+    map.has_protected_access_to?(unrelated, top_mix).should be_false
+    map.has_protected_access_to?(unrelated, obj).should be_true
+
+    # Top-level file-private types share their FileModule namespace within one file only.
+    map.has_protected_access_to?(priv_b, priv_a).should be_true
+    map.has_protected_access_to?(priv_b, priv_a_nested).should be_true
+    map.has_protected_access_to?(priv_a, priv_other).should be_false
+    map.has_protected_access_to?(unrelated, priv_a).should be_false
+    map.has_protected_access_to?(priv_a, unrelated).should be_false
+  end
 end

@@ -791,6 +791,39 @@ module Opal::Semantics
       self[id].sites.any? { |s| s.item.header.try(&.is_abstract) || false }
     end
 
+    # Whether code inside *scope* can call a `protected` method owned by
+    # *owner* (Crystal's `Type#has_protected_access_to?`, `types.cr:325-366`):
+    # same type, either implements the other (`ancestors`), or *scope* (or any
+    # of its ancestors) shares a top-level namespace with *owner*.
+    # Generic arguments and metaclasses are already stripped on `TypeId`.
+    def has_protected_access_to?(scope : TypeId, owner : TypeId) : Bool
+      scope = resolve_alias(scope)
+      owner = resolve_alias(owner)
+      return true if scope == owner
+      return true if ancestors(scope).includes?(owner)
+      return true if ancestors(owner).includes?(scope)
+      same_namespace?(scope, owner)
+    end
+
+    # Whether *scope* (or any ancestor of *scope*) shares a top-level
+    # namespace below `PROGRAM` with *owner* (Crystal's `Type#same_namespace?`).
+    def same_namespace?(scope : TypeId, owner : TypeId) : Bool
+      owner_ns = top_namespace(owner)
+      ancestors(scope).any? { |a| top_namespace(a) == owner_ns }
+    end
+
+    # Outermost namespace of *id* below `PROGRAM`, or its declaring `FileId`
+    # when rooted in a top-level file-private type (mirroring Crystal's
+    # per-file `FileModule`).
+    private def top_namespace(id : TypeId) : TypeId | FileId
+      cur = resolve_alias(id)
+      return PROGRAM if cur == PROGRAM
+      while (ns = self[cur].namespace) && ns != PROGRAM
+        cur = ns
+      end
+      self[cur].private_file || cur
+    end
+
     # Every type that has *id* as an ancestor (excluding *id*), breadth first.
     def descendants(id : TypeId) : Array(TypeId)
       seen = Set{id}

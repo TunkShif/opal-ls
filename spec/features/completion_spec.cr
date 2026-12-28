@@ -1072,4 +1072,405 @@ describe "completion lookahead and named argument context" do
       c.completion_items("spec/b_spec.cr", c.pos("spec/b_spec.cr", "q2 = Outer::SEC", 15)).map(&.["label"].as_s).should_not contain("SECRET_CONST")
     end
   end
+
+  # Regression coverage for #92.
+  it "enforces protected visibility on methods, constructors, overrides, with-yield, forwarding, unions, and top-level" do
+    files = {
+      "shard.yml"   => "name: demo\nversion: 0.1.0\n",
+      "src/peer.cr" => <<-CR,
+        private class PeerFilePriv
+          protected def peer_priv_secret : Int32
+            1
+          end
+
+          def peer_priv_pub : Int32
+            2
+          end
+        end
+
+        def make_peer_priv : PeerFilePriv
+          PeerFilePriv.new
+        end
+        CR
+      "src/app.cr" => <<-CR,
+        require "./peer"
+
+        module TopProtMix
+          protected def top_mix_prot : Int32
+            1
+          end
+
+          def top_mix_pub : Int32
+            2
+          end
+        end
+
+        include TopProtMix
+
+        protected def top_prot_fn : Int32
+          1
+        end
+
+        class External
+          protected def ext_secret : Int32
+            1
+          end
+
+          def ext_pub : Int32
+            2
+          end
+        end
+
+        module UnrelatedExt
+          protected def ext_mod_prot : Int32
+            1
+          end
+
+          def ext_mod_pub : Int32
+            2
+          end
+        end
+
+        module SharedMod
+          protected def mod_secret : Int32
+            1
+          end
+        end
+
+        module App
+          module SameNsExt
+            protected def ns_ext_prot : Int32
+              1
+            end
+          end
+
+          class Person < External
+            protected getter hidden_name : String = "x"
+
+            protected def initialize(@name : String)
+            end
+
+            protected def secret : String
+              @name
+            end
+
+            protected def self.build : String
+              "ok"
+            end
+
+            def label : String
+              @name
+            end
+
+            def run_with(&)
+              with self yield
+            end
+          end
+
+          class Inner
+            protected def inner_secret : Int32
+              1
+            end
+
+            def inner_pub : Int32
+              2
+            end
+          end
+
+          class SameNsWrapper
+            @inner : Inner
+
+            def initialize(@inner)
+            end
+
+            forward_missing_to @inner
+          end
+
+          class ExtHostSameNs
+            extend SameNsExt
+
+            def self.check
+              ns_ext_
+            end
+          end
+
+          class Peer
+            BODY_CTOR = Person.ne
+
+            def check(p : Person, e : External, gs : GenSub(Int32).class)
+              _ = p.sec
+              _ = p.hid
+              _ = p.lab
+            end
+
+            def check_more(p : Person, e : External, gs : GenSub(Int32).class)
+              _ = Person.ne
+              _ = Person.bui
+              _ = e.ext_
+              _ = gs.ne
+              p.run_with { sec }
+            end
+          end
+        end
+
+        class NonGenSub < App::Person
+          protected def sub_secret : Int32
+            1
+          end
+
+          def check(p : App::Person)
+            _ = p.sec
+            _ = App::Person.ne
+            _ = App::Person.bui
+          end
+        end
+
+        class GenSub(T) < App::Person
+        end
+
+        module OtherNs
+          class GenSubInOther(T) < App::Person
+          end
+
+          class Peer
+            def check
+              _ = GenSubInOther(Int32).ne
+            end
+          end
+        end
+
+        class BaseShadow
+          def shadowed : Int32
+            1
+          end
+
+          def overloaded : Int32
+            1
+          end
+
+          protected def reopened_pub : Int32
+            1
+          end
+        end
+
+        class SubShadow < BaseShadow
+          protected def shadowed : Int32
+            2
+          end
+
+          protected def overloaded(x : Int32) : Int32
+            x
+          end
+
+          def reopened_pub : Int32
+            2
+          end
+        end
+
+        class OtherPublic
+          def secret : String
+            "pub"
+          end
+        end
+
+        class UnrelatedWrapper
+          @inner : App::Inner
+
+          def initialize(@inner)
+          end
+
+          forward_missing_to @inner
+        end
+
+        class ExtHostUnrelated
+          extend UnrelatedExt
+
+          def self.check
+            ext_mod_
+          end
+        end
+
+        class ModA
+          include SharedMod
+
+          protected def mod_secret : Int32
+            2
+          end
+        end
+
+        class ModB
+          include SharedMod
+
+          def check(a : ModA, b : ModB)
+            _ = a.mod_
+            _ = b.mod_
+          end
+        end
+
+        class Box(T)
+          protected def box_secret : Int32
+            1
+          end
+
+          def check(other : Box(String))
+            _ = other.box_
+          end
+        end
+
+        private class PrivA
+          protected def priv_a_secret : Int32
+            1
+          end
+        end
+
+        private class PrivB
+          def check(a : PrivA)
+            _ = a.priv_a_
+          end
+        end
+
+        def App::Person.explicit_scope(p : App::Person)
+          _ = p.sec
+        end
+
+        class Unrelated
+          BODY_CTOR = App::Person.ne
+
+          def check(
+            p : App::Person,
+            sub : SubShadow,
+            sw : App::SameNsWrapper,
+            uw : UnrelatedWrapper,
+            u : App::Person | OtherPublic,
+            mc : App::Person.class | OtherPublic.class,
+            pa : PrivA,
+          )
+            _ = p.lab
+            _ = p.sec
+            _ = p.hid
+            _ = App::Person.ne
+            _ = App::Person.bui
+            _ = NonGenSub.ne
+            _ = sub.sha
+            _ = sub.ove
+            _ = sub.reo
+            _ = sw.inner_
+            _ = uw.inner_
+            _ = u.sec
+            _ = mc.ne
+            _ = pa.priv_a_
+            p.run_with { sec }
+            top_prot_
+            top_mix_
+            _ = make_peer_priv.peer_priv_
+          end
+        end
+
+        def top_check(p : App::Person)
+          _ = p.lab
+          _ = p.sec
+          _ = App::Person.ne
+          top_prot_
+          top_mix_
+        end
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      c.open("src/peer.cr")
+      c.open("src/app.cr")
+      labels_at = ->(needle : String, offset : Int32) do
+        c.completion_items("src/app.cr", c.pos("src/app.cr", needle, offset)).map(&.["label"].as_s)
+      end
+
+      # Same top-level namespace (App::Peer): sees protected defs, getter, class def, constructors, and with-yield.
+      labels_at.call("      _ = p.sec", 15).should contain("secret")
+      labels_at.call("      _ = p.hid", 15).should contain("hidden_name")
+      labels_at.call("      _ = p.lab", 15).should contain("label")
+      labels_at.call("      _ = Person.ne", 19).should contain("new")
+      labels_at.call("      _ = Person.bui", 20).should contain("build")
+      labels_at.call("    BODY_CTOR = Person.ne", 25).should contain("new")
+      labels_at.call("      p.run_with { sec }", 22).should contain("secret")
+
+      # Reverse parent namespace (App::Peer -> External via App::Person < External): hidden.
+      peer_e = labels_at.call("      _ = e.ext_", 16)
+      peer_e.should contain("ext_pub")
+      peer_e.should_not contain("ext_secret")
+
+      # Generic subclass GenSub(T) < App::Person owns its copied `new`: hidden in App::Peer, visible in OtherNs::Peer.
+      labels_at.call("      _ = gs.ne", 15).should_not contain("new")
+      labels_at.call("      _ = GenSubInOther(Int32).ne", 33).should contain("new")
+
+      # Subclass NonGenSub < App::Person: has access to Person's protected defs and constructors.
+      labels_at.call("  def check(p : App::Person)\n    _ = p.sec", 42).should contain("secret")
+      labels_at.call("    _ = p.sec\n    _ = App::Person.ne", 36).should contain("new")
+      labels_at.call("    _ = App::Person.ne\n    _ = App::Person.bui", 46).should contain("build")
+
+      # Extended module: hidden when unrelated, visible when in same namespace.
+      ext_unrel = labels_at.call("    ext_mod_", 12)
+      ext_unrel.should contain("ext_mod_pub")
+      ext_unrel.should_not contain("ext_mod_prot")
+      labels_at.call("    ns_ext_", 11).should contain("ns_ext_prot")
+
+      # Sibling module includers: ModB sees SharedMod#mod_secret on ModB, but NOT ModA's protected override.
+      labels_at.call("    _ = a.mod_", 14).should_not contain("mod_secret")
+      labels_at.call("    _ = b.mod_", 14).should contain("mod_secret")
+
+      # Generic instantiations of same type share protected access.
+      labels_at.call("    _ = other.box_", 18).should contain("box_secret")
+
+      # Same-file private classes share FileModule protected access; cross-file and public classes do not.
+      labels_at.call("    _ = a.priv_a_", 17).should contain("priv_a_secret")
+
+      # Explicit-receiver def `def App::Person.explicit_scope` has scope App::Person.
+      labels_at.call("def App::Person.explicit_scope(p : App::Person)\n  _ = p.sec", 59).should contain("secret")
+
+      # Unrelated class: hides protected defs, getters, class defs, constructors, with-yield, unions, top-level protected.
+      labels_at.call("  BODY_CTOR = App::Person.ne", 28).should_not contain("new")
+      labels_at.call("\n    _ = p.lab", 14).should contain("label")
+      labels_at.call("\n    _ = p.lab\n    _ = p.sec", 28).should_not contain("secret")
+      labels_at.call("\n    _ = p.hid", 14).should_not contain("hidden_name")
+      labels_at.call("\n    _ = p.hid\n    _ = App::Person.ne", 37).should_not contain("new")
+      labels_at.call("\n    _ = p.hid\n    _ = App::Person.ne\n    _ = App::Person.bui", 61).should_not contain("build")
+      labels_at.call("    _ = NonGenSub.ne", 20).should_not contain("new")
+
+      # Override shadowing: protected override hides public Base#shadowed; different arity keeps overloaded; public override exposes reopened_pub.
+      labels_at.call("    _ = sub.sha", 15).should_not contain("shadowed")
+      labels_at.call("    _ = sub.ove", 15).should contain("overloaded")
+      labels_at.call("    _ = sub.reo", 15).should contain("reopened_pub")
+
+      # forward_missing_to uses forwarding wrapper's scope.
+      unrel_sw = labels_at.call("    _ = sw.inner_", 17)
+      unrel_sw.should contain("inner_secret")
+      unrel_sw.should contain("inner_pub")
+      unrel_uw = labels_at.call("    _ = uw.inner_", 17)
+      unrel_uw.should contain("inner_pub")
+      unrel_uw.should_not contain("inner_secret")
+
+      # Unions (instance and metaclass) hide members protected on any branch.
+      labels_at.call("    _ = u.sec", 13).should_not contain("secret")
+      labels_at.call("    _ = mc.ne", 13).should_not contain("new")
+
+      # Public Unrelated cannot access file-private PrivA#priv_a_secret or other-file PeerFilePriv#peer_priv_secret.
+      labels_at.call("    _ = pa.priv_a_", 18).should_not contain("priv_a_secret")
+      unrel_peer_priv = labels_at.call("    _ = make_peer_priv.peer_priv_", 33)
+      unrel_peer_priv.should contain("peer_priv_pub")
+      unrel_peer_priv.should_not contain("peer_priv_secret")
+
+      # Unrelated `with self yield` hides protected `secret`; bare top-level protected defs are hidden inside class.
+      labels_at.call("\n    p.run_with { sec }", 21).should_not contain("secret")
+      labels_at.call("    top_prot_", 13).should_not contain("top_prot_fn")
+      unrel_top_mix = labels_at.call("    top_mix_", 12)
+      unrel_top_mix.should contain("top_mix_pub")
+      unrel_top_mix.should_not contain("top_mix_prot")
+
+      # Top-level code: hides class protected members/constructors, allows top-level and top-level included protected defs.
+      labels_at.call("def top_check(p : App::Person)\n  _ = p.lab", 42).should contain("label")
+      labels_at.call("  _ = p.lab\n  _ = p.sec", 23).should_not contain("secret")
+      labels_at.call("  _ = p.sec\n  _ = App::Person.ne", 32).should_not contain("new")
+      labels_at.call("  _ = App::Person.ne\n  top_prot_", 32).should contain("top_prot_fn")
+      top_mix = labels_at.call("  top_prot_\n  top_mix_", 22)
+      top_mix.should contain("top_mix_pub")
+      top_mix.should contain("top_mix_prot")
+    end
+  end
 end

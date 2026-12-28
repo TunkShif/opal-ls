@@ -134,3 +134,59 @@ def exercise_lca(flag : Bool, opt_dog : Dog?) : Nil
 end
 
 exercise_lca(true, Dog.new)
+
+# Protected visibility across same namespace, subclass, unrelated class, top-level, and real stdlib (#92).
+module ProtApp
+  class Person
+    protected getter hidden_tag : String = "tag"
+
+    protected def initialize(@name : String)
+    end
+
+    protected def secret : String
+      @name
+    end
+
+    protected def self.build : String
+      "built"
+    end
+
+    def label : String
+      @name
+    end
+  end
+
+  class Peer
+    def check(p : Person) : String
+      # scratch_prot_peer
+      "#{p.secret}:#{Person.build}:#{Person.new("ok").label}"
+    end
+  end
+end
+
+class SubPerson < ProtApp::Person
+  def check(p : ProtApp::Person) : String
+    # scratch_prot_sub
+    "#{p.secret}:#{ProtApp::Person.new("sub").label}"
+  end
+end
+
+class UnrelatedCaller
+  def check(p : ProtApp::Person, s : String, arr : Array(Int32)) : String
+    # scratch_prot_unrelated
+    "#{p.label}:#{s.size}:#{arr.size}"
+  end
+end
+
+protected def top_prot_helper : Int32
+  1
+end
+
+def exercise_protected : String
+  # scratch_prot_top
+  peer = ProtApp::Peer.new
+  _ = {peer, top_prot_helper}
+  "ok"
+end
+
+_ = exercise_protected

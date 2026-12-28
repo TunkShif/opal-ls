@@ -13,6 +13,25 @@ module Opal::Types
       site.try(&.item.visibility.private?) || false
     end
 
+    def protected? : Bool
+      site.try(&.item.visibility.protected?) || false
+    end
+
+    # The type whose visibility rules govern calling this constructor as
+    # `recv_id.new` (Crystal's `semantic/new.cr:74-120`).
+    # For a generated `new` on a generic class (or a class inheriting from a
+    # generic class) that does not define its own `initialize`, Crystal copies
+    # `new` onto `recv_id.metaclass`, making `recv_id` the owner; otherwise
+    # `owner` (the class/module declaring `initialize` or `self.new`) governs.
+    def visibility_owner(map : Semantics::DefMap, recv_id : Semantics::TypeId) : Semantics::TypeId
+      return owner unless generated? && owner != recv_id
+      if !map[recv_id].type_params.empty? || Constructors.inherits_generic?(map, recv_id)
+        recv_id
+      else
+        owner
+      end
+    end
+
     def params : Array(Items::Param)
       site.try(&.item.signature.try(&.params)) || [] of Items::Param
     end
@@ -81,6 +100,13 @@ module Opal::Types
     private def self.defs(map : Semantics::DefMap, id : Semantics::TypeId, key : String) : Array(Semantics::Site)
       sites = (map[id].members[key]? || return [] of Semantics::Site).select(&.item.kind.def?)
       sites.reject { |s| sites.any? { |o| o != s && same_params?(o.item.signature.try(&.params), s.item.signature.try(&.params)) && Infer.declared_after?(o, s) } }
+    end
+
+    # Whether any superclass of *id* is a generic class (`new.cr:76`).
+    def self.inherits_generic?(map : Semantics::DefMap, id : Semantics::TypeId) : Bool
+      map.superclass_chain(id).any? do |c|
+        c != id && !map[c].type_params.empty?
+      end
     end
 
     # A match of a `new` call that is the `new` generated from an

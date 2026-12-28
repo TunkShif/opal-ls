@@ -145,3 +145,186 @@ action = "edit_line"
 file = "src/app.cr"
 line = 94
 text = "  # scratch_priv"
+
+# --- Protected visibility enforcement (#92) ---
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 161
+text = "      p."
+
+[[steps]]
+action = "completion"
+name = "same-namespace Peer sees protected method and getter on ProtApp::Person"
+file = "src/app.cr"
+line = 161
+col = 8
+expect_includes = ["secret", "hidden_tag", "label"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 161
+text = "      Person."
+
+[[steps]]
+action = "completion"
+name = "same-namespace Peer sees protected new and self.build on ProtApp::Person"
+file = "src/app.cr"
+line = 161
+col = 13
+expect_includes = ["new", "build"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 161
+text = "      # scratch_prot_peer"
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 169
+text = "    p."
+
+[[steps]]
+action = "completion"
+name = "subclass SubPerson sees protected method on ProtApp::Person"
+file = "src/app.cr"
+line = 169
+col = 6
+expect_includes = ["secret", "label"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 169
+text = "    ProtApp::Person."
+
+[[steps]]
+action = "completion"
+name = "subclass SubPerson sees protected new on ProtApp::Person"
+file = "src/app.cr"
+line = 169
+col = 20
+expect_includes = ["new", "build"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 169
+text = "    # scratch_prot_sub"
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 176
+text = "    p."
+
+[[steps]]
+action = "completion"
+name = "unrelated class hides protected method and getter on ProtApp::Person"
+file = "src/app.cr"
+line = 176
+col = 6
+expect_includes = ["label"]
+expect_excludes = ["secret", "hidden_tag"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 176
+text = "    ProtApp::Person."
+
+[[steps]]
+action = "completion"
+name = "unrelated class hides protected new and self.build on ProtApp::Person"
+file = "src/app.cr"
+line = 176
+col = 20
+expect_excludes = ["new", "build"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 176
+text = "    s."
+
+[[steps]]
+action = "completion"
+name = "unrelated class hides stdlib String protected methods"
+file = "src/app.cr"
+line = 176
+col = 6
+expect_includes = ["size"]
+expect_excludes = ["char_bytesize_at", "unsafe_byte_slice_string"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 176
+text = "    arr."
+
+[[steps]]
+action = "completion"
+name = "unrelated class hides stdlib Array protected methods"
+file = "src/app.cr"
+line = 176
+col = 8
+expect_includes = ["size"]
+expect_excludes = ["to_lookup_hash"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 176
+text = "    top_prot_"
+
+[[steps]]
+action = "completion"
+name = "unrelated class hides top-level protected def"
+file = "src/app.cr"
+line = 176
+col = 13
+expect_excludes = ["top_prot_helper"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 176
+text = "    # scratch_prot_unrelated"
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 186
+text = "  ProtApp::Person."
+
+[[steps]]
+action = "completion"
+name = "top-level hides protected new on ProtApp::Person"
+file = "src/app.cr"
+line = 186
+col = 18
+expect_excludes = ["new", "build"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 186
+text = "  top_prot_"
+
+[[steps]]
+action = "completion"
+name = "top-level sees top-level protected def"
+file = "src/app.cr"
+line = 186
+col = 11
+expect_includes = ["top_prot_helper"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 186
+text = "  # scratch_prot_top"

@@ -319,11 +319,15 @@ module Opal::IDE
         # In Crystal, `self` is the one explicit receiver allowed to call
         # private defs and private `new` (but macros cannot be called on `self.`).
         self_recv = recv_node.try(&.kind.self_node?) || false
-        items = method_items(recv_t, prefix, include_private: self_recv, include_private_macros: false)
+        scope = @typing.def_map.namespace_at(@state.id, start)
+        items = method_items(recv_t, prefix, include_private: self_recv, include_private_macros: false, scope: scope)
         # `forward_missing_to`: the target's methods, after the type's own.
+        # The forwarded call expands inside the receiver's `method_missing`, so
+        # protected access is evaluated from the forwarding type, not the caller.
         if fwd = inf.forward_target(recv_t)
           own = items.map(&.label).to_set
-          method_items(fwd, prefix).each { |i| items << i.copy_with(sort_text: "3#{i.sort_text}") unless own.includes?(i.label) }
+          fwd_scope = forward_scope(recv_t) || scope
+          method_items(fwd, prefix, scope: fwd_scope).each { |i| items << i.copy_with(sort_text: "3#{i.sort_text}") unless own.includes?(i.label) }
         end
         # The `.` before the word, and whether this is `&.` (short block).
         dot = start - 1
@@ -429,6 +433,7 @@ module Opal::IDE
       *,
       include_private : Bool = false,
       include_private_macros : Bool = include_private,
+      scope : Semantics::TypeId? = nil,
     ) : Array(CompletionItem)
       table = @typing.table
       map = @typing.def_map
@@ -455,7 +460,9 @@ module Opal::IDE
         if class_side && map[owner].kind.module? && (obj = map.lookup_path("::Object"))
           levels += map.ancestors(obj)
         end
+        blocked = {} of String => Array(Array(String))
         levels.each_with_index do |anc, depth|
+          allow_prot = protected_access?(scope, anc)
           map[anc].members.each do |key, sites|
             name = key.lchop("self.")
             type_macro = class_side && name == key
@@ -465,34 +472,58 @@ module Opal::IDE
             next if type_macro && HOOK_MACROS.includes?(name)
             defs = sites.select { |s| type_macro ? s.item.kind.macro? : s.item.kind.def? }
             next if defs.empty?
-            allow_priv = type_macro ? include_private_macros : include_private
-            defs = defs.reject { |s| s.item.visibility.private? } unless allow_priv
-            next if defs.empty?
             next if name == "initialize" || (class_side && name == "new")
+            allow_priv = type_macro ? include_private_macros : include_private
+            prev_blocked = blocked[name]?.try(&.size) || 0
+            visible = [] of Semantics::Site
+            defs.each do |s|
+              if s.item.visibility.private? && !allow_priv
+                if !type_macro && (k = def_redef_key(s))
+                  (blocked[name] ||= [] of Array(String)) << k
+                end
+              elsif !type_macro && s.item.visibility.protected? && !allow_prot
+                if k = def_redef_key(s)
+                  (blocked[name] ||= [] of Array(String)) << k
+                end
+              elsif !type_macro && prev_blocked > 0 && (k = def_redef_key(s)) && blocked[name][0, prev_blocked].includes?(k)
+                next
+              else
+                visible << s
+              end
+            end
+            next if visible.empty?
             prev = by_name[name]?
-            by_name[name] = {(prev.try(&.[0]) || [] of Semantics::Site) + defs, Math.min(prev.try(&.[1]) || depth, depth)}
+            by_name[name] = {(prev.try(&.[0]) || [] of Semantics::Site) + visible, Math.min(prev.try(&.[1]) || depth, depth)}
           end
         end
         if class_side
           # Every class responds to `.new`: its constructors.
           if "new".starts_with?(prefix) && ctors.nil?
-            all_ctors = Types::Constructors.of(map, owner)
-            ctors = include_private ? all_ctors : all_ctors.reject(&.private?)
+            ctors = visible_constructors(owner, include_private: include_private, scope: scope)
           end
           map.superclass_chain(owner).each do |tid|
             ext_depth = ancestors.index(tid) || ancestors.size
             map.extends(tid).reverse_each do |ext|
               map.ancestors(ext).each do |anc|
+                allow_prot = protected_access?(scope, anc)
                 map[anc].members.each do |key, sites|
                   next if key.starts_with?("self.") || !key.starts_with?(prefix)
                   next if key == "initialize" || key == "new"
-                  defs = sites.select do |s|
+                  prev_blocked = blocked[key]?.try(&.size) || 0
+                  defs = [] of Semantics::Site
+                  sites.each do |s|
                     if s.item.kind.def?
-                      include_private || !s.item.visibility.private?
+                      if (s.item.visibility.private? && !include_private) || (s.item.visibility.protected? && !allow_prot)
+                        if k = def_redef_key(s)
+                          (blocked[key] ||= [] of Array(String)) << k
+                        end
+                      elsif prev_blocked > 0 && (k = def_redef_key(s)) && blocked[key][0, prev_blocked].includes?(k)
+                        next
+                      else
+                        defs << s
+                      end
                     elsif s.item.kind.macro? && !HOOK_MACROS.includes?(key)
-                      include_private_macros || !s.item.visibility.private?
-                    else
-                      false
+                      defs << s if include_private_macros || !s.item.visibility.private?
                     end
                   end
                   by_name[key] = {defs, ext_depth} unless defs.empty? || by_name.has_key?(key)
@@ -507,7 +538,7 @@ module Opal::IDE
       # one member has would not compile.
       members = table.members(recv_t).reject { |m| table.nil_type?(m) && table.members(recv_t).size > 1 }
       if members.size > 1
-        by_name.select! { |name, _| members.all? { |m| member_has?(m, name, include_private: include_private, include_private_macros: include_private_macros) } }
+        by_name.select! { |name, _| members.all? { |m| member_has?(m, name, include_private: include_private, include_private_macros: include_private_macros, scope: scope) } }
       end
       items = by_name.map do |name, (sites, depth)|
         blocks, plains = sites.partition { |s| s.item.signature.try(&.params.any?(&.kind.block?)) || false }
@@ -548,7 +579,9 @@ module Opal::IDE
           block_site: block_site, block_only: block_only, block_detail: block_detail, plain_detail: plain_detail)
       end
       if (list = ctors) && !list.empty? && members.all? { |m| table[m].kind.metaclass? }
-        items << constructor_item(list)
+        if members.size == 1 || members.all? { |m| member_has?(m, "new", include_private: include_private, include_private_macros: include_private_macros, scope: scope) }
+          items << constructor_item(list)
+        end
       end
       items.sort_by!(&.sort_text.not_nil!).first(MAX_ITEMS)
     end
@@ -616,6 +649,37 @@ module Opal::IDE
     # Sort tier: 0 the receiver's methods, 1 methods from universal base
     # types, 2 operators (`==`, `+`, `[]`, ...); 3 is added in front for
     # the methods of a `forward_missing_to` target.
+    private def protected_access?(scope : Semantics::TypeId?, owner : Semantics::TypeId) : Bool
+      scope.nil? || @typing.def_map.has_protected_access_to?(scope, owner)
+    end
+
+    private def def_redef_key(site : Semantics::Site) : Array(String)?
+      site.item.signature.try { |sig| Types::Infer.redef_key(sig) }
+    end
+
+    private def forward_scope(recv_t : Types::TyId) : Semantics::TypeId?
+      t = @typing.table[recv_t]
+      case t.kind
+      when .named?     then t.def_id
+      when .metaclass? then @typing.table[t.args[0]].def_id
+      else                  nil
+      end
+    end
+
+    private def visible_constructors(
+      owner : Semantics::TypeId,
+      *,
+      include_private : Bool,
+      scope : Semantics::TypeId?,
+    ) : Array(Types::Constructor)
+      map = @typing.def_map
+      Types::Constructors.of(map, owner).select do |ctor|
+        next false if ctor.private? && !include_private
+        next false if ctor.protected? && !protected_access?(scope, ctor.visibility_owner(map, owner))
+        true
+      end
+    end
+
     # Does a value of type *member* respond to *name* (own or inherited
     # def/macro, or a class-side one for metaclasses)?
     private def member_has?(
@@ -624,6 +688,7 @@ module Opal::IDE
       *,
       include_private : Bool = false,
       include_private_macros : Bool = include_private,
+      scope : Semantics::TypeId? = nil,
     ) : Bool
       table = @typing.table
       map = @typing.def_map
@@ -635,23 +700,49 @@ module Opal::IDE
               end
       return true unless owner
       unless t.kind.metaclass?
-        return map.lookup_member(owner, name).any? { |s| s.item.kind.def? && (include_private || !s.item.visibility.private?) }
+        blocked = [] of Array(String)
+        map.ancestors(owner).each do |anc|
+          sites = map[anc].members[name]? || next
+          allow_prot = protected_access?(scope, anc)
+          prev_blocked = blocked.size
+          sites.each do |s|
+            next unless s.item.kind.def?
+            if (s.item.visibility.private? && !include_private) || (s.item.visibility.protected? && !allow_prot)
+              if k = def_redef_key(s)
+                blocked << k
+              end
+            elsif prev_blocked > 0 && (k = def_redef_key(s)) && blocked[0, prev_blocked].includes?(k)
+              next
+            else
+              return true
+            end
+          end
+        end
+        return false
       end
+      return !visible_constructors(owner, include_private: include_private, scope: scope).empty? if name == "new"
       macro_owners = [owner]
       if map[owner].kind.module? && (obj = map.lookup_path("::Object"))
         macro_owners << obj
       end
-      map.lookup_class_member(owner, name).any? do |(s, _)|
+      blocked = [] of Array(String)
+      map.lookup_class_member(owner, name).each do |(s, def_owner)|
         if s.item.kind.def?
-          include_private || !s.item.visibility.private?
+          allow_prot = protected_access?(scope, def_owner)
+          if (s.item.visibility.private? && !include_private) || (s.item.visibility.protected? && !allow_prot)
+            if k = def_redef_key(s)
+              blocked << k
+            end
+          elsif !blocked.empty? && (k = def_redef_key(s)) && blocked.includes?(k)
+            next
+          else
+            return true
+          end
         elsif s.item.kind.macro?
-          include_private_macros || !s.item.visibility.private?
-        else
-          false
+          return true if include_private_macros || !s.item.visibility.private?
         end
-      end ||
-        macro_owners.any? { |o| map.lookup_member(o, name).any? { |s| s.item.kind.macro? && (include_private_macros || !s.item.visibility.private?) } } ||
-        name == "new"
+      end
+      macro_owners.any? { |o| map.lookup_member(o, name).any? { |s| s.item.kind.macro? && (include_private_macros || !s.item.visibility.private?) } }
     end
 
     private def member_tier(name : String, sites : Array(Semantics::Site)) : Int32
@@ -826,7 +917,7 @@ module Opal::IDE
       unless @typing.table.unknown?(self_t)
         allow_blocks = @options.snippets && @options.block_snippets && !call_continues_after?(text, offset)
         include_private = with_self.nil?
-        method_items(self_t, prefix, include_private: include_private).each do |i|
+        method_items(self_t, prefix, include_private: include_private, scope: ns).each do |i|
           next unless seen.add?(i.label)
           item = i.copy_with(sort_text: "1#{i.sort_text}")
           if allow_blocks
@@ -838,7 +929,7 @@ module Opal::IDE
         # Instance self: bare macro calls still reach the class's
         # macros (the compiler's `Call#lookup_macro`).
         if @typing.table[self_t].kind.named?
-          method_items(@typing.table.metaclass(self_t), prefix, include_private: include_private).each do |i|
+          method_items(@typing.table.metaclass(self_t), prefix, include_private: include_private, scope: ns).each do |i|
             next unless i.kind.macro?
             items << i.copy_with(sort_text: "1#{i.sort_text}") if seen.add?(i.label)
           end
@@ -847,19 +938,29 @@ module Opal::IDE
       # Top-level defs and macros, then those of modules included at the
       # top level (`include Spec::Expectations`: `eq`, `be_nil`, ...).
       map.ancestors(Semantics::DefMap::PROGRAM).each do |anc|
+        allow_prot = protected_access?(ns, anc)
         map[anc].members.each do |name, sites|
           next unless name.starts_with?(prefix) && !name.starts_with?("self.") && !seen.includes?(name)
           site = if anc == Semantics::DefMap::PROGRAM
                    # Top-level `private def`/`private macro` are file-private:
                    # file-private defs shadow public PROGRAM defs, while public
                    # PROGRAM macros take precedence over file-private macros.
+                   # Top-level `protected def` is callable at top level (`PROGRAM`)
+                   # but not bare inside an unrelated class/module.
                    sites.find { |s| s.item.kind.def? && s.item.visibility.private? && s.file == @state.id } ||
-                     sites.find { |s| s.item.kind.def? && !s.item.visibility.private? } ||
+                     sites.find { |s| s.item.kind.def? && !s.item.visibility.private? && (allow_prot || !s.item.visibility.protected?) } ||
                      sites.find { |s| s.item.kind.macro? && !s.item.visibility.private? } ||
                      sites.find { |s| s.item.kind.macro? && s.item.visibility.private? && s.file == @state.id }
                  else
-                   # Included module private defs/macros are callable receiverless across files.
-                   sites.find { |s| s.item.kind.def? || s.item.kind.macro? }
+                   # Included module private defs/macros are callable receiverless across files,
+                   # while protected defs still require protected access from `ns`.
+                   sites.find do |s|
+                     if s.item.kind.def?
+                       allow_prot || !s.item.visibility.protected?
+                     else
+                       s.item.kind.macro?
+                     end
+                   end
                  end || next
           seen << name
           sig = site.item.signature
