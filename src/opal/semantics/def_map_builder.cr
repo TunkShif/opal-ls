@@ -168,6 +168,41 @@ module Opal::Semantics
       end
     end
 
+    # Why `try_update_in_place` or `prepare_non_macro_or_def_update` rejected
+    # an edit and fell back to a full `DefMap` rebuild.
+    enum EarlyCutoffReject
+      None
+      FingerprintUnchanged
+      RequiresChanged
+      MixinsChanged
+      InlineMacroChanged
+      MacroCallMissing
+      MacroCallDocChanged
+      MacroCallChanged
+      MacroCallAdded
+      DeclChanged
+      DefReordered
+      ReflectedDefBody
+      AttachedFact
+      MethodAddedHook
+      SuppressedOrShadowedRange
+      MethodReflectionRead
+      ClassDefMacroCollision
+      CompilerFacts
+      StructureMismatch
+      ExpansionRootMismatch
+      ExpansionSideEffect
+      ExpansionFailed
+      ExpansionReadsChanged
+      ExpansionParseError
+      ExpansionOutputChanged
+      NestedMacroCallChanged
+
+      def snake_name : String
+        to_s.underscore
+      end
+    end
+
     # Prepared non-macro-call / plain-`def` update against one `DefMap`,
     # validated read-only before mutating any map or splicing `ItemTree`.
     record InPlaceDefPlan,
@@ -237,6 +272,17 @@ module Opal::Semantics
     @timed_out = false
     @root_capped = false
     @max_finished_expansions : Int32
+    getter last_reject : EarlyCutoffReject = EarlyCutoffReject::None
+
+    private def reject(reason : EarlyCutoffReject) : Nil
+      @last_reject = reason
+      nil
+    end
+
+    private def reject_false(reason : EarlyCutoffReject) : Bool
+      @last_reject = reason
+      false
+    end
 
     @def_map : DefMap
     @text_cache = {} of FileId => String?
@@ -438,7 +484,8 @@ module Opal::Semantics
       move_tree : Bool = true,
       def_changes : DefChanges? = nil,
     ) : Bool
-      return false if old_tree.fingerprint == new_tree.fingerprint
+      @last_reject = EarlyCutoffReject::None
+      return reject_false(EarlyCutoffReject::FingerprintUnchanged) if old_tree.fingerprint == new_tree.fingerprint
       if old_tree.structural_fingerprint != new_tree.structural_fingerprint
         plan = prepare_non_macro_or_def_update(def_map, file, old_tree, new_tree, new_text) || return false
         DefMapBuilder.apply_tree_splice(old_tree, new_tree, plan) if move_tree
@@ -452,22 +499,22 @@ module Opal::Semantics
       new_inlines = [] of Items::InlineMacro
       old_to_new_item = {} of UInt64 => Items::Item
 
-      return false unless collect_matching_calls(
-                            def_map,
-                            old_tree.items,
-                            new_tree.items,
-                            old_tree.macro_calls,
-                            new_tree.macro_calls,
-                            old_tree.inline_macros,
-                            new_tree.inline_macros,
-                            DefMap::PROGRAM,
-                            old_calls,
-                            new_calls,
-                            old_inlines,
-                            new_inlines,
-                            old_to_new_item,
-                            file: file,
-                          )
+      return reject_false(EarlyCutoffReject::StructureMismatch) unless collect_matching_calls(
+                                                                         def_map,
+                                                                         old_tree.items,
+                                                                         new_tree.items,
+                                                                         old_tree.macro_calls,
+                                                                         new_tree.macro_calls,
+                                                                         old_tree.inline_macros,
+                                                                         new_tree.inline_macros,
+                                                                         DefMap::PROGRAM,
+                                                                         old_calls,
+                                                                         new_calls,
+                                                                         old_inlines,
+                                                                         new_inlines,
+                                                                         old_to_new_item,
+                                                                         file: file,
+                                                                       )
 
       file_exps = def_map.expansions.for_file(file)
       new_line_index = LineIndex.new(new_text)
@@ -488,30 +535,34 @@ module Opal::Semantics
 
       old_calls.each_with_index do |(old_call, scope_ns), idx|
         new_call = new_calls[idx]
-        return false unless old_call.name == new_call.name &&
-                            old_call.receiver == new_call.receiver &&
-                            old_call.order == new_call.order &&
-                            old_call.builtin == new_call.builtin
+        unless old_call.name == new_call.name &&
+               old_call.receiver == new_call.receiver &&
+               old_call.order == new_call.order &&
+               old_call.builtin == new_call.builtin
+          return reject_false(EarlyCutoffReject::MacroCallChanged)
+        end
 
         if old_call.text_hash != new_call.text_hash
           # A later macro can depend on the real source of a yielded def
           # even when this expansion is pure and its declarations match.
           if bodies = def_map.reflected_def_bodies[file]?
             range = old_call.range
-            return false if bodies.any? { |r, _| range.covers?(r) || (r.start < range.end && range.start < r.end) }
+            if bodies.any? { |r, _| range.covers?(r) || (r.start < range.end && range.start < r.end) }
+              return reject_false(EarlyCutoffReject::ReflectedDefBody)
+            end
           end
           next if Items::Cond.all(old_call.conditions, @flags) == false
           changed_count += 1
 
           matching = file_exps.select { |e| old_call.range.covers?(e.call_range) }
           roots = matching.select { |e| e.parent_id.nil? }
-          return false unless roots.size == 1
+          return reject_false(EarlyCutoffReject::ExpansionRootMismatch) unless roots.size == 1
           root_exp = roots[0]
-          return false unless root_exp.call_range == old_call.range
-          return false unless all_descendants_of_root?(matching, root_exp.id)
+          return reject_false(EarlyCutoffReject::ExpansionRootMismatch) unless root_exp.call_range == old_call.range
+          return reject_false(EarlyCutoffReject::ExpansionRootMismatch) unless all_descendants_of_root?(matching, root_exp.id)
 
           root_call_node = parse_call_from_text(new_text, new_line_index, new_call.range)
-          return false unless root_call_node
+          return reject_false(EarlyCutoffReject::ExpansionRootMismatch) unless root_call_node
 
           return false unless prepare_expansion_tree_update(
                                 def_map: def_map,
@@ -535,7 +586,7 @@ module Opal::Semantics
         end
       end
 
-      return false if changed_count == 0
+      return reject_false(EarlyCutoffReject::FingerprintUnchanged) if changed_count == 0
 
       statement_pairs = [] of {TextRange, TextRange}
       DefMapBuilder.collect_statement_pairs(old_tree, new_tree, statement_pairs)
@@ -577,6 +628,7 @@ module Opal::Semantics
       new_tree : Items::ItemTree,
       new_text : String? = nil,
     ) : InPlaceDefPlan?
+      @last_reject = EarlyCutoffReject::None
       file_exps = def_map.expansions.for_file(file)
       statement_pairs = [] of {TextRange, TextRange}
       move_pairs = [] of {Items::Item, Items::Item}
@@ -612,10 +664,10 @@ module Opal::Semantics
         moved = statement_pairs.to_h
         text = new_text || @file_text.call(file)
         bodies.each do |old_r, hash|
-          new_r = moved[old_r]? || return nil
+          new_r = moved[old_r]? || return reject(EarlyCutoffReject::ReflectedDefBody)
           if text
-            return nil if new_r.end > text.bytesize
-            return nil if StableHash.hash(text.byte_slice(new_r.start, new_r.size)) != hash
+            return reject(EarlyCutoffReject::ReflectedDefBody) if new_r.end > text.bytesize
+            return reject(EarlyCutoffReject::ReflectedDefBody) if StableHash.hash(text.byte_slice(new_r.start, new_r.size)) != hash
           end
         end
       end
@@ -705,8 +757,8 @@ module Opal::Semantics
     ) : Bool
       # `{% skip_file %}` can drop later declarations without changing
       # the raw fingerprint. Constant mutations depend on side effects.
-      return false if exp.skipped_file? || exp.mutates_constants?
-      return false if exp.macro_site.item.expansion && exp.macro_site.file == file
+      return reject_false(EarlyCutoffReject::ExpansionSideEffect) if exp.skipped_file? || exp.mutates_constants?
+      return reject_false(EarlyCutoffReject::ExpansionRootMismatch) if exp.macro_site.item.expansion && exp.macro_site.file == file
 
       macro_def = if exp_ref = exp.macro_site.item.expansion
                     def_map.expansions.node_at(exp_ref[0], exp_ref[1])
@@ -716,7 +768,7 @@ module Opal::Semantics
                   else
                     parse_node_at(exp.macro_site.file, exp.macro_site.item.range)
                   end
-      return false unless macro_def && macro_def.kind.macro_def?
+      return reject_false(EarlyCutoffReject::ExpansionRootMismatch) unless macro_def && macro_def.kind.macro_def?
 
       eval_scope = exp.eval_scope || scope_ns
       host = DeclHost.new(
@@ -744,7 +796,8 @@ module Opal::Semantics
       macro_file_arg = exp.macro_site.item.expansion ? VIRTUAL_FILE_ID : exp.macro_site.file
       res = Macros::Expander.new(host, step_limit: STEP_LIMIT, max_output: MAX_OUTPUT, stdout_io: @stdout_io)
         .expand_with_spans(macro_def, new_call_node, file_str, call_file_arg, macro_file_arg, caller_host: caller_host)
-      return false if !res.ok? || res.skipped_file?
+      return reject_false(EarlyCutoffReject::ExpansionFailed) unless res.ok?
+      return reject_false(EarlyCutoffReject::ExpansionSideEffect) if res.skipped_file?
       # `def_map` is the finished map, not the partial map at this call's
       # program point. Declarations before that point are unchanged, so
       # when every question the new expansion asks got the same answer
@@ -753,11 +806,11 @@ module Opal::Semantics
       # that differs only because later declarations now exist (for
       # example `@type.methods`), falls back to a rebuild.
       fresh_reads = caller_host ? (caller_host.reads + host.reads) : host.reads
-      return false unless DeclHost.reads_covered?(fresh_reads, exp.reads)
+      return reject_false(EarlyCutoffReject::ExpansionReadsChanged) unless DeclHost.reads_covered?(fresh_reads, exp.reads)
       begin
-        return false if host.mutated_constants? || (caller_host.try(&.mutated_constants?) || false)
+        return reject_false(EarlyCutoffReject::ExpansionSideEffect) if host.mutated_constants? || (caller_host.try(&.mutated_constants?) || false)
       rescue Macros::Failed
-        return false
+        return reject_false(EarlyCutoffReject::ExpansionFailed)
       end
 
       new_exp_text = res.text.not_nil!
@@ -765,19 +818,19 @@ module Opal::Semantics
       new_span_map = parent_span_map ? parent_span_map.compose(span_map, VIRTUAL_FILE_ID) : span_map
       parse_src = exp.wrap_lib? ? "#{LIB_WRAP_PREFIX}#{new_exp_text}#{LIB_WRAP_SUFFIX}" : new_exp_text
       Syntax::Parser.with_tree(parse_src) do |new_cst|
-        return false if new_cst.has_error?
+        return reject_false(EarlyCutoffReject::ExpansionParseError) if new_cst.has_error?
 
         new_child_tree = if exp.wrap_lib?
-                           unwrap_lib_tree(Items::Lower.lower(new_cst, skip_dynamic_fallback: true)) || return false
+                           unwrap_lib_tree(Items::Lower.lower(new_cst, skip_dynamic_fallback: true)) || return reject_false(EarlyCutoffReject::ExpansionParseError)
                          else
                            Items::Lower.lower(new_cst, owner_kind_for(def_map, scope_ns), skip_dynamic_fallback: true)
                          end
         if has_inline_macros?(new_child_tree)
-          return false unless new_child_tree.fingerprint == exp.raw_fingerprint
+          return reject_false(EarlyCutoffReject::ExpansionOutputChanged) unless new_child_tree.fingerprint == exp.raw_fingerprint
         else
-          return false unless new_child_tree.structural_fingerprint == exp.raw_structural_fingerprint
+          return reject_false(EarlyCutoffReject::ExpansionOutputChanged) unless new_child_tree.structural_fingerprint == exp.raw_structural_fingerprint
         end
-        return false unless new_child_tree.items.size == exp.root_items.size
+        return reject_false(EarlyCutoffReject::ExpansionOutputChanged) unless new_child_tree.items.size == exp.root_items.size
 
         new_raw_ranges = {} of UInt64 => TextRange
         new_item_files = {} of UInt64 => FileId
@@ -786,30 +839,30 @@ module Opal::Semantics
         end
 
         new_mapped_ns = [] of {FileId, TextRange, TypeId}
-        return false unless collect_updated_mapped_namespaces(
-                              def_map,
-                              exp.root_items,
-                              new_child_tree.items,
-                              scope_ns,
-                              new_span_map,
-                              new_raw_ranges,
-                              new_mapped_ns,
-                              file: file,
-                            )
+        return reject_false(EarlyCutoffReject::ExpansionOutputChanged) unless collect_updated_mapped_namespaces(
+                                                                                def_map,
+                                                                                exp.root_items,
+                                                                                new_child_tree.items,
+                                                                                scope_ns,
+                                                                                new_span_map,
+                                                                                new_raw_ranges,
+                                                                                new_mapped_ns,
+                                                                                file: file,
+                                                                              )
 
         prepared_updates << {exp, new_call_range, new_exp_text, new_span_map, new_child_tree.items, new_mapped_ns, new_call_text_hash}
         updated_ids << exp.id
 
         child_exps = matching.select { |e| e.parent_id == exp.id }
-        return false if child_exps.any? { |c| c.call_order.nil? }
+        return reject_false(EarlyCutoffReject::NestedMacroCallChanged) if child_exps.any? { |c| c.call_order.nil? }
 
         nested_calls = [] of {Items::MacroCall, TypeId}
-        return false unless collect_tree_macro_calls(def_map, new_child_tree, scope_ns, nested_calls, file: file)
+        return reject_false(EarlyCutoffReject::NestedMacroCallChanged) unless collect_tree_macro_calls(def_map, new_child_tree, scope_ns, nested_calls, file: file)
 
         child_by_key = {} of {TypeId, UInt32, String} => Expansion
         child_exps.each do |c|
           key = {c.owner_ns, c.call_order.not_nil!, c.macro_name}
-          return false if child_by_key.has_key?(key)
+          return reject_false(EarlyCutoffReject::NestedMacroCallChanged) if child_by_key.has_key?(key)
           child_by_key[key] = c
         end
 
@@ -825,7 +878,7 @@ module Opal::Semantics
               reused_shifts << {subtree, child_exp.call_range, new_nested_real_range}
             else
               nested_node = call_node_in_tree(new_cst, nested_call.range)
-              return false unless nested_node
+              return reject_false(EarlyCutoffReject::NestedMacroCallChanged) unless nested_node
               return false unless prepare_expansion_tree_update(
                                     def_map: def_map,
                                     file: file,
@@ -848,11 +901,14 @@ module Opal::Semantics
             end
           else
             next if Items::Cond.all(nested_call.conditions, @flags) == false
-            return false if nested_call.builtin || !lookup_macro_in(def_map, nested_call, nested_ns, file).nil?
+            if nested_call.builtin || !lookup_macro_in(def_map, nested_call, nested_ns, file).nil?
+              return reject_false(EarlyCutoffReject::NestedMacroCallChanged)
+            end
           end
         end
 
-        matched_children.size == child_exps.size
+        return reject_false(EarlyCutoffReject::NestedMacroCallChanged) unless matched_children.size == child_exps.size
+        true
       end
     end
 
@@ -3253,6 +3309,10 @@ module Opal::Semantics
     end
 
     private def significant_call_same?(a : Items::MacroCall, b : Items::MacroCall) : Bool
+      significant_call_same_except_doc?(a, b) && a.doc == b.doc
+    end
+
+    private def significant_call_same_except_doc?(a : Items::MacroCall, b : Items::MacroCall) : Bool
       a.receiver == b.receiver &&
         a.name == b.name &&
         a.has_block == b.has_block &&
@@ -3261,7 +3321,6 @@ module Opal::Semantics
         a.has_splat == b.has_splat &&
         a.has_double_splat == b.has_double_splat &&
         a.visibility == b.visibility &&
-        a.doc == b.doc &&
         a.annotations == b.annotations &&
         a.conditions == b.conditions &&
         a.builtin == b.builtin &&
@@ -3297,22 +3356,22 @@ module Opal::Semantics
       added_defs : Array({TypeId, Items::Item}),
       removed_defs : Array({TypeId, Items::Item}),
     ) : Array(Items::Item)?
-      return nil unless (old_reqs ? old_reqs.size : 0) == (new_reqs ? new_reqs.size : 0)
-      return nil unless (old_top_mixins ? old_top_mixins.size : 0) == (new_top_mixins ? new_top_mixins.size : 0)
-      return nil unless (old_mixins ? old_mixins.size : 0) == (new_mixins ? new_mixins.size : 0)
-      return nil unless old_inlines.size == new_inlines.size
+      return reject(EarlyCutoffReject::RequiresChanged) unless (old_reqs ? old_reqs.size : 0) == (new_reqs ? new_reqs.size : 0)
+      return reject(EarlyCutoffReject::MixinsChanged) unless (old_top_mixins ? old_top_mixins.size : 0) == (new_top_mixins ? new_top_mixins.size : 0)
+      return reject(EarlyCutoffReject::MixinsChanged) unless (old_mixins ? old_mixins.size : 0) == (new_mixins ? new_mixins.size : 0)
+      return reject(EarlyCutoffReject::InlineMacroChanged) unless old_inlines.size == new_inlines.size
 
       if old_reqs && new_reqs
         old_reqs.each_with_index do |orq, i|
           nrq = new_reqs[i]
-          return nil unless orq.path == nrq.path && orq.conditions == nrq.conditions
+          return reject(EarlyCutoffReject::RequiresChanged) unless orq.path == nrq.path && orq.conditions == nrq.conditions
         end
       end
 
       if old_top_mixins && new_top_mixins
         old_top_mixins.each_with_index do |om, i|
           nm = new_top_mixins[i]
-          return nil unless om.path == nm.path && om.extend == nm.extend && om.conditions == nm.conditions
+          return reject(EarlyCutoffReject::MixinsChanged) unless om.path == nm.path && om.extend == nm.extend && om.conditions == nm.conditions
           statement_pairs << {om.range, nm.range}
         end
       end
@@ -3320,19 +3379,21 @@ module Opal::Semantics
       if old_mixins && new_mixins
         old_mixins.each_with_index do |om, i|
           nm = new_mixins[i]
-          return nil unless om.path == nm.path && om.extend == nm.extend && om.conditions == nm.conditions
+          return reject(EarlyCutoffReject::MixinsChanged) unless om.path == nm.path && om.extend == nm.extend && om.conditions == nm.conditions
           statement_pairs << {om.range, nm.range}
         end
       end
 
       old_inlines.each_with_index do |oim, i|
         nim = new_inlines[i]
-        return nil unless oim.kind == nim.kind &&
-                          oim.visibility == nim.visibility &&
-                          oim.doc == nim.doc &&
-                          oim.annotations == nim.annotations &&
-                          oim.conditions == nim.conditions &&
-                          oim.text_hash == nim.text_hash
+        unless oim.kind == nim.kind &&
+               oim.visibility == nim.visibility &&
+               oim.doc == nim.doc &&
+               oim.annotations == nim.annotations &&
+               oim.conditions == nim.conditions &&
+               oim.text_hash == nim.text_hash
+          return reject(EarlyCutoffReject::InlineMacroChanged)
+        end
         statement_pairs << {oim.range, nim.range}
       end
 
@@ -3354,13 +3415,21 @@ module Opal::Semantics
             matched = true
             break
           else
-            return nil unless non_macro_new_call?(def_map, file, nc, ns)
+            unless non_macro_new_call?(def_map, file, nc, ns)
+              if significant_call_same_except_doc?(oc, nc)
+                return reject(EarlyCutoffReject::MacroCallDocChanged)
+              elsif oc.name == nc.name && oc.receiver == nc.receiver
+                return reject(EarlyCutoffReject::MacroCallChanged)
+              else
+                return reject(EarlyCutoffReject::MacroCallAdded)
+              end
+            end
           end
         end
-        return nil unless matched
+        return reject(EarlyCutoffReject::MacroCallMissing) unless matched
       end
       while ni < new_calls.size
-        return nil unless non_macro_new_call?(def_map, file, new_calls[ni], ns)
+        return reject(EarlyCutoffReject::MacroCallAdded) unless non_macro_new_call?(def_map, file, new_calls[ni], ns)
         ni += 1
       end
 
@@ -3378,7 +3447,7 @@ module Opal::Semantics
       new_items.each do |it|
         new_anchored << it unless plain_editable_def?(it)
       end
-      return nil unless old_anchored.size == new_anchored.size
+      return reject(EarlyCutoffReject::DeclChanged) unless old_anchored.size == new_anchored.size
 
       # Verify relative order of non-plain-def declarations, directives, and significant calls.
       old_seq = [] of {UInt32, UInt8, Int32}
@@ -3397,26 +3466,26 @@ module Opal::Semantics
       new_sig_orders.each { |ord, k| new_seq << {ord, 6_u8, k} }
       old_seq.sort_by!(&.[0])
       new_seq.sort_by!(&.[0])
-      return nil unless old_seq.size == new_seq.size
+      return reject(EarlyCutoffReject::DeclChanged) unless old_seq.size == new_seq.size
       old_seq.each_with_index do |entry, i|
         other = new_seq[i]
-        return nil unless entry[1] == other[1] && entry[2] == other[2]
+        return reject(EarlyCutoffReject::DeclChanged) unless entry[1] == other[1] && entry[2] == other[2]
       end
 
       old_anchored.each_with_index do |old_it, i|
         new_it = new_anchored[i]
         if old_it.kind.namespace?
           if Items::Cond.all(old_it.conditions, @flags) == false
-            return nil unless item_declaration_digest(old_it) == item_declaration_digest(new_it)
+            return reject(EarlyCutoffReject::DeclChanged) unless item_declaration_digest(old_it) == item_declaration_digest(new_it)
             statement_pairs << {old_it.range, new_it.range}
             move_pairs << {old_it, new_it}
             collect_item_move_pairs(old_it.children, new_it.children, move_pairs, statement_pairs)
             next
           end
-          return nil unless item_shallow_declaration_digest(old_it) == item_shallow_declaration_digest(new_it)
+          return reject(EarlyCutoffReject::DeclChanged) unless item_shallow_declaration_digest(old_it) == item_shallow_declaration_digest(new_it)
           statement_pairs << {old_it.range, new_it.range}
           move_pairs << {old_it, new_it}
-          child_ns = resolve_item_namespace(def_map, old_it, ns, file: file) || return nil
+          child_ns = resolve_item_namespace(def_map, old_it, ns, file: file) || return reject(EarlyCutoffReject::DeclChanged)
           merged_children = collect_non_macro_or_def_scope(
             def_map: def_map,
             file: file,
@@ -3442,7 +3511,7 @@ module Opal::Semantics
           ) || return nil
           children_splices << {old_it, merged_children}
         else
-          return nil unless item_declaration_digest(old_it) == item_declaration_digest(new_it)
+          return reject(EarlyCutoffReject::DeclChanged) unless item_declaration_digest(old_it) == item_declaration_digest(new_it)
           statement_pairs << {old_it.range, new_it.range}
           move_pairs << {old_it, new_it}
         end
@@ -3456,7 +3525,7 @@ module Opal::Semantics
           d = item_declaration_digest(new_it)
           if hit = old_buckets[d]?.try(&.shift?)
             old_idx, old_d = hit
-            return nil if old_idx < last_matched_old_idx
+            return reject(EarlyCutoffReject::DefReordered) if old_idx < last_matched_old_idx
             last_matched_old_idx = old_idx
             statement_pairs << {old_d.range, new_it.range}
             move_pairs << {old_d, new_it}
@@ -3492,7 +3561,7 @@ module Opal::Semantics
       removed_class_def_names = Set(String).new
 
       removed_defs.each do |(ns, old_d)|
-        return false if def_map.attached_facts.has_key?(old_d.object_id)
+        return reject_false(EarlyCutoffReject::AttachedFact) if def_map.attached_facts.has_key?(old_d.object_id)
         affected_ns << ns
         changed_names << old_d.name
         if old_d.signature.try(&.receiver) == "self"
@@ -3509,41 +3578,44 @@ module Opal::Semantics
 
       # Guard 1: `method_added` hooks on any affected namespace or its ancestors.
       affected_ns.each do |ns|
-        return false if def_map.ancestors(ns).any? do |a|
-                          def_map[a].members["method_added"]?.try(&.any?(&.item.kind.macro?)) || false
-                        end
+        if def_map.ancestors(ns).any? { |a| def_map[a].members["method_added"]?.try(&.any?(&.item.kind.macro?)) || false }
+          return reject_false(EarlyCutoffReject::MethodAddedHook)
+        end
       end
 
       # Guard 2: static fallback suppression / shadowed built-in ranges.
       suppressed = def_map.expansions.suppressed_inline_ranges(file)
       shadowed = def_map.expansions.shadowed_builtin_ranges(file)
       if !suppressed.empty? || !shadowed.empty?
-        return false if removed_defs.any? { |(_, it)| covered_by_any?(suppressed, it.range) || covered_by_any?(shadowed, it.range) }
+        if removed_defs.any? { |(_, it)| covered_by_any?(suppressed, it.range) || covered_by_any?(shadowed, it.range) }
+          return reject_false(EarlyCutoffReject::SuppressedOrShadowedRange)
+        end
         moved = statement_pairs.to_h
         new_suppressed = suppressed.map { |r| moved[r]? || r }
         new_shadowed = shadowed.map { |r| moved[r]? || r }
-        return false if added_defs.any? { |(_, it)| covered_by_any?(new_suppressed, it.range) || covered_by_any?(new_shadowed, it.range) }
+        if added_defs.any? { |(_, it)| covered_by_any?(new_suppressed, it.range) || covered_by_any?(new_shadowed, it.range) }
+          return reject_false(EarlyCutoffReject::SuppressedOrShadowedRange)
+        end
       end
 
       # Guard 3: declaration-time macro reflection over methods of affected namespaces.
       def_map.method_reflection_reads.each do |r|
-        tid = DeclHost.type_id_by_full_name(def_map, r.type_name) || return false
+        tid = DeclHost.type_id_by_full_name(def_map, r.type_name) || return reject_false(EarlyCutoffReject::MethodReflectionRead)
         if r.query == "methods"
-          return false if affected_ns.includes?(tid)
+          return reject_false(EarlyCutoffReject::MethodReflectionRead) if affected_ns.includes?(tid)
         elsif def_map.ancestors(tid).any? { |a| affected_ns.includes?(a) }
-          return false
+          return reject_false(EarlyCutoffReject::MethodReflectionRead)
         end
       end
 
       # Guard 4: `def self.x` stops macro lookup of `x`.
       unless class_def_names.empty?
-        return false if def_map.expansions.expansions.any? { |e| class_def_names.includes?(e.macro_name) }
-        return false if tree_has_macro_call?(new_tree, class_def_names)
+        return reject_false(EarlyCutoffReject::ClassDefMacroCollision) if def_map.expansions.expansions.any? { |e| class_def_names.includes?(e.macro_name) }
+        return reject_false(EarlyCutoffReject::ClassDefMacroCollision) if tree_has_macro_call?(new_tree, class_def_names)
         unless removed_class_def_names.empty?
-          return false if removed_class_def_names.any? do |name|
-                            BUILTIN_NAMES.includes?(name) ||
-                            def_map.types.any? { |t| t.members[name]?.try(&.any?(&.item.kind.macro?)) || false }
-                          end
+          if removed_class_def_names.any? { |name| BUILTIN_NAMES.includes?(name) || def_map.types.any? { |t| t.members[name]?.try(&.any?(&.item.kind.macro?)) || false } }
+            return reject_false(EarlyCutoffReject::ClassDefMacroCollision)
+          end
         end
       end
 
@@ -3553,7 +3625,7 @@ module Opal::Semantics
         changed_names.each do |name|
           {"", "self."}.each do |prefix|
             if sites = info.members["#{prefix}#{name}"]?
-              return false if sites.any? { |s| s.file == file && s.item.origin.compiler? }
+              return reject_false(EarlyCutoffReject::CompilerFacts) if sites.any? { |s| s.file == file && s.item.origin.compiler? }
             end
           end
         end

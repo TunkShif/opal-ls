@@ -31,6 +31,48 @@ module Opal::Workspace
   # that file and the body text changed. Other edits inside method bodies
   # keep the fingerprint and do not rebuild (`#rebuilds` counts rebuilds).
   class Index
+    # Classification of every `Index#update_with_changes` outcome and
+    # non-edit `invalidate_maps` trigger, for lightweight perf observability.
+    enum UpdateReason
+      Unchanged
+      PositionsOnly
+      DanglingCutoff
+      EarlyCutoffInPlace
+      EarlyCutoffPlainDef
+      RebuildNewEntry
+      RebuildUnsavedChanged
+      RebuildRequiresChanged
+      RebuildReflectedBody
+      RebuildNoLiveMap
+      RebuildMacroCallChanged
+      RebuildDeclChanged
+      RebuildDefGuard
+      RebuildEarlyCutoffRejected
+      InvalidateInitialLoad
+      InvalidateFileRemoved
+      InvalidateExpansionBudgets
+      InvalidateCompilerFacts
+      InvalidateStdlibFacts
+      InvalidateUnsavedRequires
+
+      def rebuild? : Bool
+        value >= RebuildNewEntry.value
+      end
+
+      def snake_name : String
+        to_s.underscore
+      end
+    end
+
+    MAX_INVALIDATION_EVENTS = 32
+
+    record InvalidationEvent,
+      file : String?,
+      reason : UpdateReason,
+      detail : String?,
+      has_error : Bool,
+      timestamp_ms : Int64
+
     record Entry,
       path : String,
       items : Items::ItemTree,
@@ -66,6 +108,10 @@ module Opal::Workspace
 
     getter project : Project
     getter rebuilds = 0
+    getter last_update_reason : UpdateReason = UpdateReason::Unchanged
+    getter last_update_detail : String? = nil
+    @update_reason_counts = Hash(UpdateReason, Int64).new(0_i64)
+    @invalidation_events = Deque(InvalidationEvent).new(MAX_INVALIDATION_EVENTS)
     # Persistent item trees of the stdlib and shards, and of everything
     # else (nil: no cache). See design/persistent-cache.md.
     property store : Cache::Store? = nil
@@ -113,7 +159,7 @@ module Opal::Workspace
       @max_expansions = clamped
       @max_finished_hooks = finished_hooks
       @max_expansion_time = max_expansion_time
-      invalidate_maps
+      invalidate_maps(UpdateReason::InvalidateExpansionBudgets)
     end
 
     getter facts
@@ -122,7 +168,7 @@ module Opal::Workspace
     def facts=(facts : CompilerFacts) : Nil
       return if facts == @facts
       @facts = facts
-      invalidate_maps
+      invalidate_maps(UpdateReason::InvalidateCompilerFacts)
     end
 
     def initialize(@project : Project, @vfs : VFS)
@@ -136,7 +182,7 @@ module Opal::Workspace
     def stdlib_facts=(facts : CompilerFacts) : Nil
       return if facts == @stdlib_facts
       @stdlib_facts = facts
-      invalidate_maps
+      invalidate_maps(UpdateReason::InvalidateStdlibFacts)
     end
 
     # The project view's DefMap.
@@ -736,8 +782,9 @@ module Opal::Workspace
     end
 
     # Drops every DefMap and view closure (declarations or requires
-    # changed somewhere).
-    private def invalidate_maps : Nil
+    # changed somewhere). When *reason* is given, records the non-edit
+    # invalidation in the index's telemetry counters and ring buffer.
+    private def invalidate_maps(reason : UpdateReason? = nil, file_path : String? = nil) : Nil
       @tree_generation &+= 1_u64
       @project_view.def_map = nil
       @project_view.files = nil
@@ -748,6 +795,105 @@ module Opal::Workspace
       @helper_groups.clear
       @support_views.clear
       @non_project_lru.clear
+      record_update_outcome(reason, file_path, nil, false) if reason
+    end
+
+    def update_reason_counts : Hash(String, Int64)
+      result = {} of String => Int64
+      UpdateReason.each do |r|
+        count = @update_reason_counts[r]
+        result[r.snake_name] = count if count > 0
+      end
+      result
+    end
+
+    def recent_invalidations : Array(InvalidationEvent)
+      @invalidation_events.to_a
+    end
+
+    def reset_perf_telemetry : Nil
+      @update_reason_counts.clear
+      @invalidation_events.clear
+    end
+
+    private def record_update_outcome(reason : UpdateReason, file_path : String?, detail : String?, has_error : Bool) : Nil
+      @update_reason_counts[reason] = @update_reason_counts[reason] + 1_i64
+      @last_update_reason = reason
+      @last_update_detail = detail
+      return unless reason.rebuild?
+      @invalidation_events.shift if @invalidation_events.size >= MAX_INVALIDATION_EVENTS
+      @invalidation_events << InvalidationEvent.new(
+        file: relative_display_path(file_path),
+        reason: reason,
+        detail: detail,
+        has_error: has_error,
+        timestamp_ms: Time.utc.to_unix_ms,
+      )
+    end
+
+    private def relative_display_path(path : String?) : String?
+      return nil unless path
+      root = @project.root
+      prefix = root.ends_with?('/') ? root : root + "/"
+      path.starts_with?(prefix) ? path[prefix.size..] : path
+    end
+
+    private def classify_early_cutoff_reject(reject : Semantics::DefMapBuilder::EarlyCutoffReject) : {UpdateReason, String?}
+      case reject
+      in .none?
+        {UpdateReason::RebuildEarlyCutoffRejected, nil}
+      in .macro_call_missing?, .macro_call_doc_changed?, .macro_call_changed?, .macro_call_added?,
+         .inline_macro_changed?, .expansion_root_mismatch?, .expansion_side_effect?,
+         .expansion_failed?, .expansion_reads_changed?, .expansion_parse_error?,
+         .expansion_output_changed?, .nested_macro_call_changed?
+        {UpdateReason::RebuildMacroCallChanged, reject.snake_name}
+      in .requires_changed?
+        {UpdateReason::RebuildRequiresChanged, reject.snake_name}
+      in .reflected_def_body?
+        {UpdateReason::RebuildReflectedBody, reject.snake_name}
+      in .decl_changed?, .mixins_changed?, .def_reordered?, .structure_mismatch?
+        {UpdateReason::RebuildDeclChanged, reject.snake_name}
+      in .attached_fact?, .method_added_hook?, .suppressed_or_shadowed_range?,
+         .method_reflection_read?, .class_def_macro_collision?, .compiler_facts?
+        {UpdateReason::RebuildDefGuard, reject.snake_name}
+      in .fingerprint_unchanged?
+        {UpdateReason::RebuildEarlyCutoffRejected, reject.snake_name}
+      end
+    end
+
+    private def tree_positions_equal?(a : Items::ItemTree, b : Items::ItemTree) : Bool
+      return false unless items_positions_equal?(a.items, b.items)
+      return false unless ranges_equal?(a.requires, b.requires)
+      return false unless ranges_equal?(a.mixins, b.mixins)
+      return false unless ranges_equal?(a.macro_calls, b.macro_calls)
+      ranges_equal?(a.inline_macros, b.inline_macros)
+    end
+
+    private def items_positions_equal?(a : Array(Items::Item), b : Array(Items::Item)) : Bool
+      return false unless a.size == b.size
+      a.each_with_index do |ai, i|
+        bi = b[i]
+        return false unless ai.range == bi.range && ai.name_range == bi.name_range
+        if (asig = ai.signature) && (bsig = bi.signature)
+          return false unless asig.params.size == bsig.params.size
+          asig.params.each_with_index do |ap, j|
+            return false unless ap.range == bsig.params[j].range
+          end
+        end
+        return false unless ranges_equal?(ai.mixins, bi.mixins)
+        return false unless ranges_equal?(ai.macro_calls, bi.macro_calls)
+        return false unless ranges_equal?(ai.inline_macros, bi.inline_macros)
+        return false unless items_positions_equal?(ai.children, bi.children)
+      end
+      true
+    end
+
+    private def ranges_equal?(a, b) : Bool
+      return false unless a.size == b.size
+      a.each_with_index do |x, i|
+        return false unless x.range == b[i].range
+      end
+      true
     end
 
     def entry?(file : FileId) : Entry?
@@ -807,7 +953,7 @@ module Opal::Workspace
         on_file.try &.call(count)
       end
       index = t.elapsed
-      invalidate_maps
+      invalidate_maps(UpdateReason::InvalidateInitialLoad)
       trim = Time.measure { Opal::Memory.trim } # parse workers' freed trees (see Memory)
       flush_cache
       @load_stats = LoadStats.new(count, walk, index, trim, start.elapsed)
@@ -995,24 +1141,40 @@ module Opal::Workspace
       items = Items::Lower.lower(state.tree)
       entry = make_entry(path, items)
       old = @entries[state.id]?
-      changed = old.nil? || old.fingerprint != entry.fingerprint
+      has_error = state.tree.has_error?
+      fp_changed = old.nil? || old.fingerprint != entry.fingerprint
       # A reflected def body is not part of the item fingerprint. Compare
       # the tracked source text (ranges moved with the new items) before
       # the positions-only path. Untracked body edits stay on that path.
-      if !changed && old && reflected_def_bodies_changed?(state.id, state.text, old.items, items)
-        changed = true
-      end
+      reflected_changed = !fp_changed && !old.nil? && reflected_def_bodies_changed?(state.id, state.text, old.items, items)
+      changed = fp_changed || reflected_changed
       def_changes = nil.as(Semantics::DefMapBuilder::DefChanges?)
+      reason = UpdateReason::Unchanged
+      detail = nil.as(String?)
       if changed
         if old && !unsaved_changed
           cutoff_changes = Semantics::DefMapBuilder::DefChanges.new
           if try_dangling_member_cutoff(state, path, old, def_changes: cutoff_changes)
+            record_update_outcome(UpdateReason::DanglingCutoff, path, nil, has_error)
             return {false, cutoff_changes.empty? ? nil : cutoff_changes}
           end
-          if entry.requires == old.requires &&
-             try_early_cutoff(state, path, old, items, entry, def_changes: cutoff_changes)
-            return {false, cutoff_changes.empty? ? nil : cutoff_changes}
+          if reflected_changed
+            reason = UpdateReason::RebuildReflectedBody
+          elsif entry.requires != old.requires
+            reason = UpdateReason::RebuildRequiresChanged
+          else
+            ok, ec_reason, ec_detail = try_early_cutoff(state, path, old, items, entry, def_changes: cutoff_changes)
+            if ok
+              record_update_outcome(ec_reason, path, nil, has_error)
+              return {false, cutoff_changes.empty? ? nil : cutoff_changes}
+            end
+            reason = ec_reason
+            detail = ec_detail
           end
+        elsif old.nil?
+          reason = UpdateReason::RebuildNewEntry
+        else
+          reason = UpdateReason::RebuildUnsavedChanged
         end
         @entries[state.id] = entry
         invalidate_maps
@@ -1021,6 +1183,7 @@ module Opal::Workspace
         # Same declarations, possibly moved by a body edit: the DefMap's
         # sites share the old items, so move those (no rebuild).
         old = old.not_nil!
+        positions_moved = !tree_positions_equal?(old.items, items)
         each_map do |m|
           remap_reflected_def_bodies(m, state.id, old.items, items)
           Semantics::DefMapBuilder.shift_expansions(m, state.id, old.items, items)
@@ -1034,11 +1197,17 @@ module Opal::Workspace
           invalidate_maps
           load_missing(entry.requires)
           changed = true
+          reason = UpdateReason::RebuildRequiresChanged
         else
           each_map(&.positions_changed)
+          reason = positions_moved ? UpdateReason::PositionsOnly : UpdateReason::Unchanged
         end
       end
-      changed = rerequire_entries || changed if unsaved_changed
+      if unsaved_changed && rerequire_entries(record: false)
+        changed = true
+        reason = UpdateReason::RebuildUnsavedChanged unless reason.rebuild?
+      end
+      record_update_outcome(reason, path, detail, has_error)
       {changed, def_changes}
     end
 
@@ -1055,7 +1224,7 @@ module Opal::Workspace
       *,
       text : String = state.text,
       def_changes : Semantics::DefMapBuilder::DefChanges? = nil,
-    ) : Bool
+    ) : {Bool, UpdateReason, String?}
       live_maps = [] of Semantics::DefMap
       each_view do |v|
         map = v.def_map || next
@@ -1063,13 +1232,17 @@ module Opal::Workspace
         next if files && !files.includes?(state.id)
         live_maps << map
       end
-      return false if live_maps.empty?
+      return {false, UpdateReason::RebuildNoLiveMap, nil} if live_maps.empty?
 
       builder = make_builder
       if old.structural_fingerprint != new_entry.structural_fingerprint
         plans = [] of Semantics::DefMapBuilder::InPlaceDefPlan
         live_maps.each do |map|
-          plan = builder.prepare_non_macro_or_def_update(map, state.id, old.items, new_items, text) || return false
+          plan = builder.prepare_non_macro_or_def_update(map, state.id, old.items, new_items, text)
+          unless plan
+            reason, detail = classify_early_cutoff_reject(builder.last_reject)
+            return {false, reason, detail}
+          end
           plans << plan
         end
         Semantics::DefMapBuilder.apply_tree_splice(old.items, new_items, plans.first)
@@ -1078,17 +1251,20 @@ module Opal::Workspace
           remap_reflected_def_bodies_with_pairs(plan.def_map, state.id, plan.statement_pairs)
         end
         @entries[state.id] = Entry.new(path, old.items, new_entry.fingerprint, new_entry.structural_fingerprint, new_entry.requires, new_entry.resolved_requires)
-        return true
+        return {true, UpdateReason::EarlyCutoffPlainDef, nil}
       end
 
       live_maps.each do |map|
-        return false unless builder.try_update_in_place(map, state.id, old.items, new_items, text, move_tree: false)
+        unless builder.try_update_in_place(map, state.id, old.items, new_items, text, move_tree: false)
+          reason, detail = classify_early_cutoff_reject(builder.last_reject)
+          return {false, reason, detail}
+        end
       end
 
       live_maps.each { |map| remap_reflected_def_bodies(map, state.id, old.items, new_items) }
       old.items.move_to(new_items)
       @entries[state.id] = Entry.new(path, old.items, new_entry.fingerprint, new_entry.structural_fingerprint, new_entry.requires, new_entry.resolved_requires)
-      true
+      {true, UpdateReason::EarlyCutoffInPlace, nil}
     end
 
     # When an incomplete `.` or `::` at the end of a line causes the parser to
@@ -1120,7 +1296,7 @@ module Opal::Workspace
         return true
       end
 
-      try_early_cutoff(state, path, old, sanitized_items, sanitized_entry, text: sanitized, def_changes: def_changes)
+      try_early_cutoff(state, path, old, sanitized_items, sanitized_entry, text: sanitized, def_changes: def_changes)[0]
     end
 
     private def sanitize_dangling_member_access(text : String, tree : Syntax::Tree) : String?
@@ -1180,7 +1356,9 @@ module Opal::Workspace
     def remove(file : FileId) : Nil
       @tree_generation &+= 1_u64
       @words.delete(file)
-      invalidate_maps if @entries.delete(file)
+      if removed = @entries.delete(file)
+        invalidate_maps(UpdateReason::InvalidateFileRemoved, removed.path)
+      end
       drop_unsaved(file)
     end
 
@@ -1207,7 +1385,7 @@ module Opal::Workspace
     # Recomputes `Entry#requires` of every workspace file (the resolver's
     # unsaved set changed what requires resolve to). Entries keep their
     # items and fingerprint; new targets are indexed.
-    private def rerequire_entries : Bool
+    private def rerequire_entries(*, record : Bool = true) : Bool
       changed = [] of String
       found = false
       @entries.each do |id, e|
@@ -1226,7 +1404,7 @@ module Opal::Workspace
         found = true
       end
       return false unless found
-      invalidate_maps
+      invalidate_maps(record ? UpdateReason::InvalidateUnsavedRequires : nil)
       load_missing(changed.uniq)
       true
     end

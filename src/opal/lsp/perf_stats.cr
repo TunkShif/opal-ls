@@ -74,6 +74,15 @@ module Opal::LSP
       end
       index_stats = @indexes.map do |idx|
         s = idx.def_map_stats
+        recent = idx.recent_invalidations.map do |ev|
+          {
+            file:         ev.file,
+            reason:       ev.reason.snake_name,
+            detail:       ev.detail,
+            has_error:    ev.has_error,
+            timestamp_ms: ev.timestamp_ms,
+          }
+        end
         {
           root:                 idx.project.root,
           rebuilds:             idx.rebuilds,
@@ -88,6 +97,8 @@ module Opal::LSP
           expansion_cache_hits: idx.expansion_cache.hits,
           expansion_cache_miss: idx.expansion_cache.misses,
           expansion_cache_disk: idx.expansion_cache.persistent_hits,
+          update_reasons:       idx.update_reason_counts,
+          recent_invalidations: recent,
         }
       end
       result = {
@@ -95,7 +106,10 @@ module Opal::LSP
         capturing_names_rebuilds: Types::Infer.capturing_names_rebuilds,
         indexes:                  index_stats,
       }
-      @perf_timings.clear if reset
+      if reset
+        @perf_timings.clear
+        @indexes.each(&.reset_perf_telemetry)
+      end
       result
     end
   end

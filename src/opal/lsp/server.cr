@@ -755,12 +755,21 @@ module Opal::LSP
     # Updates every touching index first (so `Item#move_to` shifts ranges
     # before summary re-fingerprinting), then invalidates changed/removed defs
     # and changed method names on live typings.
-    private def apply_index_update(state : FileState) : {Bool, Semantics::DefMapBuilder::DefChanges?}
+    private def apply_index_update(state : FileState) : {Bool, Semantics::DefMapBuilder::DefChanges?, Workspace::Index::UpdateReason, String?}
       decls_changed = false
       merged_removed = [] of UInt64
       merged_names = Set(String).new
+      reason = Workspace::Index::UpdateReason::Unchanged
+      detail = nil.as(String?)
       indexes_touching(state.id).each do |idx|
         changed, def_changes = idx.update_with_changes(state)
+        if changed && !decls_changed
+          reason = idx.last_update_reason
+          detail = idx.last_update_detail
+        elsif !decls_changed && !changed && reason.unchanged?
+          reason = idx.last_update_reason
+          detail = idx.last_update_detail
+        end
         decls_changed ||= changed
         if dc = def_changes
           merged_removed.concat(dc.removed_items)
@@ -780,7 +789,7 @@ module Opal::LSP
           changed_names: changes.try(&.changed_names),
         )
       end
-      {decls_changed, changes}
+      {decls_changed, changes, reason, detail}
     end
 
     private def did_open(params : JSON::Any) : Nil
@@ -804,11 +813,12 @@ module Opal::LSP
       state = @vfs.change(doc["uri"].as_s, doc["version"].as_i64, changes, @encoding)
       @typing_sources.evict_file(state.id)
       @typings.each_value { |(_, t)| t.evict_file(state.id, keep_revision: state.revision) }
-      decls_changed, def_changes = apply_index_update(state)
+      decls_changed, def_changes, update_reason, update_detail = apply_index_update(state)
       edited(state.id, decls_changed, cancel_all_jobs: decls_changed || !def_changes.nil?)
       Log.debug do
         ranges = state.tree.changed_ranges.try(&.join(", ")) || "full"
-        "didChange #{state.uri} v#{state.version}: #{changes.size} edit(s), changed [#{ranges}], error=#{state.tree.has_error?}, decls_changed=#{decls_changed}"
+        reason_str = update_detail ? "#{update_reason.snake_name}(#{update_detail})" : update_reason.snake_name
+        "didChange #{state.uri} v#{state.version}: #{changes.size} edit(s), changed [#{ranges}], error=#{state.tree.has_error?}, decls_changed=#{decls_changed}, reason=#{reason_str}"
       end
     end
 
@@ -836,7 +846,7 @@ module Opal::LSP
         elsif state = @vfs.read_transient(uri)
           begin
             @typings.each_value { |(_, t)| t.evict_file(closed_id, keep_revision: state.revision) }
-            decls_changed, def_changes = apply_index_update(state)
+            decls_changed, def_changes, _, _ = apply_index_update(state)
             edited(state.id, decls_changed, cancel_all_jobs: decls_changed || !def_changes.nil?)
           ensure
             state.tree.dispose
@@ -866,7 +876,7 @@ module Opal::LSP
         if c["type"]?.try(&.as_i) == 3
           @indexes.each(&.remove(watched_id))
         elsif state = @vfs.load(uri)
-          decls_changed, def_changes = apply_index_update(state)
+          decls_changed, def_changes, _, _ = apply_index_update(state)
           edited(state.id, decls_changed, cancel_all_jobs: decls_changed || !def_changes.nil?)
         end
       end
