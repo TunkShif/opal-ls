@@ -1,5 +1,6 @@
 require "../types"
 require "../macros"
+require "../base/phase_timer"
 require "./locals"
 require "./macro_types"
 
@@ -314,6 +315,10 @@ module Opal::IDE
     end
 
     private def run(state : FileState, body : HIR::Body) : Types::Infer
+      PhaseTimer.measure_infer { run_uncached(state, body) }
+    end
+
+    private def run_uncached(state : FileState, body : HIR::Body) : Types::Infer
       # A file body spans every namespace of the file; its own namespace
       # is the program (code inside `class Foo ... end` gets Foo through
       # `type_body_ns`). `namespace_at(0)` would pick a type declared at
@@ -567,27 +572,31 @@ module Opal::IDE
     end
 
     def constant_type(site : Semantics::Site, owner : Semantics::TypeId) : Types::TyId
-      Types::Infer.constant_type(@def_map, @table, site, owner,
-        summaries: @summaries,
-        source_loader: ->(s : Semantics::Site) { def_node(s) },
-        macro_expander: ->(s : Semantics::Site, call : Syntax::Node, file : FileId?, locals : Set(String), scope : Types::TyId) do
-          expand_macro(s, call, file, locals, scope)
-        end,
-        def_body_expander: ->(s : Semantics::Site, node : Syntax::Node, owner_ns : Semantics::TypeId, scope : Types::TyId, bindings : Hash(String, Types::TyId)?) do
-          expand_def_body(s, node, owner_ns, scope, bindings)
-        end)
+      PhaseTimer.measure_infer do
+        Types::Infer.constant_type(@def_map, @table, site, owner,
+          summaries: @summaries,
+          source_loader: ->(s : Semantics::Site) { def_node(s) },
+          macro_expander: ->(s : Semantics::Site, call : Syntax::Node, file : FileId?, locals : Set(String), scope : Types::TyId) do
+            expand_macro(s, call, file, locals, scope)
+          end,
+          def_body_expander: ->(s : Semantics::Site, node : Syntax::Node, owner_ns : Semantics::TypeId, scope : Types::TyId, bindings : Hash(String, Types::TyId)?) do
+            expand_def_body(s, node, owner_ns, scope, bindings)
+          end)
+      end
     end
 
     def ivar_type(owner : Semantics::TypeId?, name : String, class_var : Bool, ctx : Types::DefContext) : Types::TyId
-      Types::Infer.ivar_type(@def_map, @table, owner, name, class_var, ctx,
-        summaries: @summaries,
-        source_loader: ->(site : Semantics::Site) { def_node(site) },
-        macro_expander: ->(site : Semantics::Site, call : Syntax::Node, file : FileId?, locals : Set(String), scope : Types::TyId) do
-          expand_macro(site, call, file, locals, scope)
-        end,
-        def_body_expander: ->(site : Semantics::Site, node : Syntax::Node, owner_ns : Semantics::TypeId, scope : Types::TyId, bindings : Hash(String, Types::TyId)?) do
-          expand_def_body(site, node, owner_ns, scope, bindings)
-        end)
+      PhaseTimer.measure_infer do
+        Types::Infer.ivar_type(@def_map, @table, owner, name, class_var, ctx,
+          summaries: @summaries,
+          source_loader: ->(site : Semantics::Site) { def_node(site) },
+          macro_expander: ->(site : Semantics::Site, call : Syntax::Node, file : FileId?, locals : Set(String), scope : Types::TyId) do
+            expand_macro(site, call, file, locals, scope)
+          end,
+          def_body_expander: ->(site : Semantics::Site, node : Syntax::Node, owner_ns : Semantics::TypeId, scope : Types::TyId, bindings : Hash(String, Types::TyId)?) do
+            expand_def_body(site, node, owner_ns, scope, bindings)
+          end)
+      end
     end
 
     def self_type(ns : Semantics::TypeId) : Types::TyId

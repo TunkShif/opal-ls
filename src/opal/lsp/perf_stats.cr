@@ -1,25 +1,47 @@
 require "../types/infer"
+require "../base/phase_timer"
 
 module Opal::LSP
   # Lightweight per-method latency tracker and `opal/perfStats` handler.
   #
-  # Always collects bounded duration samples (last `MAX_SAMPLES` per method).
-  # Setting `OPAL_SLOW_MS=<ms>` also logs a warning whenever a request
-  # exceeds that threshold.
+  # Always collects bounded duration samples (last `MAX_SAMPLES` per method),
+  # coarse phase totals (`def_map`, `lower`, `infer`, `other`), and a bounded
+  # ring of slow requests. Setting `OPAL_SLOW_MS=<ms>` also logs a warning
+  # with the phase breakdown whenever a request exceeds that threshold.
   class Server
+    MAX_SLOW_REQUESTS    =    32
+    DEFAULT_SLOW_RING_MS = 100.0
+
+    record SlowRequestEvent,
+      method : String,
+      total_ms : Float64,
+      def_map_ms : Float64,
+      lower_ms : Float64,
+      infer_ms : Float64,
+      other_ms : Float64,
+      timestamp_ms : Int64
+
     private class MethodTiming
       MAX_SAMPLES = 512
 
       getter count = 0_i64
       getter total_ms = 0.0
       getter max_ms = 0.0
+      getter def_map_ms = 0.0
+      getter lower_ms = 0.0
+      getter infer_ms = 0.0
+      getter other_ms = 0.0
       @samples = Array(Float64).new
       @cursor = 0
 
-      def record(ms : Float64) : Nil
+      def record(ms : Float64, def_map_ms : Float64, lower_ms : Float64, infer_ms : Float64, other_ms : Float64) : Nil
         @count += 1
         @total_ms += ms
         @max_ms = ms if ms > @max_ms
+        @def_map_ms += def_map_ms
+        @lower_ms += lower_ms
+        @infer_ms += infer_ms
+        @other_ms += other_ms
         if @samples.size < MAX_SAMPLES
           @samples << ms
         else
@@ -37,6 +59,12 @@ module Opal::LSP
           p95_ms:   percentile(sorted, 95.0).round(2),
           p99_ms:   percentile(sorted, 99.0).round(2),
           max_ms:   @max_ms.round(2),
+          phases:   {
+            def_map_ms: @def_map_ms.round(2),
+            lower_ms:   @lower_ms.round(2),
+            infer_ms:   @infer_ms.round(2),
+            other_ms:   @other_ms.round(2),
+          },
         }
       end
 
@@ -49,13 +77,35 @@ module Opal::LSP
 
     @perf_timings = {} of String => MethodTiming
     @slow_threshold_ms : Float64? = ENV["OPAL_SLOW_MS"]?.try(&.to_f?)
+    property slow_ring_threshold_ms : Float64 = ENV["OPAL_SLOW_MS"]?.try(&.to_f?) || DEFAULT_SLOW_RING_MS
+    @slow_requests = Deque(SlowRequestEvent).new(MAX_SLOW_REQUESTS)
 
-    private def record_request_timing(method : String, elapsed : Time::Span) : Nil
+    private def record_request_timing(method : String, elapsed : Time::Span, phases : PhaseTimer::Phases? = nil) : Nil
       return if method == "opal/memoryStats" || method == "opal/perfStats"
       ms = elapsed.total_milliseconds
-      (@perf_timings[method] ||= MethodTiming.new).record(ms)
+      def_map_ms = phases ? phases.def_map_ms : 0.0
+      lower_ms = phases ? phases.lower_ms : 0.0
+      infer_ms = phases ? phases.infer_ms : 0.0
+      other_ms = Math.max(0.0, ms - def_map_ms - lower_ms - infer_ms)
+
+      (@perf_timings[method] ||= MethodTiming.new).record(ms, def_map_ms, lower_ms, infer_ms, other_ms)
+      if ms >= @slow_ring_threshold_ms
+        @slow_requests.shift if @slow_requests.size >= MAX_SLOW_REQUESTS
+        @slow_requests << SlowRequestEvent.new(
+          method: method,
+          total_ms: ms.round(2),
+          def_map_ms: def_map_ms.round(2),
+          lower_ms: lower_ms.round(2),
+          infer_ms: infer_ms.round(2),
+          other_ms: other_ms.round(2),
+          timestamp_ms: Time.utc.to_unix_ms,
+        )
+      end
       if (thresh = @slow_threshold_ms) && ms >= thresh
-        Log.warn { "slow request #{method}: #{ms.round(1)}ms" }
+        Log.warn do
+          "slow request #{method}: #{ms.round(1)}ms " \
+          "(def_map=#{def_map_ms.round(1)}ms, lower=#{lower_ms.round(1)}ms, infer=#{infer_ms.round(1)}ms, other=#{other_ms.round(1)}ms)"
+        end
       end
     end
 
@@ -68,10 +118,27 @@ module Opal::LSP
         p95_ms: Float64,
         p99_ms: Float64,
         max_ms: Float64,
+        phases: NamedTuple(
+          def_map_ms: Float64,
+          lower_ms: Float64,
+          infer_ms: Float64,
+          other_ms: Float64,
+        ),
       )
       @perf_timings.keys.sort!.each do |m|
         methods[m] = @perf_timings[m].to_stats
       end
+      slow_requests = @slow_requests.map do |ev|
+        {
+          method:       ev.method,
+          total_ms:     ev.total_ms,
+          def_map_ms:   ev.def_map_ms,
+          lower_ms:     ev.lower_ms,
+          infer_ms:     ev.infer_ms,
+          other_ms:     ev.other_ms,
+          timestamp_ms: ev.timestamp_ms,
+        }
+      end.to_a
       index_stats = @indexes.map do |idx|
         s = idx.def_map_stats
         recent = idx.recent_invalidations.map do |ev|
@@ -103,6 +170,7 @@ module Opal::LSP
       end
       result = {
         methods:                  methods,
+        slow_requests:            slow_requests,
         capturing_names_rebuilds: Types::Infer.capturing_names_rebuilds,
         indexes:                  index_stats,
         warmup:                   warmup_perf_stats,
@@ -110,6 +178,7 @@ module Opal::LSP
       }
       if reset
         @perf_timings.clear
+        @slow_requests.clear
         @indexes.each(&.reset_perf_telemetry)
         reset_warmup_perf_telemetry
         reset_typing_perf_telemetry

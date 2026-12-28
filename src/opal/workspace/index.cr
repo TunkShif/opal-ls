@@ -1,5 +1,6 @@
 require "./project"
 require "../base/memory"
+require "../base/phase_timer"
 require "../vfs"
 require "../semantics/def_map"
 require "../semantics/def_map_builder"
@@ -454,6 +455,14 @@ module Opal::Workspace
     end
 
     private def map_of(view : View) : Semantics::DefMap
+      if existing = view.def_map
+        touch_non_project_view(view)
+        return existing
+      end
+      PhaseTimer.measure_def_map { map_of_slow(view) }
+    end
+
+    private def map_of_slow(view : View) : Semantics::DefMap
       enter_gen = @tree_generation
       loop do
         if existing = view.def_map

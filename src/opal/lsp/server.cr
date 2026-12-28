@@ -8,6 +8,7 @@ require "../vfs"
 require "../version"
 require "../workspace/index"
 require "../base/memory"
+require "../base/phase_timer"
 
 module Opal::LSP
   Log = ::Log.for("opal.lsp")
@@ -200,12 +201,18 @@ module Opal::LSP
         start_job(id, method, msg.params)
         return
       end
+      meta = method == "opal/memoryStats" || method == "opal/perfStats"
+      phases = meta ? nil : PhaseTimer::Phases.new
       started = Time.instant
-      result = request(method, msg.params)
+      result = if p = phases
+                 PhaseTimer.track(p) { request(method, msg.params) }
+               else
+                 request(method, msg.params)
+               end
       if result.is_a?(Deferred)
-        spawn(name: "opal-deferred") { finish_deferred(id, method, result, started) }
+        spawn(name: "opal-deferred") { finish_deferred(id, method, result, started, phases || PhaseTimer::Phases.new) }
       else
-        record_request_timing(method, started.elapsed)
+        record_request_timing(method, started.elapsed, phases) unless meta
         @transport.write(JsonRpc.response(id, result))
       end
     rescue ex : ResponseError
@@ -226,9 +233,12 @@ module Opal::LSP
       job.deadline = budget_for(method).try { |b| job.started + b }
       @jobs[id] = job
       spawn(name: "opal-job") do
+        phases = PhaseTimer::Phases.new
         begin
-          result = job.run { request(method, params) }
-          result = result.block.call if result.is_a?(Deferred)
+          result = PhaseTimer.track(phases) do
+            r = job.run { request(method, params) }
+            r.is_a?(Deferred) ? r.block.call : r
+          end
           @transport.write(JsonRpc.response(id, result)) unless job.cancelled? && request_cancelled?(job)
         rescue ex : ResponseError
           @transport.write(JsonRpc.error(id, ex.code, ex.message || ""))
@@ -241,7 +251,7 @@ module Opal::LSP
           # arenas otherwise (`Memory`).
           Opal::Memory.trim if @jobs.empty?
           elapsed = Time.instant - job.started
-          record_request_timing(method, elapsed)
+          record_request_timing(method, elapsed, phases)
           Log.debug { "job #{method} #{id}: #{elapsed.total_milliseconds.round}ms#{job.cancelled? ? " (cancelled)" : ""}" }
         end
       end
@@ -301,9 +311,15 @@ module Opal::LSP
       @jobs[id]?.try(&.cancel(ErrorCode::RequestCancelled, "cancelled"))
     end
 
-    private def finish_deferred(id : RequestId?, method : String, deferred : Deferred, started : Time::Instant = Time.instant) : Nil
-      result = deferred.block.call
-      record_request_timing(method, started.elapsed)
+    private def finish_deferred(
+      id : RequestId?,
+      method : String,
+      deferred : Deferred,
+      started : Time::Instant = Time.instant,
+      phases : PhaseTimer::Phases = PhaseTimer::Phases.new,
+    ) : Nil
+      result = PhaseTimer.track(phases) { deferred.block.call }
+      record_request_timing(method, started.elapsed, phases)
       @transport.write(JsonRpc.response(id, result))
     rescue ex : ResponseError
       @transport.write(JsonRpc.error(id, ex.code, ex.message || ""))

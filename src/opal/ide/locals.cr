@@ -1,5 +1,6 @@
 require "../hir"
 require "../vfs"
+require "../base/phase_timer"
 
 module Opal::IDE
   enum CursorBias
@@ -46,7 +47,7 @@ module Opal::IDE
       if cached = @cache.find { |e| e.node_range == node.range }
         return cached.body
       end
-      body = HIR::LowerBody.lower(node)
+      body = PhaseTimer.measure_lower { HIR::LowerBody.lower(node) }
       @cache << Entry.new(node.range, body)
       body
     end
