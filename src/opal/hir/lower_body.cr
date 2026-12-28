@@ -518,8 +518,9 @@ module Opal::HIR
 
     private def type_node?(n : Syntax::Node) : Bool
       n.kind.constant? || n.kind.generic_instance_type? || n.kind.union_type? || n.kind.nilable_type? ||
-        n.kind.tuple_type? || n.kind.named_tuple_type? || n.kind.proc_type? || n.kind.pointer_type? ||
-        n.kind.class_type? || n.kind.static_array_type? || n.kind.typeof?
+        n.kind.nilable_constant? || n.kind.tuple_type? || n.kind.named_tuple_type? || n.kind.proc_type? ||
+        n.kind.pointer_type? || n.kind.class_type? || n.kind.static_array_type? || n.kind.typeof? ||
+        n.kind.self_node?
     end
 
     # `&.foo` (a block with an implicit receiver) or `&proc` / `&->foo`

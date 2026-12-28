@@ -23,7 +23,7 @@ above it in this table):
 | workspace | `workspace/project.cr`, `require_resolver.cr`, `index.cr`, `compiler_facts.cr` | `crystal env` detection, `CrystalPath`-compatible requires, parallel indexing, session `ExpansionCache`, incremental early cutoff for DSL macro blocks (reads-covered), one DefMap per program view (`Index::View`), residual `CompilerFacts` (`filter_source_defs`, ivar dedup) |
 | hir | `hir/expr.cr`, `body.cr`, `lower_body.cr`, `dump.cr` | def/file body → arena HIR with scopes, bindings, read/write refs; `{% if %}` chains as `MacroIf` with a `Cond` per branch |
 | flow | `flow/builder.cr`, `cfg.cr` | HIR → CFG of evaluation-ordered ops, branches, merges, rescue edges |
-| types | `types/ty.cr`, `type_expr.cr`, `infer.cr`, `call_resolver.cr`, `summaries.cr` | interned `Ty` (nominal scoped `TypeParam` by owner `TypeId` and `forall` `def_scope`), restriction parser, capture-free `TyId`-keyed `Subst`, ancestor-scoped `generic_bindings_for`, dataflow `Infer`, overload resolution, per-call-shape return summaries |
+| types | `types/ty.cr`, `type_expr.cr`, `infer.cr`, `call_resolver.cr`, `summaries.cr` | interned `Ty` (nominal scoped `TypeParam` by owner `TypeId` and `forall` `def_scope`, compile-time integer generic arg `TyKind::Number`), restriction parser (including `T[N]` shorthand and integer constant sizes), capture-free `TyId`-keyed `Subst`, ancestor-scoped `generic_bindings_for`, dataflow `Infer`, overload resolution, per-call-shape return summaries |
 | compiler | `compiler/job.cr`, `output.cr`, `toolchain.cr`, `checker.cr`, `exporter.cr` | `crystal` subprocesses and their output (no LSP types) |
 | ide | `ide/*.cr` | protocol-free features: analysis, locals, typing, completion, type info, tokens, signature help, navigation, references/rename |
 | lsp | `lsp/transport.cr`, `json_rpc.cr`, `server.cr`, `features.cr`, `settings.cr`, `diagnostics.cr`, `formatting.cr`, `expand.cr`, `code_actions.cr`, `job.cr`, `warmup.cr`, `memory_stats.cr`, `perf_stats.cr` | stdio server, one index per workspace root; `features.cr` and the others reopen `Server` |
@@ -510,13 +510,13 @@ big tables via `truncated_value`.
   to the receiver's instance type or the caller's self — the compiler's
   `expansion_scope`) and typing the expansion in the caller's scope — a
   synthetic `def __expand(<live locals>)` whose params carry the call-site
-  flow types. Fails closed on `@def`, `@type.instance_vars`,
-  `@type.class_vars`, `run`/`system`/`env`/`read_file`, and unsupported
-  methods. Needs `with_tree` (the caller's call node is found by range) and
+  flow types. Fails closed on `@def`, `@type.class_vars`,
+  `run`/`system`/`env`/`read_file`, and unsupported methods. Needs
+  `with_tree` (the caller's call node is found by range) and
   `file`; file-level bodies skip type-body calls (`getter`, `record`),
   `Summaries#expansion` cuts recursive expansions to Pending and failures
   answer unknown.
-- **Inline `def`-body macro expansion (`Infer#summary`, #60):** when
+- **Inline `def`-body macro expansion (`Infer#summary`, #60, #81):** when
   summarizing a `method_def` whose body (or `rescue`/`else`/`ensure`)
   contains non-plain inline macro directives (`{% begin %}`, `{{ }}`,
   `{% for %}`, `{% %}`, `{% verbatim %}`, or non-`flag?` `{% if %}`),
@@ -524,12 +524,14 @@ big tables via `truncated_value`.
   (`Macros::Expander#expand_def_body` over `MacroHost` with `@type` bound to
   the instance receiver `c.self_type`, `@def` bound to the `method_def` node,
   `@top_level`, `owner_ns` fallback, `c.match.bindings` +
-  `free_var_bindings`, and compiler-injected `Tuple`/`NamedTuple` `T` as
+  `free_var_bindings`, `@type.instance_vars` returning `Macros::MetaVarV`
+  over ancestor-first deduplicated `ItemKind::InstanceVar`s, numeric generic
+  args as `Macros::NumV`, and compiler-injected `Tuple`/`NamedTuple` `T` as
   `TupV`/`NTupV`), parses and lowers the expanded def with bounded per-body
-  step/output caps (`20_000` steps / `64 KiB`), and caches results in
-  `@def_body_expansions` and `Summaries#get`. Failures (e.g.
-  `@type.instance_vars`, `run`, budget caps) fall back cleanly to the
-  unexpanded body.
+  step/output caps (`20_000` steps / `64 KiB`) and a re-entrancy guard, and
+  caches results in `@def_body_expansions` and `Summaries#get`. Failures
+  (e.g. `@type.class_vars`, unknown `ivar.type`, `run`, budget caps) fall
+  back cleanly to the unexpanded body.
 - `Infer#method_groups_all`, metaclass receiver: after the `self.`
   defs and the `extend`ed modules, `macro_sites` adds the macro items
   of the receiver's instance ancestors (and `Object`'s for a module),
@@ -643,11 +645,12 @@ the archived [roadmap](../archive/roadmap.md)):
   branch with `{{ }}`, `{% for %}` or `{% %}` inside, `{% for %}`,
   `{% begin %}` and `{{ }}` stay `Missing`, and so do `macro` def bodies).
   At call sites, `Infer#summary` lazily expands inline macro templates inside
-  summarized `def` bodies (`@type`, `@def`, generic/forall params,
-  `Tuple`/`NamedTuple` `T`), failing closed on `@type.instance_vars`,
-  `@type.class_vars`, external builtins (`run`/`env`/`read_file`), or budget
-  caps. (At declaration level, `{% for %}`, `{% begin %}`, `{% if %}`, and
-  `{{ }}` expand in `DefMapBuilder`.) With a non-`flag?` condition during
+  summarized `def` bodies (`@type`, `@def`, `@type.instance_vars`,
+  generic/forall params, `Tuple`/`NamedTuple` `T`), failing closed on
+  `@type.class_vars`, unknown `ivar.type`, external builtins
+  (`run`/`env`/`read_file`), or budget caps. (At declaration level,
+  `{% for %}`, `{% begin %}`, `{% if %}`, and `{{ }}` expand in
+  `DefMapBuilder`, where `@type.instance_vars` remains fail-closed.) With a non-`flag?` condition during
   direct body analysis, no branch flows into what follows; a local assigned
   only in an inactive branch is one binding with the others, so a read after
   the `{% end %}` is a local with no type (the compiler sees a call).

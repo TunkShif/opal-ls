@@ -108,9 +108,39 @@ module Opal::Macros
         if v = recv.ref.call(name, args, named, block, self)
           return v
         end
+      when MetaVarV
+        return interpret_meta_var(recv, name, args, named, block, node)
       end
 
       fail!("unsupported method #{recv.class_desc}##{name}", node)
+    end
+
+    private def interpret_meta_var(recv : MetaVarV, name : String, args : Array(Value), named : Array(NamedV), block : CallBlock?, node : Syntax::Node?) : Value
+      case name
+      when "name"
+        no_args!(name, args, node)
+        return MacroIdV.new(recv.ref.name)
+      when "type", "default_value", "has_default_value?"
+        no_args!(name, args, node)
+        if v = recv.ref.call(name, args, named, block, self)
+          return v
+        end
+      when "annotation"
+        fail!("wrong number of arguments for 'annotation' (given #{args.size}, expected 1)", node) unless args.size == 1
+        fail!("argument to annotation must be a TypeNode, not #{args[0].class_desc}", node) unless args[0].is_a?(TypeNodeV)
+        if v = recv.ref.call(name, args, named, block, self)
+          return v
+        end
+      when "annotations"
+        fail!("wrong number of arguments for 'annotations' (given #{args.size}, expected 0..1)", node) if args.size > 1
+        if args.size == 1 && !args[0].is_a?(TypeNodeV)
+          fail!("argument to annotations must be a TypeNode, not #{args[0].class_desc}", node)
+        end
+        if v = recv.ref.call(name, args, named, block, self)
+          return v
+        end
+      end
+      fail!("unsupported method MetaVar##{name}", node)
     end
 
     # Positional and named members of an `annotation` node's

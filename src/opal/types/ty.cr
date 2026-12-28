@@ -21,6 +21,8 @@ module Opal::Types
     # `Void` (built into the compiler; only meaningful in C bindings and
     # `Pointer(Void)`).
     Void
+    # Compile-time integer generic argument (e.g. `4` in `StaticArray(Int32, 4)`).
+    Number
   end
 
   # Shared empty arrays for immutable `Ty` fields so bare types avoid heap
@@ -40,8 +42,10 @@ module Opal::Types
     # Method-level `forall` scope (`site.item.object_id`); 0 for type-level
     # params (identified by `def_id`) and non-TypeParam types.
     getter def_scope : UInt64
+    # Integer value for `TyKind::Number`; 0 for all other kinds.
+    getter number : Int64
 
-    def initialize(@kind, @def_id = nil, @args = EMPTY_ARGS, @names = EMPTY_NAMES, @param = nil, @def_scope = 0_u64)
+    def initialize(@kind, @def_id = nil, @args = EMPTY_ARGS, @names = EMPTY_NAMES, @param = nil, @def_scope = 0_u64, @number = 0_i64)
     end
   end
 
@@ -121,6 +125,10 @@ module Opal::Types
 
     def metaclass(instance : TyId) : TyId
       intern(Ty.new(TyKind::Metaclass, args: [instance]))
+    end
+
+    def number(value : Int64) : TyId
+      intern(Ty.new(TyKind::Number, number: value))
     end
 
     def type_param(name : String, owner : Semantics::TypeId? = nil, def_scope : UInt64 = 0_u64) : TyId
@@ -580,6 +588,7 @@ module Opal::Types
       in .void?       then io << "Void"
       in .pending?    then io << '?'
       in .type_param? then io << t.param
+      in .number?     then io << t.number
       in .named?
         io << @def_map[t.def_id.not_nil!].full_name
         unless t.args.empty?

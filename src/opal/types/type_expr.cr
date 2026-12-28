@@ -140,8 +140,8 @@ module Opal::Types
           ty = @table.named?("Pointer", [ty]) || @table.unknown
         elsif peek == '['
           @pos += 1
-          skip_until(']')
-          ty = @table.named?("StaticArray", [ty]) || @table.unknown
+          size_ty = parse_bracket_size
+          ty = @table.named?("StaticArray", [ty, size_ty]) || @table.unknown
         elsif peek_str(".class")
           @pos += 6
           ty = @table.metaclass(ty)
@@ -299,7 +299,7 @@ module Opal::Types
           else
             loop do
               skip_ws
-              args << (number_ahead? ? skip_number : parse_union)
+              args << parse_generic_arg
               skip_ws
               break unless accept(',')
             end
@@ -369,29 +369,355 @@ module Opal::Types
       map[cur].kind.alias? ? cur : nil
     end
 
-    # Numeric generic args (`StaticArray(UInt8, 4)`) are kept as Unknown.
-    private def number_ahead? : Bool
-      !!peek.try(&.ascii_number?)
+    # Generic argument inside `Foo(...)`: integer literals (`4`, `0x10`,
+    # `1_000`, `-1`), integer constants (`SIZE`, `M::LEN`), or a type union.
+    private def parse_generic_arg : TyId
+      skip_ws
+      return parse_number if number_ahead?
+      arg_start = @pos
+      ty = parse_union
+      slice = @text[arg_start...@pos].strip
+      if !slice.empty? && !@type_params.has_key?(slice) && const_path?(slice)
+        if @table.unknown?(ty) || @table.def_map.shadowing_constant_owner(slice, @ns, file: @file)
+          if n = resolve_int_const(slice, @ns, @file)
+            return @table.number(n)
+          end
+        end
+      end
+      ty
     end
 
-    private def skip_number : TyId
-      while peek.try(&.ascii_number?) || peek == '_'
-        @pos += 1
+    # Size argument inside `T[N]` shorthand (after `[` has been consumed).
+    # Consumes through the matching `]` and resolves type params, integer
+    # literals, or integer constants (falling back to Unknown on complex
+    # expressions so `StaticArray(T, ?)` is preserved).
+    private def parse_bracket_size : TyId
+      start = @pos
+      depth = 0
+      close_pos = @text.size
+      while c = peek
+        if c == '(' || c == '[' || c == '{'
+          depth += 1
+          @pos += 1
+        elsif c == ']' && depth == 0
+          close_pos = @pos
+          @pos += 1
+          break
+        elsif c == ')' || c == ']' || c == '}'
+          depth -= 1 if depth > 0
+          @pos += 1
+        else
+          @pos += 1
+        end
+      end
+      slice = @text[start...close_pos].strip
+      return @table.unknown if slice.empty?
+      if !slice.includes?("::") && (tp = @type_params[slice]?)
+        return tp
+      end
+      if n = eval_int_expr(slice, @ns, @file, 0)
+        return @table.number(n)
       end
       @table.unknown
     end
 
-    private def skip_until(close : Char) : Nil
-      depth = 0
-      while c = peek
-        @pos += 1
-        if c == '('
-          depth += 1
-        elsif c == close && depth == 0
-          return
-        elsif c == ')'
-          depth -= 1
+    private def number_ahead? : Bool
+      c = peek || return false
+      c.ascii_number? || (c == '-' && !!@text[@pos + 1]?.try(&.ascii_number?))
+    end
+
+    private def parse_number : TyId
+      start = @pos
+      @pos += 1 if peek == '-'
+      if peek == '0' && @text[@pos + 1]?.in?('x', 'X', 'b', 'B', 'o', 'O')
+        @pos += 2
+        while (c = peek) && (c.ascii_alphanumeric? || c == '_')
+          @pos += 1
         end
+      else
+        while (c = peek) && (c.ascii_alphanumeric? || c == '_')
+          @pos += 1
+        end
+      end
+      n = TypeExprParser.parse_int_literal(@text[start...@pos])
+      n ? @table.number(n) : @table.unknown
+    end
+
+    private def const_path?(text : String) : Bool
+      i = text.starts_with?("::") ? 2 : 0
+      return false if i >= text.size
+      loop do
+        c = text[i]? || return false
+        return false unless c.ascii_uppercase?
+        i += 1
+        while (ch = text[i]?) && (ch.alphanumeric? || ch == '_')
+          i += 1
+        end
+        break if i == text.size
+        return false unless text[i, 2]? == "::"
+        i += 2
+      end
+      true
+    end
+
+    private def resolve_int_const(path : String, ns : Semantics::TypeId, file : FileId?, depth : Int32 = 0) : Int64?
+      return nil if depth > 8
+      map = @table.def_map
+      owner_path, sep, name = path.rpartition("::")
+      owners = if sep.empty?
+                 chain = [] of Semantics::TypeId
+                 cur = ns.as(Semantics::TypeId?)
+                 while c = cur
+                   chain << c
+                   cur = map[c].namespace
+                 end
+                 chain
+               elsif owner_path.empty?
+                 [Semantics::DefMap::PROGRAM]
+               else
+                 [map.lookup_path(owner_path, ns, file: file)].compact
+               end
+      owners.each do |o|
+        const_file = sep.empty? && o == Semantics::DefMap::PROGRAM ? file : nil
+        if found = map.lookup_constant_site(o, name, file: const_file, include_private: sep.empty?)
+          decl_owner, site = found
+          val = site.item.detail || return nil
+          return eval_int_expr(val, decl_owner, site.file, depth + 1)
+        end
+      end
+      nil
+    end
+
+    # Parses an integer literal with optional leading `-`/`+`, radix prefix
+    # (`0x`/`0b`/`0o`), `_` separators, and Crystal integer type suffix.
+    def self.parse_int_literal(raw : String) : Int64?
+      s = raw.strip
+      return nil if s.empty?
+      neg = false
+      if s.starts_with?('-')
+        neg = true
+        s = s[1..]
+      elsif s.starts_with?('+')
+        s = s[1..]
+      end
+      return nil if s.empty?
+      # Strip optional Crystal integer suffix (`_i32`, `i32`, `_u8`, etc.).
+      if m = s.match(/(?:_?[iu](?:8|16|32|64|128))\z/)
+        s = s[0, m.begin]
+      end
+      return nil if s.empty?
+      base = 10
+      if s.starts_with?("0x") || s.starts_with?("0X")
+        base = 16
+        s = s[2..]
+      elsif s.starts_with?("0b") || s.starts_with?("0B")
+        base = 2
+        s = s[2..]
+      elsif s.starts_with?("0o") || s.starts_with?("0O")
+        base = 8
+        s = s[2..]
+      end
+      s = s.delete('_')
+      return nil if s.empty?
+      val = s.to_i64?(base) || return nil
+      neg ? (val == Int64::MIN ? nil : -val) : val
+    end
+
+    # Evaluates simple compile-time integer constant expressions (`4`, `SIZE`,
+    # `A * 2`, `1 << 8`, `(A + B) // 2`), mirroring Crystal's `MathInterpreter`.
+    private def eval_int_expr(text : String, ns : Semantics::TypeId, file : FileId?, depth : Int32) : Int64?
+      return nil if depth > 8
+      trimmed = text.strip
+      return nil if trimmed.empty?
+      if n = TypeExprParser.parse_int_literal(trimmed)
+        return n
+      end
+      if const_path?(trimmed)
+        return resolve_int_const(trimmed, ns, file, depth)
+      end
+      IntExprEval.new(trimmed, self, ns, file, depth).eval
+    end
+
+    protected def eval_const_path_for_int(path : String, ns : Semantics::TypeId, file : FileId?, depth : Int32) : Int64?
+      resolve_int_const(path, ns, file, depth)
+    end
+
+    private class IntExprEval
+      @pos = 0
+      @failed = false
+
+      def initialize(@text : String, @owner : TypeExprParser, @ns : Semantics::TypeId, @file : FileId?, @depth : Int32)
+      end
+
+      def eval : Int64?
+        val = parse_bit_or
+        skip_ws
+        return nil if @failed || @pos != @text.size
+        val
+      rescue OverflowError | DivisionByZeroError | ArgumentError
+        nil
+      end
+
+      private def parse_bit_or : Int64
+        v = parse_bit_and
+        while !@failed
+          skip_ws
+          if accept_single('|')
+            v |= parse_bit_and
+          elsif accept_single('^')
+            v ^= parse_bit_and
+          else
+            break
+          end
+        end
+        v
+      end
+
+      private def parse_bit_and : Int64
+        v = parse_shift
+        while !@failed
+          skip_ws
+          if accept_single('&')
+            v &= parse_shift
+          else
+            break
+          end
+        end
+        v
+      end
+
+      private def parse_shift : Int64
+        v = parse_add
+        while !@failed
+          skip_ws
+          if accept_str("<<")
+            r = parse_add
+            return fail_val if r < 0 || r >= 64
+            v = v << r
+          elsif accept_str(">>")
+            r = parse_add
+            return fail_val if r < 0 || r >= 64
+            v = v >> r
+          else
+            break
+          end
+        end
+        v
+      end
+
+      private def parse_add : Int64
+        v = parse_mul
+        while !@failed
+          skip_ws
+          if accept_single('+')
+            v = v + parse_mul
+          elsif accept_single('-')
+            v = v - parse_mul
+          else
+            break
+          end
+        end
+        v
+      end
+
+      private def parse_mul : Int64
+        v = parse_unary
+        while !@failed
+          skip_ws
+          if accept_str("**")
+            r = parse_unary
+            return fail_val if r < 0 || r > 62
+            v = v ** r
+          elsif accept_single('*')
+            v = v * parse_unary
+          elsif accept_str("//")
+            r = parse_unary
+            return fail_val if r == 0
+            v = v // r
+          elsif accept_single('%')
+            r = parse_unary
+            return fail_val if r == 0
+            v = v % r
+          else
+            break
+          end
+        end
+        v
+      end
+
+      private def parse_unary : Int64
+        skip_ws
+        if accept_single('+')
+          parse_unary
+        elsif accept_single('-')
+          -parse_unary
+        elsif accept_single('~')
+          ~parse_unary
+        else
+          parse_atom
+        end
+      end
+
+      private def parse_atom : Int64
+        skip_ws
+        c = @text[@pos]? || return fail_val
+        if c == '('
+          @pos += 1
+          v = parse_bit_or
+          skip_ws
+          return fail_val unless @text[@pos]? == ')'
+          @pos += 1
+          return v
+        end
+        if c.ascii_number?
+          start = @pos
+          if c == '0' && @text[@pos + 1]?.in?('x', 'X', 'b', 'B', 'o', 'O')
+            @pos += 2
+          end
+          while (ch = @text[@pos]?) && (ch.ascii_alphanumeric? || ch == '_')
+            @pos += 1
+          end
+          return TypeExprParser.parse_int_literal(@text[start...@pos]) || fail_val
+        end
+        if c.ascii_uppercase? || (c == ':' && @text[@pos + 1]? == ':')
+          start = @pos
+          @pos += 2 if @text[@pos, 2]? == "::"
+          loop do
+            ch = @text[@pos]? || return fail_val
+            return fail_val unless ch.ascii_uppercase?
+            @pos += 1
+            while (k = @text[@pos]?) && (k.alphanumeric? || k == '_')
+              @pos += 1
+            end
+            break unless @text[@pos, 2]? == "::"
+            @pos += 2
+          end
+          return @owner.eval_const_path_for_int(@text[start...@pos], @ns, @file, @depth) || fail_val
+        end
+        fail_val
+      end
+
+      private def fail_val : Int64
+        @failed = true
+        0_i64
+      end
+
+      private def skip_ws : Nil
+        while (c = @text[@pos]?) && c.whitespace?
+          @pos += 1
+        end
+      end
+
+      private def accept_str(s : String) : Bool
+        return false unless @text[@pos, s.size]? == s
+        @pos += s.size
+        true
+      end
+
+      private def accept_single(c : Char) : Bool
+        return false unless @text[@pos]? == c && @text[@pos + 1]? != c
+        @pos += 1
+        true
       end
     end
 

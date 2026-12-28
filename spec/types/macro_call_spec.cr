@@ -349,7 +349,7 @@ describe "Types::Infer macro expansion — TypeNode and paths (stage 3)" do
         v
       end
       CR
-    local_type(infer_expanding(src, 1), "v").should eq "StaticArray(Int32, ?)"
+    local_type(infer_expanding(src, 1), "v").should eq "StaticArray(Int32, 2)"
   end
 
   it "expands a Di-shaped [] via type.is_a?(Generic) and name.resolve" do
@@ -511,23 +511,32 @@ describe "Types::Infer macro expansion — TypeNode and paths (stage 3)" do
   it "fails closed on unsupported TypeNode members" do
     src = <<-CR
       class Foo
-        macro ivs
-          {{@type.instance_vars.size}}
+        macro cvs
+          {{@type.class_vars.size}}
         end
       end
       def foo
-        v = Foo.ivs
+        v = Foo.cvs
         v
       end
       CR
     local_type(infer_expanding(src, 0), "v").should eq "?"
   end
 
-  it "type_vars fails on a numeric generic arg" do
+  it "exposes numeric generic args as NumberLiteral in type_vars and macro resolution" do
     src = <<-CR
       struct StaticArray(T, N)
         macro tv
-          {{@type.type_vars.size}}
+          {% if @type.type_vars.size == 2 &&
+                @type.type_vars[0] == Int32 &&
+                @type.type_vars[1].class_name == "NumberLiteral" &&
+                @type.type_vars[1] == 2 &&
+                @type.type_vars[1] + 3 == 5 &&
+                N == 2 && N.class_name == "NumberLiteral" %}
+            "ok"
+          {% else %}
+            0
+          {% end %}
         end
       end
       class Slice(T)
@@ -541,7 +550,7 @@ describe "Types::Infer macro expansion — TypeNode and paths (stage 3)" do
       end
       CR
     r = infer_expanding(src, 0)
-    local_type(r, "a").should eq "?"
+    local_type(r, "a").should eq "String"
     local_type(r, "b").should eq "Int32"
   end
 
@@ -1115,5 +1124,244 @@ describe "IDE::MacroTypeRef declaration-time constant accumulation" do
     body, res = typing.infer_at(caller, bodies, caller.text.index!("v = read_cfg").not_nil!.to_u32).not_nil!
     v_binding = body.bindings.find(&.name.== "v").not_nil!
     typing.table.to_s(res.binding_type(v_binding.id)).should eq "String"
+  end
+
+  # Regression coverage for #81: MetaVar reflection and TypeNode#instance_vars.
+  it "reflects ancestor-first instance_vars, MetaVar metadata, generics, defaults, and annotations" do
+    vfs = Opal::VFS.new
+    pre = vfs.open("file:///prelude.cr", PRELUDE, 1_i64)
+    app = vfs.open("file:///proj/app.cr", <<-CR, 1_i64)
+      annotation Field; end
+
+      module ModA
+        @m_a : Int32 = 1
+      end
+
+      module ModB(U)
+        @m_b : U?
+      end
+
+      class Parent(P)
+        include ModA
+        @p : P
+
+        def initialize(@p : P)
+        end
+      end
+
+      class Child(C) < Parent(Array(C))
+        include ModB(C)
+
+        @[Field("x")]
+        @x : Int32 = 42
+
+        @[Field("y")]
+        getter y : String = "abc"
+
+        @z = 99
+
+        def initialize(@p : Array(C), @w : Bool = true)
+        end
+
+        def check_meta
+          {% begin %}
+            {% ivs = @type.instance_vars %}
+            {% names = ivs.map(&.name.stringify) %}
+            {% types = ivs.map(&.type.stringify) %}
+            {% defs = ivs.map(&.has_default_value?) %}
+            {% vals = ivs.map(&.default_value) %}
+            {% x_iv = ivs[3] %}
+            {% y_iv = ivs[4] %}
+            {% if names == ["m_a", "p", "m_b", "x", "y", "z", "w"] &&
+                  ivs[0].class_name == "MetaVar" &&
+                  ivs[0].is_a?(MetaVar) &&
+                  ivs[0].is_a?(ASTNode) &&
+                  ivs[0].id == "m_a" &&
+                  ivs[0].stringify == "m_a" &&
+                  ivs[0] == ivs[0] &&
+                  ivs[0] != ivs[1] &&
+                  types == ["Int32", "Array(Float64)", "Float64?", "Int32", "String", "Int32", "Bool"] &&
+                  defs == [true, false, false, true, true, true, false] &&
+                  vals[0] == 1 && vals[1].nil? && vals[3] == 42 && vals[4] == "abc" && vals[5] == 99 && vals[6].nil? &&
+                  x_iv.annotation(Field)[0] == "x" &&
+                  y_iv.annotation(Field)[0] == "y" &&
+                  x_iv.annotations.size == 1 &&
+                  x_iv.annotations(Field).size == 1 &&
+                  ivs[0].annotation(Field).nil? &&
+                  ivs[0].annotations.empty? %}
+              "meta_ok"
+            {% else %}
+              0
+            {% end %}
+          {% end %}
+        end
+      end
+
+      enum Mode
+        Fast
+
+        def check_empty
+          {% if @type.instance_vars.empty? && Int32.instance_vars.empty? &&
+                @type.class.instance_vars.empty? && Union(Int32, String).instance_vars.empty? &&
+                Tuple(Int32, String).instance_vars.empty? %}
+            "empty_ok"
+          {% else %}
+            0
+          {% end %}
+        end
+      end
+
+      class UntypedIvar
+        @bad : UnknownType
+
+        def names_only
+          {% if @type.instance_vars.map(&.name.stringify) == ["bad"] %}
+            "names_ok"
+          {% else %}
+            0
+          {% end %}
+        end
+
+        def touches_type
+          {{ @type.instance_vars.first.type.stringify }}
+        end
+      end
+
+      class SelfRecursiveIvar
+        @x = recursive_macro
+
+        def recursive_macro
+          {% if @type.instance_vars.map(&.type).size == 1 %}
+            "bad"
+          {% else %}
+            1
+          {% end %}
+        end
+      end
+
+      def exercise
+        c = Child(Float64).new([1.0])
+        m = c.check_meta
+        e = Mode::Fast.check_empty
+        u = UntypedIvar.new
+        un = u.names_only
+        ut = u.touches_type
+        sr = SelfRecursiveIvar.new.recursive_macro
+        {m, e, un, ut, sr}
+      end
+      CR
+    map = Semantics::DefMap.new
+    map.add_file(pre.id, Items::Lower.lower(pre.tree))
+    map.add_file(app.id, Items::Lower.lower(app.tree))
+    typing = IDE::Typing.new(map, vfs)
+    bodies = IDE::Bodies.new(app)
+    body, res = typing.infer_at(app, bodies, app.text.index!("m = c.check_meta").not_nil!.to_u32).not_nil!
+    lookup = ->(name : String) {
+      b = body.bindings.find(&.name.== name).not_nil!
+      typing.table.to_s(res.binding_type(b.id))
+    }
+    lookup.call("m").should eq "String"
+    lookup.call("e").should eq "String"
+    lookup.call("un").should eq "String"
+    lookup.call("ut").should eq "?"
+    lookup.call("sr").should eq "?"
+  end
+
+  it "expands def_clone-shaped def bodies across classes, structs, generics, and non-primitive ivars" do
+    vfs = Opal::VFS.new
+    pre = vfs.open("file:///prelude.cr", PRELUDE + "\n" + <<-CR, 1_i64)
+      class Reference
+        private def exec_recursive_clone(&)
+          yield
+          Pointer(Void).new(0_u64).as(self)
+        end
+      end
+
+      class Object
+        macro def_clone
+          def clone
+            \\{% if @type < ::Reference && !@type.instance_vars.map(&.type).all? { |t| t == ::Bool || t == ::Char || t == ::Symbol || t == ::String || t < ::Number } %}
+              exec_recursive_clone do
+                clone = \\{{@type}}.allocate
+                clone
+              end
+            \\{% else %}
+              clone = \\{{@type}}.allocate
+              clone
+            \\{% end %}
+          end
+        end
+      end
+      CR
+    app = vfs.open("file:///proj/app.cr", <<-CR, 1_i64)
+      class PrimitiveTarget
+        property host : String
+        property port : Int32
+
+        def initialize(@host : String, @port : Int32)
+        end
+
+        def_clone
+      end
+
+      class NestedTarget
+        property items : Array(String)
+
+        def initialize(@items : Array(String))
+        end
+
+        def_clone
+      end
+
+      struct ValueTarget
+        property tag : String
+
+        def initialize(@tag : String)
+        end
+
+        def_clone
+      end
+
+      class GenericTarget(T)
+        property val : T
+
+        def initialize(@val : T)
+        end
+
+        def_clone
+      end
+
+      def exercise
+        p_clone = PrimitiveTarget.new("127.0.0.1", 8080).clone
+        n_clone = NestedTarget.new(["a"]).clone
+        v_clone = ValueTarget.new("ok").clone
+        g_prim = GenericTarget(Int32).new(1).clone
+        g_arr = GenericTarget(Array(String)).new(["x"]).clone
+        {p_clone, n_clone, v_clone, g_prim, g_arr}
+      end
+      CR
+    trees = {pre.id => Items::Lower.lower(pre.tree), app.id => Items::Lower.lower(app.tree)}
+    paths = {pre.id => "/prelude.cr", app.id => "/proj/app.cr"}
+    texts = {pre.id => pre.text, app.id => app.text}
+    builder = Semantics::DefMapBuilder.new(
+      flags: Set(String).new,
+      file_tree: ->(fid : FileId) { trees[fid]?.as(Items::ItemTree?) },
+      file_path: ->(fid : FileId) { paths[fid]?.as(String?) },
+      file_text: ->(fid : FileId) { texts[fid]?.as(String?) },
+      resolve_require: ->(_from : String, _req : String) { [] of FileId },
+    )
+    map = builder.build([pre.id, app.id])
+    typing = IDE::Typing.new(map, vfs)
+    bodies = IDE::Bodies.new(app)
+    body, res = typing.infer_at(app, bodies, app.text.index!("p_clone =").not_nil!.to_u32).not_nil!
+    lookup = ->(name : String) {
+      b = body.bindings.find(&.name.== name).not_nil!
+      typing.table.to_s(res.binding_type(b.id))
+    }
+    lookup.call("p_clone").should eq "PrimitiveTarget"
+    lookup.call("n_clone").should eq "NestedTarget"
+    lookup.call("v_clone").should eq "ValueTarget"
+    lookup.call("g_prim").should eq "GenericTarget(Int32)"
+    lookup.call("g_arr").should eq "GenericTarget(Array(String))"
   end
 end

@@ -171,7 +171,19 @@ changing it. Grammar quirks are in
   `return_type_of`: once `NamedTuple#fetch` expands its `{% for key in T %}`
   loop, summarizing `NamedTuple#[]` first creates a `Pending` cycle through
   `fetch` whose only non-pending branch is `raise KeyError` (`NoReturn`),
-  bypassing the post-summary `partially_unknown?` contract fallback.
+  bypassing the post-summary `partially_unknown?` contract fallback. Guard
+  `Typing#expand_def_body` against re-entrancy (`@expanding_def_bodies`)
+  because `@type.instance_vars` calls `Infer.ivar_type`, which can evaluate an
+  ivar initializer referencing the same def.
+- **Numeric generic args & `self` in type position (#81).** `TyKind::Number`
+  carries compile-time integer generic arguments (`StaticArray(Int32, 4)` and
+  `T[N]` shorthand); only generic argument positions resolve integer constants
+  to `TyKind::Number` (never top-level type lookups), and `Infer#const_type`
+  types a bound `TyKind::Number` param (`N.times`, `def size; N; end`) as
+  `Int32` rather than `metaclass(N)`. In type position (`Infer#parse_type`),
+  `self` always means the instance type (`self_for(@ctx.self_type)`), even
+  inside `def self.new`, and `HIR::LowerBody#type_node?` must include
+  `self_node?` so `x.as(self)` / `x.is_a?(self)` preserve `type_text`.
 
 ## Editors and LSP tests
 

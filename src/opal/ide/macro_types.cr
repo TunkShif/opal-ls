@@ -5,11 +5,9 @@
 # Deviations from the compiler, accepted for T1: reflection sees the
 # whole program, not what was declared so far; constants read
 # declaration-time accumulated values (and any expression-macro
-# mutations stay local to one expansion); `instance_vars`,
-# `class_vars` and `@def` stay unsupported; `type_vars` fails on numeric
-# generic args (`StaticArray(T, N)`'s `N`), which TypeTable keeps as
-# Unknown; `<`/`<=`/`>`/`>=` fail on non-named types (unions, tuples,
-# type params) instead of the compiler's implements?.
+# mutations stay local to one expansion); `class_vars` stays
+# unsupported; `<`/`<=`/`>`/`>=` fail on non-named types (type params)
+# instead of the compiler's implements?.
 require "../semantics/decl_host"
 
 module Opal
@@ -21,15 +19,17 @@ module Opal
     class MacroTypeRef < Macros::TypeRef
       alias V = Macros::Value
       alias TId = Types::TyId
+      alias IvarTyper = (Semantics::TypeId, String) -> Types::TyId
 
       protected getter ty : TId
 
-      # *node_loader* loads the CST node for a site (defs, constants):
+      # *node_loader* loads the CST node for a site (defs, constants, ivars):
       # `Typing#def_node` in the server, a test loader in specs.
       def initialize(@table : Types::TypeTable, @def_map : Semantics::DefMap,
                      @node_loader : Semantics::Site -> Syntax::Node?, ty : TId,
                      *,
-                     @file_path : FileId -> String? = ->(_f : FileId) { nil.as(String?) })
+                     @file_path : FileId -> String? = ->(_f : FileId) { nil.as(String?) },
+                     @ivar_typer : IvarTyper? = nil)
         @ty = MacroTypeRef.normalize(@table, @def_map, ty)
       end
 
@@ -72,6 +72,8 @@ module Opal
           compare_subtype(other, method)
         when "type_vars"
           type_vars
+        when "instance_vars"
+          instance_vars
         when "instance"
           tv = @table[@ty]
           tref(tv.kind.metaclass? ? tv.args[0] : @ty)
@@ -123,7 +125,7 @@ module Opal
           if site = @def_map.direct_constant_site(id, name)
             committed = @def_map.constant_values[{id, name}]?
             val_node = committed ? nil : @node_loader.call(site).try { |n| MacroTypeRef.constant_value_node(n) }
-            val = MacroTypeRef.stage_constant(id, name, site, committed, val_node, @table, @def_map, @node_loader, staged, file_path: @file_path)
+            val = MacroTypeRef.stage_constant(id, name, site, committed, val_node, @table, @def_map, @node_loader, staged, file_path: @file_path, ivar_typer: @ivar_typer)
             case val
             when Macros::Value then val
             when Syntax::Node  then interp.convert(val)
@@ -170,19 +172,20 @@ module Opal
                        bindings : Hash(String, TId)? = nil,
                        staged : Hash({Semantics::TypeId, String}, Macros::Value)? = nil,
                        file_path : FileId -> String? = ->(_f : FileId) { nil.as(String?) },
-                       file : FileId? = nil) : Macros::TypeRef | Macros::Value | Syntax::Node | Nil
+                       file : FileId? = nil,
+                       ivar_typer : IvarTyper? = nil) : Macros::TypeRef | Macros::Value | Syntax::Node | Nil
         if text == "T"
           st = table[scope_t]
           owner_name = owner_ns.try { |ns| def_map[ns].full_name }
           if st.kind.tuple? && (owner_name.nil? || owner_name == "Tuple")
             return nil if st.args.any? { |a| deep_unknown?(table, a) }
             return Macros::TupV.new(
-              st.args.map { |a| Macros::TypeNodeV.new(new(table, def_map, node_loader, a, file_path: file_path)).as(Macros::Value) }
+              st.args.map { |a| Macros::TypeNodeV.new(new(table, def_map, node_loader, a, file_path: file_path, ivar_typer: ivar_typer)).as(Macros::Value) }
             )
           elsif st.kind.named_tuple? && (owner_name.nil? || owner_name == "NamedTuple")
             return nil if st.args.any? { |a| deep_unknown?(table, a) }
             return Macros::NTupV.new(
-              st.names.zip(st.args).map { |n, a| Macros::NamedV.new(n, Macros::TypeNodeV.new(new(table, def_map, node_loader, a, file_path: file_path))) }
+              st.names.zip(st.args).map { |n, a| Macros::NamedV.new(n, Macros::TypeNodeV.new(new(table, def_map, node_loader, a, file_path: file_path, ivar_typer: ivar_typer))) }
             )
           end
         end
@@ -190,14 +193,14 @@ module Opal
         if bindings && !bindings.empty?
           if bound_ty = bindings[text]?
             return nil if deep_unknown?(table, bound_ty)
-            return new(table, def_map, node_loader, bound_ty, file_path: file_path)
+            return number_or_ref(table, def_map, node_loader, bound_ty, file_path: file_path, ivar_typer: ivar_typer)
           end
           if idx = text.index("::")
             head = text[0, idx]
             tail = text[idx + 2..]
             if !head.empty? && !tail.empty? && (bound_ty = bindings[head]?)
-              return nil if deep_unknown?(table, bound_ty)
-              return resolve(table, def_map, node_loader, tail, bound_ty, staged: staged, file_path: file_path)
+              return nil if deep_unknown?(table, bound_ty) || table[bound_ty].kind.number?
+              return resolve(table, def_map, node_loader, tail, bound_ty, staged: staged, file_path: file_path, ivar_typer: ivar_typer)
             end
           end
         end
@@ -207,14 +210,16 @@ module Opal
         params.each_with_index do |p, i|
           next unless p == text
           arg = table[scope_t].args[i]?
-          return new(table, def_map, node_loader, arg || table.type_param(p, scope_def == Semantics::DefMap::PROGRAM ? nil : scope_def), file_path: file_path)
+          resolved_ty = arg || table.type_param(p, scope_def == Semantics::DefMap::PROGRAM ? nil : scope_def)
+          return nil if deep_unknown?(table, resolved_ty)
+          return number_or_ref(table, def_map, node_loader, resolved_ty, file_path: file_path, ivar_typer: ivar_typer)
         end
 
-        if res = resolve_in_ns(table, def_map, node_loader, text, scope_def, params, bindings, staged, file_path, file)
+        if res = resolve_in_ns(table, def_map, node_loader, text, scope_def, params, bindings, staged, file_path, file, ivar_typer)
           return res
         end
         if owner_ns && owner_ns != scope_def
-          return resolve_in_ns(table, def_map, node_loader, text, owner_ns, params, bindings, staged, file_path, file)
+          return resolve_in_ns(table, def_map, node_loader, text, owner_ns, params, bindings, staged, file_path, file, ivar_typer)
         end
         nil
       end
@@ -230,9 +235,10 @@ module Opal
         staged : Hash({Semantics::TypeId, String}, Macros::Value)?,
         file_path : FileId -> String?,
         file : FileId?,
+        ivar_typer : IvarTyper?,
       ) : Macros::TypeRef | Macros::Value | Syntax::Node | Nil
         if owner = def_map.shadowing_constant_owner(text, ns, file: file)
-          return resolve_constant_in(table, def_map, node_loader, owner, text, staged, file_path, file: owner == Semantics::DefMap::PROGRAM ? file : nil, include_private: true)
+          return resolve_constant_in(table, def_map, node_loader, owner, text, staged, file_path, ivar_typer, file: owner == Semantics::DefMap::PROGRAM ? file : nil, include_private: true)
         end
         param_scope = {} of String => TId
         ty_bindings = {} of TId => TId
@@ -245,9 +251,26 @@ module Opal
         ty = Types::TypeExprParser.parse(text, table, ns, param_scope, file: file)
         ty = Types::Subst.apply(table, ty, ty_bindings) unless ty_bindings.empty?
         unless deep_unknown?(table, ty)
-          return new(table, def_map, node_loader, ty, file_path: file_path)
+          return number_or_ref(table, def_map, node_loader, ty, file_path: file_path, ivar_typer: ivar_typer)
         end
-        resolve_constant(table, def_map, node_loader, text, ns, staged, file_path, file)
+        resolve_constant(table, def_map, node_loader, text, ns, staged, file_path, file, ivar_typer)
+      end
+
+      private def self.number_or_ref(
+        table : Types::TypeTable,
+        def_map : Semantics::DefMap,
+        node_loader : Semantics::Site -> Syntax::Node?,
+        ty : TId,
+        *,
+        file_path : FileId -> String?,
+        ivar_typer : IvarTyper? = nil,
+      ) : Macros::TypeRef | Macros::Value
+        t = table[ty]
+        if t.kind.number?
+          Macros::NumV.new(t.number)
+        else
+          new(table, def_map, node_loader, ty, file_path: file_path, ivar_typer: ivar_typer)
+        end
       end
 
       # Rebinds stored `DeclTypeRef`/`ParamTypeRef` nodes inside a committed
@@ -259,11 +282,12 @@ module Opal
         def_map : Semantics::DefMap,
         node_loader : Semantics::Site -> Syntax::Node?,
         file_path : FileId -> String? = ->(_f : FileId) { nil.as(String?) },
+        ivar_typer : IvarTyper? = nil,
       ) : Macros::Value
         case val
         when Macros::TypeNodeV
           if ty = rebind_type_ref(val.ref, table, def_map)
-            Macros::TypeNodeV.new(new(table, def_map, node_loader, ty, file_path: file_path))
+            Macros::TypeNodeV.new(new(table, def_map, node_loader, ty, file_path: file_path, ivar_typer: ivar_typer))
           else
             val
           end
@@ -271,23 +295,23 @@ module Opal
           arr : Macros::ArrV? = nil
           Macros.guard_container(val) do
             arr = Macros::ArrV.new(
-              val.elems.map { |e| rebind_value(e, table, def_map, node_loader, file_path) },
-              val.of.try { |o| rebind_value(o, table, def_map, node_loader, file_path) },
+              val.elems.map { |e| rebind_value(e, table, def_map, node_loader, file_path, ivar_typer) },
+              val.of.try { |o| rebind_value(o, table, def_map, node_loader, file_path, ivar_typer) },
             )
           end
           arr.not_nil!
         when Macros::TupV
           tup : Macros::TupV? = nil
           Macros.guard_container(val) do
-            tup = Macros::TupV.new(val.elems.map { |e| rebind_value(e, table, def_map, node_loader, file_path) })
+            tup = Macros::TupV.new(val.elems.map { |e| rebind_value(e, table, def_map, node_loader, file_path, ivar_typer) })
           end
           tup.not_nil!
         when Macros::HashV
           hash : Macros::HashV? = nil
           Macros.guard_container(val) do
             hash = Macros::HashV.new(
-              val.entries.map { |e| Macros::PairV.new(rebind_value(e.key, table, def_map, node_loader, file_path), rebind_value(e.value, table, def_map, node_loader, file_path)) },
-              val.of.try { |o| Macros::PairV.new(rebind_value(o.key, table, def_map, node_loader, file_path), rebind_value(o.value, table, def_map, node_loader, file_path)) },
+              val.entries.map { |e| Macros::PairV.new(rebind_value(e.key, table, def_map, node_loader, file_path, ivar_typer), rebind_value(e.value, table, def_map, node_loader, file_path, ivar_typer)) },
+              val.of.try { |o| Macros::PairV.new(rebind_value(o.key, table, def_map, node_loader, file_path, ivar_typer), rebind_value(o.value, table, def_map, node_loader, file_path, ivar_typer)) },
             )
           end
           hash.not_nil!
@@ -295,7 +319,7 @@ module Opal
           ntup : Macros::NTupV? = nil
           Macros.guard_container(val) do
             ntup = Macros::NTupV.new(
-              val.entries.map { |e| Macros::NamedV.new(e.name, rebind_value(e.value, table, def_map, node_loader, file_path)) },
+              val.entries.map { |e| Macros::NamedV.new(e.name, rebind_value(e.value, table, def_map, node_loader, file_path, ivar_typer)) },
             )
           end
           ntup.not_nil!
@@ -303,8 +327,8 @@ module Opal
           range : Macros::RangeV? = nil
           Macros.guard_container(val) do
             range = Macros::RangeV.new(
-              rebind_value(val.from, table, def_map, node_loader, file_path),
-              rebind_value(val.to, table, def_map, node_loader, file_path),
+              rebind_value(val.from, table, def_map, node_loader, file_path, ivar_typer),
+              rebind_value(val.to, table, def_map, node_loader, file_path, ivar_typer),
               val.exclusive,
             )
           end
@@ -313,7 +337,7 @@ module Opal
           interp_v : Macros::StringInterpV? = nil
           Macros.guard_container(val) do
             interp_v = Macros::StringInterpV.new(
-              val.pieces.map { |p| p.is_a?(Macros::Value) ? rebind_value(p, table, def_map, node_loader, file_path).as(String | Macros::Value) : p },
+              val.pieces.map { |p| p.is_a?(Macros::Value) ? rebind_value(p, table, def_map, node_loader, file_path, ivar_typer).as(String | Macros::Value) : p },
             )
           end
           interp_v.not_nil!
@@ -367,13 +391,14 @@ module Opal
         staged : Hash({Semantics::TypeId, String}, Macros::Value)?,
         *,
         file_path : FileId -> String? = ->(_f : FileId) { nil.as(String?) },
+        ivar_typer : IvarTyper? = nil,
       ) : Macros::Value | Nil
         key = {owner, name}
         if staged && (existing = staged[key]?)
           return existing
         end
         if committed
-          copy = rebind_value(committed, table, def_map, node_loader, file_path)
+          copy = rebind_value(committed, table, def_map, node_loader, file_path, ivar_typer)
           staged[key] = copy if staged && copy.mutable_container?
           return copy
         end
@@ -404,6 +429,7 @@ module Opal
         staged : Hash({Semantics::TypeId, String}, Macros::Value)?,
         file_path : FileId -> String?,
         file : FileId?,
+        ivar_typer : IvarTyper?,
       ) : Macros::Value | Syntax::Node | Nil
         if idx = text.rindex("::")
           prefix = text[0, idx]
@@ -411,11 +437,11 @@ module Opal
           return nil if name.empty?
           owner = prefix.empty? ? Semantics::DefMap::PROGRAM : def_map.lookup_path(prefix, scope_def, file: file)
           return nil unless owner
-          resolve_constant_in(table, def_map, node_loader, owner, name, staged, file_path, file: nil, include_private: false)
+          resolve_constant_in(table, def_map, node_loader, owner, name, staged, file_path, ivar_typer, file: nil, include_private: false)
         else
           cur = scope_def.as(Semantics::TypeId?)
           while c = cur
-            if res = resolve_constant_in(table, def_map, node_loader, c, text, staged, file_path, file: c == Semantics::DefMap::PROGRAM ? file : nil, include_private: true)
+            if res = resolve_constant_in(table, def_map, node_loader, c, text, staged, file_path, ivar_typer, file: c == Semantics::DefMap::PROGRAM ? file : nil, include_private: true)
               return res
             end
             cur = def_map[c].namespace
@@ -432,6 +458,7 @@ module Opal
         name : String,
         staged : Hash({Semantics::TypeId, String}, Macros::Value)?,
         file_path : FileId -> String?,
+        ivar_typer : IvarTyper?,
         *,
         file : FileId? = nil,
         include_private : Bool = true,
@@ -439,7 +466,7 @@ module Opal
         declaring_owner, site = def_map.lookup_constant_site(owner, name, file: file, include_private: include_private) || return nil
         committed = def_map.constant_values[{declaring_owner, name}]?
         val_node = committed ? nil : node_loader.call(site).try { |n| constant_value_node(n) }
-        stage_constant(declaring_owner, name, site, committed, val_node, table, def_map, node_loader, staged, file_path: file_path)
+        stage_constant(declaring_owner, name, site, committed, val_node, table, def_map, node_loader, staged, file_path: file_path, ivar_typer: ivar_typer)
       end
 
       def self.bare(table : Types::TypeTable, def_map : Semantics::DefMap, id : Semantics::TypeId) : TId
@@ -457,7 +484,7 @@ module Opal
       end
 
       private def tref(ty : TId) : V
-        Macros::TypeNodeV.new(MacroTypeRef.new(@table, @def_map, @node_loader, ty, file_path: @file_path))
+        Macros::TypeNodeV.new(MacroTypeRef.new(@table, @def_map, @node_loader, ty, file_path: @file_path, ivar_typer: @ivar_typer))
       end
 
       private def def_id : Semantics::TypeId?
@@ -553,8 +580,8 @@ module Opal
           return saw_nil ? nil : false
         end
 
-        if (tsub.kind.tuple? || tsub.kind.named_tuple?) && tsup.kind.named? && uninstantiated_named?(sup)
-          sub_name = tsub.kind.tuple? ? "Tuple" : "NamedTuple"
+        if (tsub.kind.tuple? || tsub.kind.named_tuple? || tsub.kind.proc?) && tsup.kind.named? && uninstantiated_named?(sup)
+          sub_name = tsub.kind.tuple? ? "Tuple" : (tsub.kind.named_tuple? ? "NamedTuple" : "Proc")
           if (a = @def_map.lookup_path(sub_name, Semantics::DefMap::PROGRAM)) && (b = tsup.def_id)
             return true if a == b
             return @def_map.ancestors(a).includes?(b)
@@ -606,12 +633,44 @@ module Opal
         end
         params.each_with_index do |p, i|
           arg = @table[@ty].args[i]?
-          # Numeric generic args are Unknown in the table; there is no
-          # value for them, so the method fails.
           return nil if arg && @table[arg].kind.unknown?
-          vars << (arg ? tref(arg) : Macros::MacroIdV.new(p).as(V))
+          vars << if arg
+            @table[arg].kind.number? ? Macros::NumV.new(@table[arg].number).as(V) : tref(arg)
+          else
+            Macros::MacroIdV.new(p).as(V)
+          end
         end
         Macros::ArrV.new(vars)
+      end
+
+      private def instance_vars : V
+        t = @table[@ty]
+        return Macros::ArrV.new([] of V) unless t.kind.named?
+        id = t.def_id || return Macros::ArrV.new([] of V)
+        kind = @def_map[id].kind
+        return Macros::ArrV.new([] of V) unless kind.class? || kind.struct? || kind.module?
+        order = [] of String
+        by_name = {} of String => Array(Semantics::Site)
+        @def_map.ancestors(id).reverse_each do |anc|
+          @def_map[anc].members.each do |mname, sites|
+            next unless mname.starts_with?('@') && !mname.starts_with?("@@")
+            iv_sites = sites.select do |s|
+              s.item.kind.instance_var? && !(s.item.origin.assigned_or_param? && s.item.doc.try(&.starts_with?("self.")))
+            end
+            next if iv_sites.empty?
+            unless by_name.has_key?(mname)
+              order << mname
+              by_name[mname] = [] of Semantics::Site
+            end
+            by_name[mname].concat(iv_sites)
+          end
+        end
+        Macros::ArrV.new(order.map do |mname|
+          Macros::MetaVarV.new(
+            MacroMetaVarRef.new(@table, @def_map, @node_loader, @ty, mname.lchop('@'), by_name[mname],
+              file_path: @file_path, ivar_typer: @ivar_typer)
+          ).as(V)
+        end)
       end
 
       private def member_sites(name : String, *, method : Bool) : Array(Semantics::Site)
@@ -761,6 +820,139 @@ module Opal
 
       private def kind_pred(& : Semantics::TypeKind -> Bool) : Macros::BoolV
         Macros::BoolV.new(!!(id = def_id) && yield(@def_map[id].kind))
+      end
+    end
+
+    # `Macros::MetaVarRef` over (TypeTable, DefMap, owner TyId, ivar name) for
+    # `TypeNode#instance_vars` inside def-body and value-position macros.
+    class MacroMetaVarRef < Macros::MetaVarRef
+      alias V = Macros::Value
+      alias TId = Types::TyId
+
+      getter name : String
+      protected getter owner_ty : TId
+
+      def initialize(
+        @table : Types::TypeTable,
+        @def_map : Semantics::DefMap,
+        @node_loader : Semantics::Site -> Syntax::Node?,
+        @owner_ty : TId,
+        @name : String,
+        @sites : Array(Semantics::Site),
+        *,
+        @file_path : FileId -> String? = ->(_f : FileId) { nil.as(String?) },
+        @ivar_typer : MacroTypeRef::IvarTyper? = nil,
+      )
+      end
+
+      def to_s(io : IO) : Nil
+        io << @name
+      end
+
+      def ==(other : Macros::MetaVarRef) : Bool
+        other.is_a?(MacroMetaVarRef) && other.owner_ty == @owner_ty && other.name == @name
+      end
+
+      def call(method : String, args : Array(V), named : Array(Macros::NamedV),
+               block : Macros::CallBlock?, interp : Macros::Interpreter) : V?
+        case method
+        when "type"
+          ty = resolved_type || return nil
+          Macros::TypeNodeV.new(MacroTypeRef.new(@table, @def_map, @node_loader, ty, file_path: @file_path, ivar_typer: @ivar_typer))
+        when "has_default_value?"
+          Macros::BoolV.new(!default_value_node.nil?)
+        when "default_value"
+          if n = default_value_node
+            interp.convert(n)
+          else
+            Macros::NilV.new
+          end
+        when "annotation"
+          match = args.first?.as?(Macros::TypeNodeV).try(&.ref.as?(MacroTypeRef)) || return nil
+          (a = annotation_nodes(match).first?) ? Macros::NodeV.new(a, "Annotation") : Macros::NilV.new
+        when "annotations"
+          anns = if a = args.first?
+                   (m = a.as?(Macros::TypeNodeV).try(&.ref.as?(MacroTypeRef))) ? annotation_nodes(m) : return nil
+                 else
+                   annotation_nodes
+                 end
+          Macros::ArrV.new(anns.map { |a| Macros::NodeV.new(a, "Annotation").as(V) })
+        else
+          nil
+        end
+      end
+
+      private def resolved_type : TId?
+        t = @table[@owner_ty]
+        owner_id = t.def_id || return nil
+        ivar_name = "@#{@name}"
+        raw = if typer = @ivar_typer
+                typer.call(owner_id, ivar_name)
+              else
+                info = @def_map[owner_id]
+                self_t = @table.named(owner_id, @table.owner_type_params(owner_id))
+                ctx = Types::DefContext.new(owner_id, self_t, info.type_params)
+                Types::Infer.ivar_type(@def_map, @table, owner_id, ivar_name, false, ctx, source_loader: @node_loader)
+              end
+        return nil if @table.unknown?(raw)
+        bindings = @table.generic_bindings(owner_id, t.args)
+        ty = Types::Subst.apply(@table, raw, bindings)
+        MacroTypeRef.deep_unknown?(@table, ty) ? nil : ty
+      end
+
+      private def default_value_node : Syntax::Node?
+        @sites.each do |site|
+          item = site.item
+          next if item.origin.assigned_or_param? || item.origin.compiler?
+          node = @node_loader.call(site) || next
+          case node.kind
+          when .type_declaration?
+            if val = node.field(Syntax::Field::Value)
+              return val
+            end
+          when .assign?
+            if rhs = node.field(Syntax::Field::Rhs)
+              return rhs
+            end
+          when .call?
+            if val = accessor_default_node(node, item.name_range)
+              return val
+            end
+          end
+        end
+        nil
+      end
+
+      private def accessor_default_node(call_node : Syntax::Node, name_range : TextRange) : Syntax::Node?
+        args = call_node.field(Syntax::Field::Arguments).try(&.named_children) || return nil
+        args.each do |arg|
+          next unless arg.range.covers?(name_range)
+          case arg.kind
+          when .type_declaration?
+            return arg.field(Syntax::Field::Value)
+          when .assign?
+            return arg.field(Syntax::Field::Rhs)
+          end
+        end
+        nil
+      end
+
+      private def annotation_nodes(match : MacroTypeRef? = nil) : Array(Syntax::Node)
+        nodes = [] of Syntax::Node
+        @sites.each do |site|
+          site.item.annotations.each do |text|
+            entry = Syntax::AnnotationCache.get(text) || next
+            if match.nil? || ((name = entry.const_name) && annotation_matches?(name, match))
+              nodes << entry.node
+            end
+          end
+        end
+        nodes
+      end
+
+      private def annotation_matches?(name : String, match : MacroTypeRef) : Bool
+        resolved = MacroTypeRef.resolve(@table, @def_map, @node_loader, name, @owner_ty, file_path: @file_path, ivar_typer: @ivar_typer)
+        resolved.is_a?(MacroTypeRef) && resolved == match
       end
     end
   end

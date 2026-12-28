@@ -566,6 +566,8 @@ module Opal::Types
         a.kind.named_tuple? ? Compatibility::Unknown : Compatibility::Incompatible
       when .proc?
         a.kind.proc? ? Compatibility::Compatible : Compatibility::Incompatible
+      when .number?
+        a.kind.number? && a.number == r.number ? Compatibility::Compatible : Compatibility::Incompatible
       else
         Compatibility::Unknown
       end

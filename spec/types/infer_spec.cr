@@ -3770,4 +3770,122 @@ describe "Types::Infer generics, unions, structural receivers, and collection li
     type_of_local(r, "glob_h").should eq "Hash(String, Int32)"
     type_of_local(r, "gh").should eq "Tuple(Set(String), Hash(String, String))"
   end
+
+  # Regression coverage for #81: numeric generic arguments, T[N] shorthand,
+  # integer constant sizes, `N` as Int32, `uninitialized self` in `def self.new`,
+  # and overload matching on numeric generic arguments.
+  it "infers numeric generic args, T[N] shorthand, integer constants, N values, and self in class methods" do
+    r = infer(<<-CR, line_of_def: -1)
+      SIZE = 4
+      EXPR_SIZE = SIZE * 2
+
+      module Limits
+        LEN = 0x10_i32
+      end
+
+      class Shadow; end
+
+      module Scoped
+        Shadow = 6
+
+        def self.make
+          a = uninitialized StaticArray(Int32, Shadow)
+          a
+        end
+      end
+
+      struct StaticArray(T, N)
+        def self.new(& : Int32 -> T)
+          array = uninitialized self
+          N.times do |i|
+            yield i
+          end
+          array
+        end
+
+        def self.new(value : T)
+          new { value }
+        end
+
+        def size
+          N
+        end
+
+        def map(&block : T -> U) : StaticArray(U, N) forall U
+          StaticArray(U, N).new { |i| yield uninitialized T }
+        end
+      end
+
+      struct FixedBuf(T, N)
+        def make_arr
+          a = uninitialized T[N]
+          a
+        end
+
+        def len
+          N
+        end
+      end
+
+      def pick_len(x : StaticArray(Int32, 4)) : String
+        "four"
+      end
+
+      def pick_len(x : StaticArray(Int32, 5)) : Bool
+        true
+      end
+
+      def rewrap(x : StaticArray(T, N)) : StaticArray(String, N) forall T, N
+        StaticArray(String, N).new("")
+      end
+
+      def check_static_arrays
+        dec = uninitialized StaticArray(Int32, 4)
+        sep = uninitialized StaticArray(Int32, 1_000)
+        hex = uninitialized StaticArray(Int32, 0x10)
+        bin = uninitialized StaticArray(Int32, 0b101)
+        oct = uninitialized StaticArray(Int32, 0o10)
+        short = uninitialized UInt8[4]
+        short_const = uninitialized UInt8[SIZE]
+        short_expr = uninitialized UInt8[EXPR_SIZE]
+        short_qual = uninitialized UInt8[Limits::LEN]
+        nested = uninitialized Int32[2][3]
+        nilable = uninitialized UInt8[4]?
+        ptr = uninitialized UInt8[4]*
+        shadowed = Scoped.make
+        made = StaticArray(Int32, 4).new(0)
+        mapped = made.map { |x| "v" }
+        sz = made.size
+        buf = FixedBuf(Float64, 3).new
+        buf_arr = buf.make_arr
+        buf_len = buf.len
+        over4 = pick_len(made)
+        sa5 = uninitialized StaticArray(Int32, 5)
+        over5 = pick_len(sa5)
+        rewrapped = rewrap(made)
+        {dec, sep, hex, bin, oct, short, short_const, short_expr, short_qual, nested, nilable, ptr, shadowed, made, mapped, sz, buf_arr, buf_len, over4, over5, rewrapped}
+      end
+      CR
+    type_of_local(r, "dec").should eq "StaticArray(Int32, 4)"
+    type_of_local(r, "sep").should eq "StaticArray(Int32, 1000)"
+    type_of_local(r, "hex").should eq "StaticArray(Int32, 16)"
+    type_of_local(r, "bin").should eq "StaticArray(Int32, 5)"
+    type_of_local(r, "oct").should eq "StaticArray(Int32, 8)"
+    type_of_local(r, "short").should eq "StaticArray(UInt8, 4)"
+    type_of_local(r, "short_const").should eq "StaticArray(UInt8, 4)"
+    type_of_local(r, "short_expr").should eq "StaticArray(UInt8, 8)"
+    type_of_local(r, "short_qual").should eq "StaticArray(UInt8, 16)"
+    type_of_local(r, "nested").should eq "StaticArray(StaticArray(Int32, 2), 3)"
+    type_of_local(r, "nilable").should eq "StaticArray(UInt8, 4)?"
+    type_of_local(r, "ptr").should eq "Pointer(StaticArray(UInt8, 4))"
+    type_of_local(r, "shadowed").should eq "StaticArray(Int32, 6)"
+    type_of_local(r, "made").should eq "StaticArray(Int32, 4)"
+    type_of_local(r, "mapped").should eq "StaticArray(String, 4)"
+    type_of_local(r, "sz").should eq "Int32"
+    type_of_local(r, "buf_arr").should eq "StaticArray(Float64, 3)"
+    type_of_local(r, "buf_len").should eq "Int32"
+    type_of_local(r, "over4").should eq "String"
+    type_of_local(r, "over5").should eq "Bool"
+    type_of_local(r, "rewrapped").should eq "StaticArray(String, 4)"
+  end
 end

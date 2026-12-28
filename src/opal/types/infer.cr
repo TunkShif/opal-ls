@@ -1317,10 +1317,13 @@ module Opal::Types
       text = e.name || return @table.unknown
       shadowed = !map.shadowing_constant_owner(text, lookup_ns, file: @file).nil?
       # Type parameter in scope (`class Box(T)`, `forall T`) used as a value
-      # (`T.new`, `foo(T)`): metaclass of the (substituted) parameter.
+      # (`T.new`, `foo(T)`, `N.times`): integer generic args (`StaticArray`'s `N`)
+      # evaluate to `Int32`, type args to the metaclass of the (substituted) param.
       if !shadowed && !text.includes?("::") && (tp = @ctx.scope(@table)[text]?)
         resolved = Subst.apply(@table, tp, self_receiver_bindings)
-        return @table.metaclass(resolved) unless @table.unknown?(resolved)
+        unless @table.unknown?(resolved)
+          return @table[resolved].kind.number? ? @table.named!("Int32") : @table.metaclass(resolved)
+        end
       end
       # `alias IntP = Pointer(Int32)` keeps its args through the parser
       # (lookup_path alone drops them).
@@ -1379,10 +1382,10 @@ module Opal::Types
           unless map[owner].types.has_key?(text)
             gb = generic_bindings_for(sid, st.args, owner)
             if (own_bt = gb[@table.type_param(text, owner)]?) && !@table.unknown?(own_bt)
-              return @table.metaclass(own_bt)
+              return @table[own_bt].kind.number? ? @table.named!("Int32") : @table.metaclass(own_bt)
             end
             if found = gb.each.find { |(k, v)| @table[k].param == text && !@table.unknown?(v) }
-              return @table.metaclass(found[1])
+              return @table[found[1]].kind.number? ? @table.named!("Int32") : @table.metaclass(found[1])
             end
           end
         end
@@ -4507,7 +4510,7 @@ module Opal::Types
     end
 
     private def parse_type(text : String, e : HIR::Expr? = nil) : TyId
-      t = TypeExprParser.parse(text, @table, lookup_ns, @ctx.scope(@table), @ctx.self_type, typeofs: typeof_map(e), file: @file)
+      t = TypeExprParser.parse(text, @table, lookup_ns, @ctx.scope(@table), self_for(@ctx.self_type), typeofs: typeof_map(e), file: @file)
       Subst.apply(@table, t, self_receiver_bindings)
     end
 

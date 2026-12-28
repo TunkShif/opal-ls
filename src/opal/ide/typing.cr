@@ -418,11 +418,19 @@ module Opal::IDE
       def resolve_path(text : String) : Macros::TypeRef | Macros::Value | Syntax::Node | Nil
         return nil if @typing.table[@scope].kind.unknown?
         MacroTypeRef.resolve(@typing.table, @typing.def_map, node_loader, text, @scope,
-          owner_ns: @owner_ns, bindings: @bindings, staged: @staged_constants, file_path: file_path_loader, file: @file)
+          owner_ns: @owner_ns, bindings: @bindings, staged: @staged_constants,
+          file_path: file_path_loader, file: @file, ivar_typer: ivar_typer)
       end
 
       private def type_ref(ty : Types::TyId) : Macros::TypeRef
-        MacroTypeRef.new(@typing.table, @typing.def_map, node_loader, ty, file_path: file_path_loader)
+        MacroTypeRef.new(@typing.table, @typing.def_map, node_loader, ty, file_path: file_path_loader, ivar_typer: ivar_typer)
+      end
+
+      private def ivar_typer : MacroTypeRef::IvarTyper
+        ->(owner : Semantics::TypeId, name : String) {
+          ctx = Types::DefContext.new(owner, @typing.self_type(owner), @typing.def_map[owner].type_params)
+          @typing.ivar_type(owner, name, false, ctx)
+        }
       end
 
       private def node_loader : Semantics::Site -> Syntax::Node?
@@ -478,7 +486,9 @@ module Opal::IDE
     # Expanded `def ... end` texts for inline def-body macros, keyed by
     # (file, item object_id, file revision, scope TyId, sorted bindings);
     # failures cache as nil so unsupported/budget-capped bodies fail closed fast.
-    @def_body_expansions = {} of {Int32, UInt64, UInt64, Int32, Array({String, Int32})} => String?
+    alias DefBodyExpKey = {Int32, UInt64, UInt64, Int32, Array({String, Int32})}
+    @def_body_expansions = {} of DefBodyExpKey => String?
+    @expanding_def_bodies = Set(DefBodyExpKey).new
 
     def expand_def_body(
       site : Semantics::Site,
@@ -494,13 +504,17 @@ module Opal::IDE
                [] of {String, Int32}
              end
       key = {site.file.value.to_i32, site.item.object_id, rev, scope.value, bkey}
-      @def_body_expansions.fetch(key) do
+      return @def_body_expansions[key] if @def_body_expansions.has_key?(key)
+      return nil unless @expanding_def_bodies.add?(key)
+      begin
         @def_body_expansions.shift if @def_body_expansions.size >= MAX_DEF_BODY_EXPANSIONS
         host = MacroHost.new(self, Set(String).new, scope, owner_ns: owner_ns, def_node: def_node, bindings: bindings, file: site.file)
         path = VFS.path_for(@vfs.uri(site.file)) || ""
         res = Macros::Expander.new(host, step_limit: DEF_BODY_STEP_LIMIT, max_output: DEF_BODY_MAX_OUTPUT)
           .expand_def_body(def_node, path)
         @def_body_expansions[key] = res.text
+      ensure
+        @expanding_def_bodies.delete(key)
       end
     end
 
@@ -662,16 +676,17 @@ module Opal::IDE
 
     private def source_def_node(site : Semantics::Site) : Syntax::Node?
       r = site.item.range
+      kind = site.item.kind
       if state = @vfs.file?(@vfs.uri(site.file))
-        if node = node_at(state.tree, r)
+        if node = node_at(state.tree, r, kind)
           return node
         end
         return nil if r.end > state.text.bytesize
-        node_at(parsed_range({site.file, state.revision, r}, state.text), r)
+        node_at(parsed_range({site.file, state.revision, r}, state.text), r, kind)
       else
         text = file_text(site.file) || return nil
         return nil if r.end > text.bytesize
-        node_at(parsed_range({site.file, 0_u64, r}, text), r)
+        node_at(parsed_range({site.file, 0_u64, r}, text), r, kind)
       end
     end
 
@@ -714,11 +729,18 @@ module Opal::IDE
       tree.root.named_children.first?
     end
 
-    # The def or constant node spanning exactly *r* in *tree*.
-    private def node_at(tree : Syntax::Tree, r : TextRange) : Syntax::Node?
+    # The def, constant, or ivar declaration node spanning exactly *r* in *tree*.
+    private def node_at(tree : Syntax::Tree, r : TextRange, kind : Items::ItemKind) : Syntax::Node?
       node = tree.node_at(r.start, r.end)
       while n = node
-        return n if (n.kind.method_def? || n.kind.const_assign?) && n.range == r
+        if n.range == r
+          case kind
+          when .instance_var?, .class_var?
+            return n if n.kind.type_declaration? || n.kind.assign? || n.kind.call?
+          else
+            return n if n.kind.method_def? || n.kind.const_assign?
+          end
+        end
         node = n.parent
       end
       nil

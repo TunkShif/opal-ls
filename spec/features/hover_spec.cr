@@ -919,10 +919,10 @@ describe "hover on inline def-body macros" do
           {% end %}
         end
 
-        def uses_ivars
+        def uses_cvars
           {% begin %}
-            {% for iv in @type.instance_vars %}
-              {{ iv.name.stringify }}
+            {% for cv in @type.class_vars %}
+              {{ cv.name.stringify }}
             {% end %}
           {% end %}
         end
@@ -944,16 +944,16 @@ describe "hover on inline def-body macros" do
       def test_def_reflection
         e = Echo.new
         d = e.describe(1, "x")
-        iv = e.uses_ivars
+        cv = e.uses_cvars
         rn = e.uses_run
         bg = e.blows_budget
-        {d, iv, rn, bg}
+        {d, cv, rn, bg}
       end
       CR
     with_client(files, PRELUDE_FILES) do |c|
       c.open("src/app.cr")
       c.hover!("src/app.cr", "d = e.describe").should contain "d : String\n"
-      c.hover!("src/app.cr", "iv = e.uses_ivars").should contain "```crystal\niv\n```"
+      c.hover!("src/app.cr", "cv = e.uses_cvars").should contain "```crystal\ncv\n```"
       c.hover!("src/app.cr", "rn = e.uses_run").should contain "```crystal\nrn\n```"
       c.hover!("src/app.cr", "bg = e.blows_budget").should contain "```crystal\nbg\n```"
     end

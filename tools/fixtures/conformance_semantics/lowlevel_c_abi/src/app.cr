@@ -136,3 +136,21 @@ def exercise_typeof_type_exprs(raw : Int32 | String) : Nil
 end
 
 exercise_typeof_type_exprs(1)
+
+# Numeric generic arguments, T[N] shorthand, and StaticArray methods (#81).
+STATIC_LEN = 8
+
+def exercise_static_array_generics : Nil
+  fixed = StaticArray[10, 20, 30, 40]
+  fixed_new = StaticArray(Int32, 4).new(0)
+  # ^ hover:"StaticArray(Int32, 4)"
+  fixed_map = fixed.map(&.to_s)
+  # ^ hover:"StaticArray(String, 4)"
+  fixed_shorthand = uninitialized UInt8[STATIC_LEN]
+  # ^ hover:"StaticArray(UInt8, 8)"
+  fixed_sz = fixed.size
+  # ^ hover:Int32
+  _ = {fixed_new, fixed_map, fixed_shorthand, fixed_sz}
+end
+
+exercise_static_array_generics

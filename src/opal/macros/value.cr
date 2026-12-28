@@ -669,6 +669,38 @@ module Opal::Macros
     end
   end
 
+  # An instance or class variable known to the host (the compiler's
+  # `MetaVar` / `MetaMacroVar` receiver returned by `TypeNode#instance_vars`).
+  # The macros layer knows nothing about the type system: the host implements
+  # name printing, equality, and the MetaVar method set through `call`,
+  # which returns nil for an unsupported or unresolvable method.
+  abstract class MetaVarRef
+    abstract def name : String
+    abstract def to_s(io : IO) : Nil
+    abstract def ==(other : MetaVarRef) : Bool
+    abstract def call(method : String, args : Array(Value), named : Array(NamedV),
+                      block : CallBlock?, interp : Interpreter) : Value?
+  end
+
+  class MetaVarV < Value
+    getter ref : MetaVarRef
+
+    def initialize(@ref : MetaVarRef)
+    end
+
+    def macro_to_s(io : IO) : Nil
+      @ref.to_s(io)
+    end
+
+    def to_macro_id : String
+      @ref.name
+    end
+
+    def class_desc : String
+      "MetaVar"
+    end
+  end
+
   # The compiler's macro class hierarchy (`define_macro_types` in
   # `compiler/crystal/macros/types.cr`), used for `is_a?` and inherited
   # method dispatch. Names not present here are not valid `is_a?` arguments.
@@ -823,6 +855,8 @@ module Opal::Macros
       true
     when {TypeNodeV, TypeNodeV}
       a.ref == b.ref
+    when {MetaVarV, MetaVarV}
+      a.ref == b.ref
     when {NTupV, NTupV}
       return false unless a.entries.size == b.entries.size
       a.entries.size.times do |i|
@@ -926,6 +960,9 @@ module Opal::Macros
     when TypeNodeV
       s = v.ref.to_s
       io << "type:" << s.bytesize << ':' << s
+    when MetaVarV
+      s = v.ref.to_s
+      io << "metavar:" << s.bytesize << ':' << s
     when ArrV
       guard_container(v) do
         io << "arr:" << v.elems.size << '['

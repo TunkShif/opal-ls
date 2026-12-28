@@ -298,3 +298,32 @@ def exercise_structural(idx : Int32) : Nil
 end
 
 exercise_structural(0)
+
+# def_clone and @type.instance_vars across recursive classes and generic structs (#81).
+class RecursiveTarget
+  property tags : Array(String)
+
+  def initialize(@tags : Array(String))
+  end
+
+  def_clone
+end
+
+struct GenericCloneBox(T)
+  property item : T
+
+  def initialize(@item : T)
+  end
+
+  def_clone
+end
+
+def exercise_def_clone_matrix : Nil
+  rec_cloned = RecursiveTarget.new(["api"]).clone
+  # ^ hover:RecursiveTarget
+  gen_cloned = GenericCloneBox(Int32).new(42).clone
+  # ^ hover:GenericCloneBox(Int32)
+  _ = {rec_cloned, gen_cloned}
+end
+
+exercise_def_clone_matrix
