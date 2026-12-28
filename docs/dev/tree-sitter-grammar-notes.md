@@ -64,7 +64,7 @@ What fails today (the deferred list C of Phase 19 in
 |---|---|---|
 | Escaped macro tag with a nested macro expression (C3) | `\{% if Int{{n}} == LibGMP::SI %}` (`big/big_int.cr`, the one stdlib failure) | `\{%` is literal text to Crystal's macro lexer, but the grammar reads `{%` as a macro statement; a scanner try (consume `\{%` as content) broke the corpus's "escaped macro expression" tree and still left the `{% end %}` pairs unbalanced. Needs a model of escaped tags in the macro grammar |
 | Keywords as names — remaining minor edge cases (C5) | Scanner lookahead now handles keyword named arguments (`if:`, `unless:`, `with:`, …), keyword `type_declaration` names (`when : T`, `end : T`), and keyword method/property names | Remaining edge cases (if any) are minor; no failing file in the stdlib or external set |
-| Error recovery for half-typed code — deferred items (C6) | `@[` alone, `@[JSON::`, unclosed `e = {` without `}` | `end`/`else`/`elsif`/`in`/`then`/`rescue`/`ensure`/`when` reservation (`#28`, `#38`), unclosed `def foo(`, and empty/half-typed `{}`/`[]`/`of` (`#23`) are fixed |
+| Error recovery for half-typed code — deferred items (C6) | `@[JSON::` (swallows following `def`) | `end`/`else`/`elsif`/`in`/`then`/`rescue`/`ensure`/`when` reservation (`#28`, `#38`), unclosed `def foo(` before `end`, empty/half-typed `{}`/`[]`/`of` (`#23`), unclosed `e = {` without `}`, and bare `@[` inside a class (local `ERROR`, sibling `def` survives) are fixed |
 
 Not grammar bugs (the compiler rejects them too): mixed hash/named-tuple
 keys `{1 => 2, b: 3}` (C1), `{{` as two tuple braces (C2),
@@ -77,9 +77,9 @@ Observed on half-typed code inside `class A … end` with a following
 
 | Input inside `def foo` | Result |
 |---|---|
-| `x.` / `if x` | Both defs survive, but the enclosing `class_def` degrades to an `ERROR` node containing `(constant)` and the `method_def`s. |
-| `y = ` | `class_def` and enclosing `module_def` stay intact (`recovered = false`); `end` is reserved so the error stays local. |
-| Unclosed `def foo(` | `class_def` stays intact; `(ERROR)` stays inside `foo` and following `def bar` survives as a sibling `method_def`. |
+| `x.` / `if x` | The enclosing `class_def` degrades to an `ERROR` node containing `(constant)` and `foo`, and `def bar` is swallowed into `foo`'s `body` (`x.` consumes `end` as `x.end`; unclosed `if x` consumes `foo`'s `end`). `Items::Lower#lower_error` and `#spill_boundary` recover both the enclosing type and `def bar`. |
+| `y = ` / `e = {` | `class_def` and enclosing `module_def` stay intact (`recovered = false`); `end` is reserved so the error stays local (`e = {` emits `hash` with `MISSING }`). |
+| Unclosed `def foo(` | When followed by `end` (`def foo(\n  end\n  def bar; end`), `class_def` stays intact, `(ERROR)` stays inside `foo`, and `def bar` survives as a sibling `method_def`. Without a closing `end`, `def bar` is swallowed as `param(extern_name: "def", name: "bar")`. |
 
 Item lowering must therefore recognise declarations inside `ERROR` nodes
 (e.g. `ERROR` starting with `class`/`module` keyword + `constant`), and use

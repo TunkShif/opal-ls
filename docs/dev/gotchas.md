@@ -38,8 +38,10 @@ changing it. Grammar quirks are in
   Don't use bare `#extra?` to detect trivia: Tree-sitter also marks
   `ERROR` nodes `extra?`.
 - `class_def` degrades to `ERROR (constant) ...` around half-typed `x.` or
-  `if x`, while `y = ` and unclosed `def foo(` stay contained (with `def
-  bar` surviving as a sibling) because `end`/`else`/`elsif`/`in`/`then`/
+  `if x` (which also swallow a following `def bar` into `foo`'s `body`,
+  rescued by `Items::Lower#spill_boundary`), while `y = `, unclosed `e = {`,
+  bare `@[`, and unclosed `def foo(` before `end` stay contained (with
+  `def bar` surviving as a sibling) because `end`/`else`/`elsif`/`in`/`then`/
   `rescue`/`ensure`/`when` are reserved words.
 - Grammar `reserved.global` reserves `end`, `else`, `elsif`, `in`, `then`,
   `rescue`, `ensure`, and `when`, with `reserved('none', $.identifier)`
