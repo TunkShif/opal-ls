@@ -1662,4 +1662,31 @@ describe Items do
     find(t, "foo").annotations.should eq ["NoInline"]
     find(t, "bar").annotations.should eq ["AlwaysInline"]
   end
+
+  # Regression coverage for #104 (`stdlib/va_list.cr:29`).
+  it "does not leak escaped or def-body macro splits inside flag branches into owner inline_macros" do
+    t = items_of(<<-'CR')
+      struct VaDemo
+        {% if flag?(:aarch64) %}
+          {% for m in %w(keep_me) %}
+            def {{m.id}}; end
+          {% end %}
+          def next(type)
+            \{% raise "unsupported" %}
+          end
+          def body_if
+            {% if some_unknown_cond %}
+              1
+            {% end %}
+          end
+        {% end %}
+      end
+      CR
+    va = find(t, "VaDemo")
+    va.children.map(&.name).should contain("next")
+    va.children.map(&.name).should contain("body_if")
+    # Only the sibling declaration-level `{% for %}` is recorded; neither the
+    # escaped `\{% raise %}` nor the `{% if %}` inside `def body_if` leaks.
+    va.inline_macros.map(&.kind).should eq [InlineKind::For]
+  end
 end

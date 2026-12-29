@@ -1074,8 +1074,10 @@ module Opal::Items
               if joined.has_error?
                 false
               else
+                body_ranges = [] of TextRange
+                collect_callable_body_ranges(joined.root, body_ranges)
                 lower_body(joined.root, dest, owner, vis: vis)
-                lower_macro_splits(body, dest, owner, vis)
+                lower_macro_splits(body, dest, owner, vis, body_ranges)
                 true
               end
             end
@@ -1099,11 +1101,48 @@ module Opal::Items
         node.kind.macro_unless? || node.kind.macro_begin?
     end
 
+    # True when *node* is preceded by an odd number of backslashes (`\{% ... %}`),
+    # meaning it is literal escaped macro text for a nested def/macro body rather
+    # than a declaration-level inline macro in this branch.
+    private def escaped_macro_tag?(node : Syntax::Node) : Bool
+      pos = node.start_byte.to_i
+      slashes = 0
+      bytes = @tree.text.to_slice
+      while pos > 0 && bytes[pos - 1] == '\\'.ord
+        slashes += 1
+        pos -= 1
+      end
+      slashes.odd?
+    end
+
     # Gapped parse: the joined statement is already lowered. Splits (the
-    # gap) are lowered after it.
-    private def lower_macro_splits(body : Syntax::Node, dest : Array(Item), owner : Item?, vis : Visibility) : Nil
+    # gap) are lowered after it, skipping escaped tags (`\{% ... %}`) and
+    # splits sitting inside a lowered `def` / `macro` body (e.g. `va_list.cr`),
+    # while still keeping header/param splits (`def f(a, {% if ... %} b)`).
+    private def lower_macro_splits(body : Syntax::Node, dest : Array(Item), owner : Item?, vis : Visibility, body_ranges : Array(TextRange)) : Nil
       body.named_children.each do |child|
-        lower_stmt(child, dest, owner, vis) if macro_body_split?(child)
+        next unless macro_body_split?(child)
+        next if escaped_macro_tag?(child)
+        next if body_ranges.any?(&.covers?(child.range))
+        lower_stmt(child, dest, owner, vis)
+      end
+    end
+
+    private def collect_callable_body_ranges(root : Syntax::Node, dest : Array(TextRange)) : Nil
+      root.walk do |n|
+        if n.kind.method_def? || n.kind.macro_def?
+          if b = n.field(Syntax::Field::Body)
+            dest << b.range
+          else
+            header_end = n.field(Syntax::Field::Type).try(&.end_byte) ||
+                         n.field(Syntax::Field::Params).try(&.end_byte) ||
+                         n.field(Syntax::Field::Name).try(&.end_byte) ||
+                         n.start_byte
+            dest << TextRange.new(header_end, n.end_byte) if header_end < n.end_byte
+          end
+          next false
+        end
+        true
       end
     end
 
@@ -1130,6 +1169,7 @@ module Opal::Items
             piece_idx += 1
             pending_ranges.clear
           end
+          next if escaped_macro_tag?(child)
           pending_ann = lower_macro_split(child, dest, owner, pending_ann, vis)
         end
       end
