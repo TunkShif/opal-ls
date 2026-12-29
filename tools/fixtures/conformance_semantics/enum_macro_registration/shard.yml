@@ -1,0 +1,6 @@
+name: enum_macro_registration
+version: 0.1.0
+
+targets:
+  app:
+    main: src/app.cr

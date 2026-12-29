@@ -3622,8 +3622,10 @@ describe "inline and hook type-body lowering" do
 
     inline_color = map.lookup_path("InlineColor").not_nil!
     map.lookup_member(inline_color, "Red").size.should eq 1
+    map.lookup_member(inline_color, "red?").size.should eq 1
     hook_color = map.lookup_path("HookColor").not_nil!
     map.lookup_member(hook_color, "Blue").size.should eq 1
+    map.lookup_member(hook_color, "blue?").size.should eq 1
   end
 end
 
@@ -5970,5 +5972,126 @@ describe "DefMapBuilder generic hook type parameters" do
     proj_map2.stats.output_capped_expansions.should eq 1
     proj_map2.stats.any_capped?.should be_false
     cache.hits.should be >= 1
+  end
+end
+
+describe "unified enum member and predicate registration" do
+  it "registers predicates and @[Flags] None/All/none? across inline macros, macro calls, nested loops, and mid-enum reflection" do
+    # Regression coverage for #103
+    src = <<-CR
+      lib LibFakeC
+        E2BIG = 7
+        EPERM = 1
+      end
+
+      enum FakeErrno
+        NONE = 0
+        {% for val in %w(E2BIG EPERM MISSING_ERR) %}
+          {% if LibFakeC.has_constant?(val) %}
+            {{ val.id }} = LibFakeC::{{ val.id }}
+          {% end %}
+        {% end %}
+      end
+
+      enum InlineForms : UInt8
+        {% begin %}
+          First
+        {% end %}
+        {% puts "mid_inline_consts=\#{@type.constants.map(&.stringify).join(",")}" %}
+        {% puts "mid_inline_methods=\#{@type.methods.map(&.name.stringify).join(",")}" %}
+        {{ "Second = 2\\nThird".id }}
+        {% for group in [%w(Alpha), %w(Beta)] %}
+          {% for m in group %}
+            {{ m.id }}
+          {% end %}
+        {% end %}
+        def first?
+          previous_def
+        end
+      end
+
+      @[::Flags]
+      enum MacroFlags : UInt8
+        {% for name in %w(Read Write) %}
+          {{ name.id }}
+        {% end %}
+        {% puts "mid_flags_consts=\#{@type.constants.map(&.stringify).join(",")}" %}
+        {% puts "mid_flags_methods=\#{@type.methods.map(&.name.stringify).join(",")}" %}
+      end
+      {% puts "post_flags_consts=\#{MacroFlags.constants.map(&.stringify).join(",")}" %}
+      {% puts "post_flags_methods=\#{MacroFlags.methods.map(&.name.stringify).join(",")}" %}
+
+      @[Flags]
+      enum ExplicitMacroNone
+        {% if true %}
+          None = 0
+        {% end %}
+        Item
+      end
+
+      macro make_flags(name, *members)
+        @[Flags]
+        enum {{ name.id }}
+          {% for m in members %}
+            {{ m.id }}
+          {% end %}
+        end
+      end
+
+      make_flags(GeneratedFlags, One, Two)
+      CR
+
+    stdout = IO::Memory.new
+    map, _, _, _ = build_in_memory({"/proj/main.cr" => src}, ["/proj/main.cr"], stdout_io: stdout)
+
+    fake_errno = map.lookup_path("FakeErrno").not_nil!
+    map.lookup_member(fake_errno, "NONE").size.should eq 1
+    map.lookup_member(fake_errno, "none?").size.should eq 1
+    map.lookup_member(fake_errno, "E2BIG").size.should eq 1
+    map.lookup_member(fake_errno, "e2_big?").size.should eq 1
+    map.lookup_member(fake_errno, "e2_big?").first.item.signature.not_nil!.return_type.should eq "Bool"
+    map.lookup_member(fake_errno, "EPERM").size.should eq 1
+    map.lookup_member(fake_errno, "eperm?").size.should eq 1
+    map.lookup_member(fake_errno, "MISSING_ERR").should be_empty
+    map.lookup_member(fake_errno, "missing_err?").should be_empty
+
+    inline_forms = map.lookup_path("InlineForms").not_nil!
+    %w(First Second Third Alpha Beta).each do |c|
+      map.lookup_member(inline_forms, c).size.should eq 1
+    end
+    %w(second? third? alpha? beta?).each do |m|
+      map.lookup_member(inline_forms, m).size.should eq 1
+    end
+    first_sites = map.lookup_member(inline_forms, "first?")
+    first_sites.size.should eq 2
+    first_sites[0].item.origin.macro?.should be_true
+    first_sites[1].item.origin.source?.should be_true
+
+    macro_flags = map.lookup_path("MacroFlags").not_nil!
+    map.flags_enum?(macro_flags).should be_true
+    %w(Read Write None All).each { |c| map.lookup_member(macro_flags, c).size.should eq 1 }
+    %w(read? write? none?).each { |m| map.lookup_member(macro_flags, m).size.should eq 1 }
+    map.lookup_member(macro_flags, "all?").should be_empty
+
+    explicit_none = map.lookup_path("ExplicitMacroNone").not_nil!
+    map[explicit_none].members["None"].size.should eq 1
+    map[explicit_none].members["none?"].size.should eq 1
+    map[explicit_none].members["All"].size.should eq 1
+    map[explicit_none].members["item?"].size.should eq 1
+
+    gen_flags = map.lookup_path("GeneratedFlags").not_nil!
+    map.flags_enum?(gen_flags).should be_true
+    %w(One Two None All).each { |c| map.lookup_member(gen_flags, c).size.should eq 1 }
+    %w(one? two? none?).each { |m| map.lookup_member(gen_flags, m).size.should eq 1 }
+    map.lookup_member(gen_flags, "all?").should be_empty
+
+    # Program-order mid-enum vs post-enum reflection parity with Crystal.
+    lines = stdout.to_s.lines
+    lines.should contain "mid_inline_consts=\"First\""
+    lines.should contain "mid_inline_methods=\"first?\""
+    lines.should contain "mid_flags_consts=\"Read,Write\""
+    lines.should contain "mid_flags_methods=\"read?,write?\""
+    lines.should contain "post_flags_consts=\"Read,Write,None,All\""
+    lines.should contain "post_flags_methods=\"read?,write?,none?\""
   end
 end

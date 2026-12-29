@@ -563,4 +563,182 @@ describe DefMap do
     map.has_protected_access_to?(unrelated, priv_a).should be_false
     map.has_protected_access_to?(priv_a, unrelated).should be_false
   end
+
+  it "registers enum member predicates, docs, @[Flags] None/All/none?, reopenings, and lib enums" do
+    # Regression coverage for #103
+    f0 = FileId.new(0_u32)
+    map = build({
+      "a.cr" => <<-CR,
+        enum Color
+          # :nodoc:
+          Hidden
+          HTTPServer = 3
+          All
+          def http_server?
+            previous_def
+          end
+        end
+
+        enum OverrideAfter
+          def x?
+            false
+          end
+          X
+        end
+
+        @[Flags]
+        enum Perm : UInt8
+          Read
+          Write
+          All
+        end
+
+        @[::Flags]
+        private enum SecretFlags
+          None = 0
+          Alpha
+        end
+
+        enum ReopenPlain
+          One
+        end
+
+        lib LibDemo
+          enum Regular
+            LA = 1
+          end
+
+          @[Flags]
+          enum FlagsWithAll
+            None = 0
+            FA = 1
+            All = 1
+          end
+
+          @[Flags]
+          enum FlagsAuto
+            Bit = 1
+          end
+        end
+        CR
+      "b.cr" => <<-CR,
+        enum Perm
+          def extra : Int32
+            1
+          end
+        end
+
+        @[Flags]
+        enum ReopenPlain
+          def extra : Int32
+            2
+          end
+        end
+        CR
+    })
+
+    color = map.lookup_path("Color").not_nil!
+    map.flags_enum?(color).should be_false
+    map[color].members["hidden?"].first.item.doc.should eq ":nodoc:"
+    http_sites = map[color].members["http_server?"]
+    http_sites.size.should eq 2
+    # Generated predicate precedes the later user override (`previous_def` order).
+    http_sites[0].item.origin.macro?.should be_true
+    http_sites[0].item.doc.should eq "Returns `true` if this enum value equals `HTTPServer`"
+    http_sites[0].item.signature.not_nil!.return_type.should eq "Bool"
+    http_sites[0].item.name_range.should eq map[color].members["HTTPServer"].first.item.name_range
+    http_sites[1].item.origin.source?.should be_true
+    map[color].members.has_key?("all?").should be_true
+    map[color].members.has_key?("None").should be_false
+
+    # Member after user `def` appends after it (member predicate overrides earlier def).
+    ov = map.lookup_path("OverrideAfter").not_nil!
+    ov_sites = map[ov].members["x?"]
+    ov_sites.size.should eq 2
+    ov_sites[0].item.origin.source?.should be_true
+    ov_sites[1].item.origin.macro?.should be_true
+
+    # `@[Flags]`: preserves flags across reopening, adds `None`/`none?`/`All` once, skips invalid non-lib `all?`.
+    perm = map.lookup_path("Perm").not_nil!
+    map.flags_enum?(perm).should be_true
+    map[perm].members["None"].size.should eq 1
+    map[perm].members["none?"].size.should eq 1
+    map[perm].members["read?"].first.item.doc.should eq "Returns `true` if this enum value contains `Read`"
+    map[perm].members.has_key?("all?").should be_false
+    map[perm].members["None"].first.item.name_range.should eq map[perm].sites.first.item.name_range
+    map[perm].members["none?"].first.item.name_range.should eq map[perm].sites.first.item.name_range
+
+    # `@[::Flags] private enum` with explicit `None = 0`: no duplicate `None` or `none?`, adds `All`.
+    secret = map.lookup_path("SecretFlags", file: f0).not_nil!
+    map.flags_enum?(secret).should be_true
+    map[secret].members["None"].size.should eq 1
+    map[secret].members["none?"].size.should eq 1
+    map[secret].members["none?"].first.item.name_range.should eq map[secret].members["None"].first.item.name_range
+    map[secret].members["All"].size.should eq 1
+    map[secret].members["alpha?"].size.should eq 1
+
+    # Reopening a non-flags enum with `@[Flags]` does not retroactively turn it into flags.
+    plain = map.lookup_path("ReopenPlain").not_nil!
+    map.flags_enum?(plain).should be_false
+    map[plain].members.has_key?("None").should be_false
+    map[plain].members.has_key?("All").should be_false
+    map[plain].members.has_key?("none?").should be_false
+
+    # `lib` enums: regular, explicit `All` (gets `all?` in lib), and auto `None`/`All`/`none?`.
+    lib_reg = map.lookup_path("LibDemo::Regular").not_nil!
+    map[lib_reg].members["la?"].size.should eq 1
+    lib_all = map.lookup_path("LibDemo::FlagsWithAll").not_nil!
+    map.flags_enum?(lib_all).should be_true
+    map[lib_all].members["none?"].size.should eq 1
+    map[lib_all].members["fa?"].size.should eq 1
+    map[lib_all].members["all?"].size.should eq 1
+    lib_auto = map.lookup_path("LibDemo::FlagsAuto").not_nil!
+    map[lib_auto].members["None"].size.should eq 1
+    map[lib_auto].members["All"].size.should eq 1
+    map[lib_auto].members["none?"].size.should eq 1
+    map[lib_auto].members["bit?"].size.should eq 1
+    map[lib_auto].members.has_key?("all?").should be_false
+  end
+
+  it "registers predicates for conditional enum members under every matching flag set and syncs ranges on move" do
+    src = <<-CR
+      @[Flags]
+      enum PlatformFlag
+        {% if flag?(:linux) %}
+          Signal = 1
+        {% else %}
+          Signal = 2
+        {% end %}
+      end
+      CR
+    linux_map = build({"a.cr" => src}, flags: Set{"linux"})
+    mac_map = build({"a.cr" => src}, flags: Set{"darwin"})
+    {linux_map, mac_map}.each do |m|
+      pf = m.lookup_path("PlatformFlag").not_nil!
+      m[pf].members["Signal"].size.should eq 1
+      m[pf].members["signal?"].size.should eq 1
+      m[pf].members["None"].size.should eq 1
+      m[pf].members["none?"].size.should eq 1
+    end
+
+    # Moving source items in place + `positions_changed` keeps derived predicates and `None`/`All`/`none?` aligned.
+    parser = Syntax::Parser.new
+    old_tree = Items::Lower.lower(parser.parse(src))
+    shifted_tree = Items::Lower.lower(parser.parse("\n\n\n" + src))
+    move_map = DefMap.new(Set{"linux"})
+    move_map.add_file(FileId.new(0_u32), old_tree)
+    pf_id = move_map.lookup_path("PlatformFlag").not_nil!
+    old_sig_range = move_map[pf_id].members["signal?"].first.item.name_range
+    old_none_range = move_map[pf_id].members["none?"].first.item.name_range
+
+    old_tree.move_to(shifted_tree)
+    move_map.positions_changed
+
+    new_sig_range = move_map[pf_id].members["signal?"].first.item.name_range
+    new_none_range = move_map[pf_id].members["none?"].first.item.name_range
+    new_sig_range.start.should eq(old_sig_range.start + 3)
+    new_none_range.start.should eq(old_none_range.start + 3)
+    move_map[pf_id].members["None"].first.item.name_range.should eq new_none_range
+    move_map[pf_id].members["All"].first.item.name_range.should eq new_none_range
+  end
 end

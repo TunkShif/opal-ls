@@ -1,0 +1,71 @@
+name = "enum_macro_registration"
+fixture = "conformance_semantics/enum_macro_registration"
+entry_file = "src/app.cr"
+tags = ["portable", "conformance", "semantics"]
+
+[[steps]]
+action = "annotated"
+file = "src/app.cr"
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 104
+text = "  Errno::"
+
+[[steps]]
+action = "completion"
+name = "Errno:: completion lists macro-generated stdlib errno constants"
+file = "src/app.cr"
+line = 104
+col = 9
+expect_includes = ["NONE", "ENOENT", "EPERM", "E2BIG"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 104
+text = "  err."
+
+[[steps]]
+action = "completion"
+name = "Errno instance completion lists macro-generated predicate methods"
+file = "src/app.cr"
+line = 104
+col = 6
+expect_includes = ["none?", "enoent?", "eperm?", "e2_big?"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 104
+text = "  AccessMask::"
+
+[[steps]]
+action = "completion"
+name = "@[::Flags] enum completion lists macro members plus None and All"
+file = "src/app.cr"
+line = 104
+col = 14
+expect_includes = ["Read", "Write", "Exec", "None", "All"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 104
+text = "  mask."
+
+[[steps]]
+action = "completion"
+name = "@[::Flags] enum instance completion lists predicates and none? without all?"
+file = "src/app.cr"
+line = 104
+col = 7
+expect_includes = ["read?", "write?", "exec?", "none?"]
+expect_excludes = ["all?"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 104
+text = "  # scratch_enum"
