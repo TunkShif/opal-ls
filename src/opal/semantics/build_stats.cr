@@ -17,6 +17,10 @@ module Opal::Semantics
     getter? bytes_capped : Bool
     getter? timed_out : Bool
     getter? root_capped : Bool
+    # Individual expansions that exceeded their per-expansion output limit
+    # (`MAX_OUTPUT` / `STDLIB_MAX_OUTPUT`), tracked separately from aggregate
+    # build caps (`bytes_capped?` / `any_capped?`).
+    getter output_capped_expansions : Int32
 
     ZERO = BuildStats.new
 
@@ -29,6 +33,7 @@ module Opal::Semantics
       @bytes_capped : Bool = false,
       @timed_out : Bool = false,
       @root_capped : Bool = false,
+      @output_capped_expansions : Int32 = 0,
     )
     end
 
@@ -46,6 +51,7 @@ module Opal::Semantics
         bytes_capped? || other.bytes_capped?,
         timed_out? || other.timed_out?,
         root_capped? || other.root_capped?,
+        @output_capped_expansions + other.output_capped_expansions,
       )
     end
 
@@ -53,6 +59,7 @@ module Opal::Semantics
       io << "expansions " << @expansions
       io << ", " << @expansion_bytes << " bytes"
       io << ", " << @failed << " failed"
+      io << ", " << @output_capped_expansions << " output-capped" if @output_capped_expansions > 0
       io << ", capped" if capped?
       io << ", hooks capped" if hooks_capped?
       io << ", bytes capped" if bytes_capped?

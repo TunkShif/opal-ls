@@ -9,8 +9,9 @@ module Opal::Macros
   class Failed < Exception
     getter range : TextRange?
     getter in_caller : Bool
+    getter? output_limit : Bool
 
-    def initialize(message : String, @range : TextRange? = nil, @in_caller : Bool = false)
+    def initialize(message : String, @range : TextRange? = nil, @in_caller : Bool = false, @output_limit : Bool = false)
       super(message)
     end
   end

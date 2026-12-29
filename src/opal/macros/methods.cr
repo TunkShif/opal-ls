@@ -363,7 +363,7 @@ module Opal::Macros
       when "empty?"   then BoolV.new(s.empty?)
       when "+"
         rhs = char_or_str0.call
-        fail!("macro expansion exceeded #{@max_output} bytes", node) if s.bytesize.to_i64 + rhs.bytesize.to_i64 > @max_output
+        fail!("macro expansion exceeded #{@max_output} bytes", node, output_limit: true) if s.bytesize.to_i64 + rhs.bytesize.to_i64 > @max_output
         StrV.new(s + rhs)
       when "*"
         n = arg0.call
@@ -372,12 +372,12 @@ module Opal::Macros
         fail!("negative count for '*'", node) if count < 0
         bytes = s.bytesize.to_i64
         if bytes > 0 && count > @max_output.to_i64 // bytes
-          fail!("macro expansion exceeded #{@max_output} bytes", node)
+          fail!("macro expansion exceeded #{@max_output} bytes", node, output_limit: true)
         end
         StrV.new(bytes == 0 || count == 0 ? "" : s * count.to_i)
       when "<<"
         rhs = char_or_str0.call
-        fail!("macro expansion exceeded #{@max_output} bytes", node) if s.bytesize.to_i64 + rhs.bytesize.to_i64 > @max_output
+        fail!("macro expansion exceeded #{@max_output} bytes", node, output_limit: true) if s.bytesize.to_i64 + rhs.bytesize.to_i64 > @max_output
         StrV.new(s + rhs)
       when "<=>" then NumV.new((s <=> str0.call).to_i64)
       when "<"   then BoolV.new(s < str0.call)
@@ -443,7 +443,7 @@ module Opal::Macros
       when "strip" then StrV.new(s.strip)
       when "ljust", "rjust"
         raw = args[0]?.try(&.as?(NumV)).try(&.num.to_i64) || 0_i64
-        fail!("macro expansion exceeded #{@max_output} bytes", node) if raw > @max_output
+        fail!("macro expansion exceeded #{@max_output} bytes", node, output_limit: true) if raw > @max_output
         n = raw <= 0 ? 0 : raw.to_i
         pad = args[1]?.try { |v| string_text(v).each_char.first? || ' ' } || ' '
         name == "ljust" ? StrV.new(s.ljust(n, pad)) : StrV.new(s.rjust(n, pad))

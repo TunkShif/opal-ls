@@ -51,7 +51,11 @@ module Opal::Macros
     end
   end
 
-  record Failure, message : String, range : TextRange?, in_caller : Bool
+  record Failure, message : String, range : TextRange?, in_caller : Bool, output_limit : Bool = false do
+    def output_limit? : Bool
+      output_limit
+    end
+  end
 
   record Result, text : String?, failure : Failure?, skipped_file : Bool = false do
     def ok? : Bool
@@ -187,7 +191,7 @@ module Opal::Macros
       raise ex
     rescue f : Failed
       restore_vars(vars, saved)
-      {nil, Failure.new(f.message || "expansion failed", f.range, f.in_caller), false}
+      {nil, Failure.new(f.message || "expansion failed", f.range, f.in_caller, output_limit: f.output_limit?), false}
     rescue ex : Exception
       restore_vars(vars, saved)
       Log.warn { "macro internal error in #{interp.file}:#{interp.line}: #{ex.class.name}: #{ex.message}" }
@@ -240,7 +244,7 @@ module Opal::Macros
 
       def write(slice : Bytes) : Nil
         if @written + slice.size > @limit
-          raise Failed.new("macro expansion exceeded #{@max_output} bytes")
+          raise Failed.new("macro expansion exceeded #{@max_output} bytes", output_limit: true)
         end
         @mem.write(slice)
         @written += slice.size
@@ -400,8 +404,8 @@ module Opal::Macros
       node.tree.same?(@call.tree) && @call.range.covers?(node.range)
     end
 
-    def fail!(message : String, node : Syntax::Node? = nil, in_caller : Bool = false) : NoReturn
-      raise Failed.new(message, node.try(&.range), in_caller)
+    def fail!(message : String, node : Syntax::Node? = nil, in_caller : Bool = false, *, output_limit : Bool = false) : NoReturn
+      raise Failed.new(message, node.try(&.range), in_caller, output_limit: output_limit)
     end
 
     def step!(node : Syntax::Node? = nil) : Nil
@@ -416,13 +420,13 @@ module Opal::Macros
     end
 
     private def check_string_size(text : String) : String
-      fail!("macro expansion exceeded #{@max_output} bytes") if text.bytesize > @max_output
+      fail!("macro expansion exceeded #{@max_output} bytes", output_limit: true) if text.bytesize > @max_output
       text
     end
 
     def write(text : String, kind : SpanKind = SpanKind::CallSite, file : FileId? = nil, src_range : TextRange? = nil, from_yield : Bool = false) : Nil
       if @io.size.to_i64 + text.bytesize.to_i64 > @max_output
-        fail!("macro expansion exceeded #{@max_output} bytes")
+        fail!("macro expansion exceeded #{@max_output} bytes", output_limit: true)
       end
       if rec = @recorder
         out_start = @io.size.to_u32

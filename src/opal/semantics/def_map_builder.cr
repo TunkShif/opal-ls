@@ -51,7 +51,8 @@ module Opal::Semantics
       reads : Array(HostRead),
       failed : Bool = false,
       skipped_file : Bool = false,
-      raw_tree : Items::ItemTree? = nil
+      raw_tree : Items::ItemTree? = nil,
+      output_capped : Bool = false
 
     getter hits = 0
     getter misses = 0
@@ -219,6 +220,7 @@ module Opal::Semantics
     MAX_EXPANSIONS          =  50_000
     STEP_LIMIT              = 100_000
     MAX_OUTPUT              = 256 * 1024
+    STDLIB_MAX_OUTPUT       = 1024 * 1024
     MAX_FINISHED_HOOKS      =  5_000
     MAX_FINISHED_EXPANSIONS = 10_000
     MAX_NESTED_PER_ROOT     =  2_000
@@ -265,6 +267,7 @@ module Opal::Semantics
     @root_capped_this_root = false
     @deadline : Time::Instant? = nil
     @failed_expansions = 0
+    @output_capped_expansions = 0
     @expansion_bytes = 0_i64
     @expansions_capped = false
     @hooks_capped = false
@@ -338,6 +341,8 @@ module Opal::Semantics
       @max_nested_per_root : Int32 = MAX_NESTED_PER_ROOT,
       @max_expansion_bytes : Int64 = MAX_EXPANSION_BYTES,
       @max_expansion_time : Time::Span? = MAX_EXPANSION_TIME,
+      @max_output : Int32 = MAX_OUTPUT,
+      @stdlib_max_output : Int32 = STDLIB_MAX_OUTPUT,
       @on_failure : Proc(ExpansionFailure, Nil)? = nil,
       @on_yield : Proc(Nil)? = nil,
       @yield_interval : Time::Span = DEFAULT_YIELD_INTERVAL,
@@ -350,6 +355,14 @@ module Opal::Semantics
       @node_loader = ->(site : Site) { load_site_node(@def_map, site) }
     end
 
+    private def max_output_for_inline(file : FileId) : Int32
+      @stdlib_file.call(file) ? @stdlib_max_output : @max_output
+    end
+
+    private def max_output_for_call(macro_file : FileId, call_file : FileId) : Int32
+      (@stdlib_file.call(macro_file) && @stdlib_file.call(call_file)) ? @stdlib_max_output : @max_output
+    end
+
     private def record_failure(
       phase : String,
       reason : String?,
@@ -359,8 +372,11 @@ module Opal::Semantics
       call_range : TextRange,
       depth : Int32,
       snippet : String? = nil,
+      *,
+      output_capped : Bool = false,
     ) : Nil
       @failed_expansions += 1
+      @output_capped_expansions += 1 if output_capped
       cb = @on_failure || return
       call_path = @file_path.call(call_file)
       macro_path = macro_file.try { |f| @file_path.call(f) }
@@ -400,6 +416,7 @@ module Opal::Semantics
       @root_nested_expansions = 0
       @root_capped_this_root = false
       @failed_expansions = 0
+      @output_capped_expansions = 0
       @expansion_bytes = 0_i64
       @expansions_capped = false
       @hooks_capped = false
@@ -466,6 +483,7 @@ module Opal::Semantics
         @bytes_capped,
         @timed_out,
         @root_capped,
+        @output_capped_expansions,
       )
     end
 
@@ -795,7 +813,7 @@ module Opal::Semantics
       end
       call_file_arg = parent_span_map ? VIRTUAL_FILE_ID : file
       macro_file_arg = exp.macro_site.item.expansion ? VIRTUAL_FILE_ID : exp.macro_site.file
-      res = Macros::Expander.new(host, step_limit: STEP_LIMIT, max_output: MAX_OUTPUT, stdout_io: @stdout_io)
+      res = Macros::Expander.new(host, step_limit: STEP_LIMIT, max_output: max_output_for_call(exp.macro_site.file, file), stdout_io: @stdout_io)
         .expand_with_spans(macro_def, new_call_node, file_str, call_file_arg, macro_file_arg, caller_host: caller_host)
       return reject_false(EarlyCutoffReject::ExpansionFailed) unless res.ok?
       return reject_false(EarlyCutoffReject::ExpansionSideEffect) if res.skipped_file?
@@ -1877,7 +1895,7 @@ module Opal::Semantics
             if hit = lookup_cached_expansion(cache, cache_key, persistable: persistable)
               if hit.failed
                 record_method_reflection_reads(hit.reads)
-                record_failure("call_cached_failure", "cached failure", call.name, macro_site.file, real_call_file, real_call_range, depth)
+                record_failure("call_cached_failure", "cached failure", call.name, macro_site.file, real_call_file, real_call_range, depth, output_capped: hit.output_capped)
                 return false
               end
               text = hit.text
@@ -1923,14 +1941,15 @@ module Opal::Semantics
           call_file_arg = parent_span_map ? VIRTUAL_FILE_ID : call_file
           macro_file_arg = macro_site.item.expansion ? VIRTUAL_FILE_ID : macro_site.file
 
-          res = Macros::Expander.new(decl_host, step_limit: STEP_LIMIT, max_output: MAX_OUTPUT, stdout_io: @stdout_io)
+          res = Macros::Expander.new(decl_host, step_limit: STEP_LIMIT, max_output: max_output_for_call(macro_site.file, real_call_file), stdout_io: @stdout_io)
             .expand_with_spans(macro_def, call_node, file_str, call_file_arg, macro_file_arg, caller_host: caller_host)
           all_reads = DeclHost.dedupe_reads(caller_host ? (caller_host.reads + decl_host.reads) : decl_host.reads)
           unless res.ok?
+            out_cap = !!(res.failure.try(&.output_limit?))
             record_method_reflection_reads(all_reads)
-            record_failure("call_eval", res.failure.try(&.message), call.name, macro_site.file, real_call_file, real_call_range, depth)
+            record_failure("call_eval", res.failure.try(&.message), call.name, macro_site.file, real_call_file, real_call_range, depth, output_capped: out_cap)
             if depth == 0 && cache_key && (cache = @cache)
-              cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, all_reads, failed: true))
+              cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, all_reads, failed: true, output_capped: out_cap))
             end
             return false
           end
@@ -2484,7 +2503,7 @@ module Opal::Semantics
           if hit = lookup_cached_expansion(cache, cache_key, persistable: true)
             if hit.failed
               record_method_reflection_reads(hit.reads)
-              record_failure("inline_cached_failure", "cached failure", inline_label(im.kind), real_file, real_file, real_range, depth)
+              record_failure("inline_cached_failure", "cached failure", inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: hit.output_capped)
               return false
             end
             text = hit.text
@@ -2515,16 +2534,17 @@ module Opal::Semantics
           file_str = @file_path.call(real_file) || ""
           call_file_arg = parent_span_map ? VIRTUAL_FILE_ID : file
 
-          res = Macros::Expander.new(decl_host, step_limit: STEP_LIMIT, max_output: MAX_OUTPUT, stdout_io: @stdout_io)
+          res = Macros::Expander.new(decl_host, step_limit: STEP_LIMIT, max_output: max_output_for_inline(real_file), stdout_io: @stdout_io)
             .expand_inline_with_spans(node, file_str, call_file_arg, vars: inline_vars)
           got = res.text
           span_map = res.span_map
           unless res.ok? && got && span_map
+            out_cap = !!(res.failure.try(&.output_limit?))
             deduped = DeclHost.dedupe_reads(decl_host.reads)
             record_method_reflection_reads(deduped)
-            record_failure("inline_eval", res.failure.try(&.message), inline_label(im.kind), real_file, real_file, real_range, depth)
+            record_failure("inline_eval", res.failure.try(&.message), inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: out_cap)
             if depth == 0 && cache_key && (cache = @cache)
-              cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true))
+              cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true, output_capped: out_cap))
             end
             return false
           end
@@ -2670,7 +2690,7 @@ module Opal::Semantics
             if hit = lookup_cached_expansion(cache, cache_key, persistable: persistable)
               if hit.failed
                 record_method_reflection_reads(hit.reads)
-                record_failure("hook_cached_failure", "cached failure", hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth)
+                record_failure("hook_cached_failure", "cached failure", hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, output_capped: hit.output_capped)
                 return
               end
               text = hit.text
@@ -2697,16 +2717,17 @@ module Opal::Semantics
           trigger_file_arg = parent_span_map ? VIRTUAL_FILE_ID : trigger_file
           macro_file_arg = hook_site.item.expansion ? VIRTUAL_FILE_ID : hook_site.file
 
-          res = Macros::Expander.new(decl_host, step_limit: STEP_LIMIT, max_output: MAX_OUTPUT, stdout_io: @stdout_io)
+          res = Macros::Expander.new(decl_host, step_limit: STEP_LIMIT, max_output: max_output_for_call(hook_site.file, real_trigger_file), stdout_io: @stdout_io)
             .expand_hook_with_spans(macro_def, trigger_node, file_str, trigger_file_arg, trigger_range, macro_file_arg, args: args)
           got = res.text
           span_map = res.span_map
           unless res.ok? && got && span_map
+            out_cap = !!(res.failure.try(&.output_limit?))
             deduped = DeclHost.dedupe_reads(decl_host.reads)
             record_method_reflection_reads(deduped)
-            record_failure("hook_eval", res.failure.try(&.message), hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth)
+            record_failure("hook_eval", res.failure.try(&.message), hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, output_capped: out_cap)
             if depth == 0 && cache_key && (cache = @cache)
-              cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true))
+              cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true, output_capped: out_cap))
             end
             return
           end

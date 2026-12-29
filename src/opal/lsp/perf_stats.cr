@@ -151,21 +151,22 @@ module Opal::LSP
           }
         end
         {
-          root:                 idx.project.root,
-          rebuilds:             idx.rebuilds,
-          expansions:           s.expansions,
-          expansion_bytes:      s.expansion_bytes,
-          failed_expansions:    s.failed,
-          capped:               s.capped?,
-          hooks_capped:         s.hooks_capped?,
-          bytes_capped:         s.bytes_capped?,
-          timed_out:            s.timed_out?,
-          root_capped:          s.root_capped?,
-          expansion_cache_hits: idx.expansion_cache.hits,
-          expansion_cache_miss: idx.expansion_cache.misses,
-          expansion_cache_disk: idx.expansion_cache.persistent_hits,
-          update_reasons:       idx.update_reason_counts,
-          recent_invalidations: recent,
+          root:                     idx.project.root,
+          rebuilds:                 idx.rebuilds,
+          expansions:               s.expansions,
+          expansion_bytes:          s.expansion_bytes,
+          failed_expansions:        s.failed,
+          output_capped_expansions: s.output_capped_expansions,
+          capped:                   s.capped?,
+          hooks_capped:             s.hooks_capped?,
+          bytes_capped:             s.bytes_capped?,
+          timed_out:                s.timed_out?,
+          root_capped:              s.root_capped?,
+          expansion_cache_hits:     idx.expansion_cache.hits,
+          expansion_cache_miss:     idx.expansion_cache.misses,
+          expansion_cache_disk:     idx.expansion_cache.persistent_hits,
+          update_reasons:           idx.update_reason_counts,
+          recent_invalidations:     recent,
         }
       end
       result = {

@@ -40,6 +40,8 @@ private def build_in_memory(
   max_nested_per_root : Int32 = DefMapBuilder::MAX_NESTED_PER_ROOT,
   max_expansion_bytes : Int64 = DefMapBuilder::MAX_EXPANSION_BYTES,
   max_expansion_time : Time::Span? = DefMapBuilder::MAX_EXPANSION_TIME,
+  max_output : Int32 = DefMapBuilder::MAX_OUTPUT,
+  stdlib_max_output : Int32 = DefMapBuilder::STDLIB_MAX_OUTPUT,
   stdout_io : IO? = nil,
 ) : {DefMap, DefMapBuilder, Hash(String, FileId), Hash(FileId, Items::ItemTree)}
   parser = Syntax::Parser.new
@@ -84,6 +86,8 @@ private def build_in_memory(
     max_nested_per_root: max_nested_per_root,
     max_expansion_bytes: max_expansion_bytes,
     max_expansion_time: max_expansion_time,
+    max_output: max_output,
+    stdlib_max_output: stdlib_max_output,
     stdout_io: stdout_io,
   )
   map = builder.build(roots.map { |r| path_to_id[r] })
@@ -5892,5 +5896,79 @@ describe "DefMapBuilder generic hook type parameters" do
     map.lookup_member(host, "captured_foo").size.should eq 1
     # Only the file parse (1), pinned NodeV tree (<= 1), and cached expansion trees stay live.
     (after - before).should be <= map.expansions.cached_tree_count + 4
+  end
+
+  it "expands early prelude numeric macros against seeded intrinsic types before int.cr is walked" do
+    # Mirrors stdlib primitives.cr:428 which resolves Int32..Float64 and checks `type < Int`
+    # before `int.cr` / `float.cr` declare those structs.
+    src = <<-CR
+      {% begin %}
+        {% for name, type in {to_i: Int32, to_f: Float64} %}
+          struct Int32
+            {% if type < Int %}
+              def {{name.id}}_int : {{type}}
+              end
+            {% else %}
+              def {{name.id}}_float : {{type}}
+              end
+            {% end %}
+          end
+        {% end %}
+      {% end %}
+      CR
+    cache = ExpansionCache.new
+    map, _, _, _ = build_in_memory({"/std/primitives.cr" => src}, ["/std/primitives.cr"],
+      cache: cache, stdlib_paths: Set{"/std/primitives.cr"})
+    int32 = map.lookup_path("Int32").not_nil!
+    map.lookup_member(int32, "to_i_int").size.should eq 1
+    map.lookup_member(int32, "to_f_float").size.should eq 1
+    map.stats.failed.should eq 0
+
+    # Rebuilding with the same session ExpansionCache hits the cached expansion cleanly.
+    map2, _, _, _ = build_in_memory({"/std/primitives.cr" => src}, ["/std/primitives.cr"],
+      cache: cache, stdlib_paths: Set{"/std/primitives.cr"})
+    map2.lookup_member(map2.lookup_path("Int32").not_nil!, "to_i_int").size.should eq 1
+    cache.hits.should be >= 1
+  end
+
+  it "applies stdlib_max_output only to verified stdlib files and tracks output_capped_expansions separately from build caps" do
+    # Generates ~900 bytes of source: exceeds 512-byte project cap, fits inside 2048-byte stdlib cap.
+    src = <<-CR
+      class Box
+        {% for i in (0...30) %}
+          def generated_method_{{i}} : Int32
+            {{i}}
+          end
+        {% end %}
+      end
+      CR
+
+    # Verified stdlib file succeeds within stdlib_max_output.
+    std_map, _, _, _ = build_in_memory({"/std/big.cr" => src}, ["/std/big.cr"],
+      stdlib_paths: Set{"/std/big.cr"}, max_output: 512, stdlib_max_output: 2048)
+    box_std = std_map.lookup_path("Box").not_nil!
+    std_map.lookup_member(box_std, "generated_method_29").size.should eq 1
+    std_map.stats.output_capped_expansions.should eq 0
+    std_map.stats.any_capped?.should be_false
+
+    # Workspace file stays bounded by max_output, reports output_capped_expansions,
+    # and does NOT trip aggregate bytes_capped? / any_capped?.
+    cache = ExpansionCache.new
+    proj_map, _, _, _ = build_in_memory({"/proj/big.cr" => src}, ["/proj/big.cr"],
+      cache: cache, max_output: 512, stdlib_max_output: 2048)
+    box_proj = proj_map.lookup_path("Box").not_nil!
+    proj_map.lookup_member(box_proj, "generated_method_29").should be_empty
+    proj_map.stats.failed.should eq 1
+    proj_map.stats.output_capped_expansions.should eq 1
+    proj_map.stats.bytes_capped?.should be_false
+    proj_map.stats.any_capped?.should be_false
+    proj_map.stats.to_s.should contain("1 output-capped")
+
+    # Cached failure preserves output_capped_expansions across rebuilds.
+    proj_map2, _, _, _ = build_in_memory({"/proj/big.cr" => src}, ["/proj/big.cr"],
+      cache: cache, max_output: 512, stdlib_max_output: 2048)
+    proj_map2.stats.output_capped_expansions.should eq 1
+    proj_map2.stats.any_capped?.should be_false
+    cache.hits.should be >= 1
   end
 end
