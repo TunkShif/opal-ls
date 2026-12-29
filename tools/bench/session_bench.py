@@ -105,25 +105,132 @@ def pick_files(root):
     return src_files, spec_files, other_files[:4], all_src
 
 
+def _scan_def_header_end(lines, start_idx, col):
+    """Returns (header_end_idx, single_line) for a `def` starting at start_idx."""
+    depth = 0
+    in_str = None
+    i = start_idx
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        c = col if i == start_idx else 0
+        line_len = len(line)
+        code_after_close = []
+        while c < line_len:
+            ch = line[c]
+            if in_str is not None:
+                if ch == "\\" and c + 1 < line_len:
+                    c += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+                c += 1
+                continue
+            if ch == "#":
+                break
+            if ch in ('"', "'"):
+                # Avoid mistaking char literal / symbol / type-var apostrophe unless closing exists;
+                # simple quoted string tracking is sufficient for Crystal parameter defaults.
+                in_str = ch
+                c += 1
+                continue
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                code_after_close.append(ch)
+            c += 1
+        in_str = None
+        if depth == 0:
+            tail = "".join(code_after_close).strip()
+            # Line continuation in return restriction or params (e.g. trailing `,`, `|`, `\`).
+            if tail.endswith((",", "|", "\\")):
+                i += 1
+                continue
+            single_line = bool(re.search(r"(?:^|;)\s*end\s*$", tail))
+            return i, single_line
+        i += 1
+    return None
+
+
 def find_def_body_line(text):
-    """Returns (line_idx, indent, def_line_idx, def_col) for a non-empty def body."""
+    """Returns (line_idx, indent, def_line_idx, def_col) for a non-empty plain def body.
+
+    Skips multiline parameter lists, empty defs, single-line defs, abstract defs,
+    and defs nested inside `record ... do ... end` or `macro ... end` blocks.
+    """
     lines = text.splitlines()
-    for i, line in enumerate(lines):
-        m = re.match(r"^(\s*)def\s+([a-z_][A-Za-z0-9_?!]*)", line)
+    skip_until_indent = None
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        indent_len = len(line) - len(line.lstrip())
+
+        if skip_until_indent is not None:
+            if stripped == "end" and indent_len <= skip_until_indent:
+                skip_until_indent = None
+            i += 1
+            continue
+
+        if re.match(r"^(?:(?:private|protected)\s+)?record\b", stripped):
+            rec_indent = indent_len
+            # Handle both single-line `record Foo, x : Int32 do` and multiline
+            # `record Foo,\n  x : Int32 do` blocks.
+            k = i
+            while k < n:
+                ks = lines[k].strip()
+                k_indent = len(lines[k]) - len(lines[k].lstrip())
+                if k > i and (not ks or (k_indent <= rec_indent and not ks.startswith("#"))):
+                    break
+                if re.search(r"\bdo(?:\s*\|[^|]*\|)?\s*(?:#.*)?$", ks):
+                    skip_until_indent = rec_indent
+                    i = k + 1
+                    break
+                if not ks.endswith(","):
+                    break
+                k += 1
+            if skip_until_indent is not None:
+                continue
+            i += 1
+            continue
+        if re.match(r"^(?:(?:private|protected)\s+)?macro\s+", stripped) and not re.search(r";\s*end\s*(?:#.*)?$", stripped):
+            skip_until_indent = indent_len
+            i += 1
+            continue
+
+        m = re.match(r"^(\s*)(?:(?:private|protected)\s+)?def\s+(?:self\.)?([a-z_][A-Za-z0-9_?!]*)", line)
         if not m:
+            i += 1
             continue
         base_indent = len(m.group(1))
         name_col = m.start(2)
-        for j in range(i + 1, min(i + 15, len(lines))):
+        header = _scan_def_header_end(lines, i, m.end(2))
+        if header is None:
+            i += 1
+            continue
+        header_end, single_line = header
+        if single_line:
+            i = header_end + 1
+            continue
+
+        for j in range(header_end + 1, min(header_end + 16, n)):
             body_line = lines[j]
-            stripped = body_line.strip()
-            if not stripped or stripped.startswith("#"):
+            b_stripped = body_line.strip()
+            if not b_stripped or b_stripped.startswith("#"):
                 continue
-            if stripped == "end":
+            if (
+                b_stripped == "end"
+                or b_stripped.startswith(("end ", "end#", "rescue", "ensure", "else", "{%", "{{"))
+            ):
                 break
             indent = body_line[:len(body_line) - len(body_line.lstrip())]
             if len(indent) > base_indent:
                 return j, indent, i, name_col
+            break
+        i = header_end + 1
     return None
 
 
@@ -135,6 +242,50 @@ def find_ident_pos(text, needles):
             if idx != -1:
                 return i, idx
     return None
+
+
+def _agg_update_reasons(perf_stats):
+    totals = {}
+    rebuilds = 0
+    if not isinstance(perf_stats, dict):
+        return totals, rebuilds
+    for idx in perf_stats.get("indexes", []):
+        rebuilds += idx.get("rebuilds", 0)
+        for k, v in (idx.get("update_reasons") or {}).items():
+            totals[k] = totals.get(k, 0) + v
+    return totals, rebuilds
+
+
+def _diff_edit_loop_perf(before, after):
+    b_reasons, b_rebuilds = _agg_update_reasons(before)
+    a_reasons, a_rebuilds = _agg_update_reasons(after)
+    delta_reasons = {}
+    unexpected = {}
+    for k, v in a_reasons.items():
+        d = v - b_reasons.get(k, 0)
+        if d > 0:
+            delta_reasons[k] = d
+            if k.startswith(("rebuild_", "invalidate_")):
+                unexpected[k] = d
+    b_restarts = (before or {}).get("warmup", {}).get("restarts", 0)
+    a_restarts = (after or {}).get("warmup", {}).get("restarts", 0)
+    recent_new = []
+    seen = set()
+    for idx in (before or {}).get("indexes", []):
+        for ev in idx.get("recent_invalidations") or []:
+            seen.add((ev.get("timestamp_ms"), ev.get("file"), ev.get("reason"), ev.get("detail")))
+    for idx in (after or {}).get("indexes", []):
+        for ev in idx.get("recent_invalidations") or []:
+            key = (ev.get("timestamp_ms"), ev.get("file"), ev.get("reason"), ev.get("detail"))
+            if key not in seen:
+                recent_new.append(ev)
+    return {
+        "rebuilds_delta": a_rebuilds - b_rebuilds,
+        "warmup_restarts_delta": a_restarts - b_restarts,
+        "update_reasons": delta_reasons,
+        "unexpected_rebuilds": unexpected,
+        "recent_invalidations": recent_new,
+    }
 
 
 def record_latency(lat, method, ms):
@@ -265,11 +416,16 @@ def run_benchmark(args):
                     opened.append(p)
                 break
 
+        edit_loop_perf = None
         if edit_file and edit_info:
             body_line, indent, def_line, def_col = edit_info
             orig_text = opened_texts[edit_file]
             total_lines = orig_text.count("\n") + 1
-            prev_inserted = ""
+            perf_before_edits = None
+            try:
+                perf_before_edits = c.request("opal/perfStats", {}, timeout=30)
+            except Exception:
+                pass
             for i in range(args.edits):
                 marker = f"{indent}_bench_v = {i} # edit {i}\n"
                 if i == 0:
@@ -298,7 +454,6 @@ def run_benchmark(args):
                                   "end": {"line": body_line + 1, "character": 0}},
                         "text": marker,
                     }])
-                prev_inserted = marker
                 timed_request(c, latencies, "textDocument/inlayHint", {
                     "textDocument": {"uri": "file://" + edit_file},
                     "range": {"start": {"line": max(0, def_line - 2), "character": 0},
@@ -308,7 +463,21 @@ def run_benchmark(args):
                 timed_request(c, latencies, "textDocument/completion", c.at(edit_file, body_line, len(indent) + 10))
             # Restore original text.
             c.change(edit_file, orig_text)
-        snapshot("edit_loop", {"edits": args.edits, "file": os.path.relpath(edit_file, root) if edit_file else None})
+            try:
+                perf_after_edits = c.request("opal/perfStats", {}, timeout=30)
+                edit_loop_perf = _diff_edit_loop_perf(perf_before_edits, perf_after_edits)
+            except Exception:
+                pass
+        edit_extra = {
+            "edits": args.edits,
+            "file": os.path.relpath(edit_file, root) if edit_file else None,
+        }
+        if edit_info:
+            edit_extra["def_line"] = edit_info[2] + 1
+            edit_extra["body_line"] = edit_info[0] + 1
+        if edit_loop_perf:
+            edit_extra["perf_delta"] = edit_loop_perf
+        snapshot("edit_loop", edit_extra)
 
         # Phase 6: open_close_churn
         churn_candidates = [p for p in all_src if p not in opened_texts][:args.churn]
@@ -432,8 +601,70 @@ def print_report(report):
     for method, d in report["latencies"].items():
         print(f"  {method:34} {d['n']:5d} {d['p50_ms']:7.1f} {d['p95_ms']:7.1f} {d['p99_ms']:7.1f} {d['max_ms']:7.1f}")
     ps = report.get("perf_stats")
-    if isinstance(ps, dict) and "capturing_names_rebuilds" in ps:
-        print(f"\nServer perf stats: capturing_names_rebuilds={ps['capturing_names_rebuilds']}")
+    if isinstance(ps, dict):
+        print("\nServer perf stats:")
+        if "capturing_names_rebuilds" in ps:
+            print(f"  capturing_names_rebuilds={ps['capturing_names_rebuilds']}")
+        reasons, total_rebuilds = _agg_update_reasons(ps)
+        if reasons or total_rebuilds:
+            non_zero = {k: v for k, v in sorted(reasons.items()) if v}
+            print(f"  index rebuilds={total_rebuilds}  update_reasons={non_zero}")
+        recent = []
+        for idx in ps.get("indexes", []):
+            recent.extend(idx.get("recent_invalidations") or [])
+        if recent:
+            print(f"  recent_invalidations ({len(recent)}):")
+            for ev in recent[-6:]:
+                print(
+                    f"    {ev.get('file')}: {ev.get('reason')} "
+                    f"(detail={ev.get('detail')}, has_error={ev.get('has_error')})"
+                )
+        wu = ps.get("warmup")
+        if isinstance(wu, dict):
+            print(
+                f"  warmup: enabled={wu.get('enabled')} done={wu.get('done')} "
+                f"bodies={wu.get('bodies')} restarts={wu.get('restarts')} "
+                f"aborted_slices={wu.get('aborted_slices')} incomplete={wu.get('incomplete_bodies')}"
+            )
+        typ = ps.get("typing")
+        if isinstance(typ, dict):
+            print(
+                f"  typing: created={typ.get('created')} discarded={typ.get('discarded')} "
+                f"summaries_discarded={typ.get('summaries_discarded')} "
+                f"selective_inv={typ.get('selective_invalidations')} "
+                f"summaries_inv={typ.get('summaries_invalidated')}"
+            )
+        slow = ps.get("slow_requests") or []
+        if slow:
+            top_slow = sorted(slow, key=lambda e: -e.get("total_ms", 0))[:5]
+            print(f"  slow_requests ({len(slow)} total, top {len(top_slow)}):")
+            for ev in top_slow:
+                print(
+                    f"    {ev.get('method')}: {ev.get('total_ms')}ms "
+                    f"(def_map={ev.get('def_map_ms')} lower={ev.get('lower_ms')} "
+                    f"infer={ev.get('infer_ms')} other={ev.get('other_ms')})"
+                )
+
+    for p in report["phases"]:
+        if p["phase"] == "edit_loop":
+            extra = p.get("extra") or {}
+            pd = extra.get("perf_delta")
+            if isinstance(pd, dict):
+                unexp = pd.get("unexpected_rebuilds") or {}
+                print(
+                    f"\nedit_loop check ({extra.get('file')}:{extra.get('body_line')}): "
+                    f"rebuilds_delta={pd.get('rebuilds_delta')} "
+                    f"warmup_restarts_delta={pd.get('warmup_restarts_delta')} "
+                    f"update_reasons={pd.get('update_reasons')}"
+                )
+                if unexp or pd.get("rebuilds_delta", 0) > 0:
+                    print(f"  WARNING: unexpected DefMap rebuilds during edit_loop: {unexp}")
+                    rec = pd.get("recent_invalidations") or []
+                    for ev in rec[-6:]:
+                        print(
+                            f"    {ev.get('file')}: {ev.get('reason')} "
+                            f"(detail={ev.get('detail')}, has_error={ev.get('has_error')})"
+                        )
 
 
 def compare_reports(before_path: str, after_path: str) -> None:
