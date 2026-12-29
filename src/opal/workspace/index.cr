@@ -1,5 +1,6 @@
 require "./project"
-require "../base/memory"
+require "../platform/memory"
+require "../platform/parallel"
 require "../base/phase_timer"
 require "../vfs"
 require "../semantics/def_map"
@@ -992,46 +993,16 @@ module Opal::Workspace
         entry.requires.each { |r| todo << r if seen.add?(r) && !@entries.has_key?(id_of(r)) }
         nil
       end
-      if workers <= 1
-        Syntax::Parser.borrow do |parser|
-          while path = todo.shift?
-            add.call(load_file(parser, path))
-            yield
-          end
-        end
-        return
-      end
-
-      # Every send happens with fewer than CAPACITY paths in flight, so
-      # neither channel's buffer is ever full: no send blocks.
-      capacity = 4096
-      queue = Channel(String).new(capacity)
-      results = Channel(Loaded).new(capacity)
-      ctx = Fiber::ExecutionContext::Parallel.new("opal-index", workers)
-      workers.times { ctx.spawn { index_worker(queue, results) } }
-      in_flight = 0
-      loop do
-        while in_flight < capacity && (path = todo.shift?)
-          queue.send(path)
-          in_flight += 1
-        end
-        break if in_flight == 0
-        add.call(results.receive)
-        in_flight -= 1
+      Platform::Parallel.work_queue(
+        "opal-index",
+        workers,
+        next_item: -> { todo.shift? },
+        acquire: -> { Syntax::Parser.checkout },
+        release: ->(parser : Syntax::Parser) { Syntax::Parser.checkin(parser) },
+        work: ->(parser : Syntax::Parser, path : String) { load_file(parser, path) },
+      ) do |loaded|
+        add.call(loaded)
         yield
-      end
-      queue.close
-    end
-
-    # Kept in separate methods on purpose: Crystal closures capture
-    # *method-level* variables, so a `parser = ...` local declared anywhere in
-    # `index_files` would be one variable shared by every spawned block, i.e.
-    # one TSParser used from many threads at once.
-    private def index_worker(queue : Channel(String), results : Channel(Loaded)) : Nil
-      Syntax::Parser.borrow do |parser|
-        while path = queue.receive?
-          results.send(load_file(parser, path))
-        end
       end
     end
 
@@ -1665,7 +1636,7 @@ module Opal::Workspace
     end
 
     private def default_workers : Int32
-      (System.cpu_count.to_i // 2).clamp(1, 8)
+      Platform::Parallel.default_workers
     end
   end
 end

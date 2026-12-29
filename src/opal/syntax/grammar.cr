@@ -1,4 +1,5 @@
 require "tree_sitter"
+require "../platform/barrier"
 require "./kinds"
 
 # Statically linked Crystal grammar. The Makefile's local pkg-config files
@@ -26,17 +27,10 @@ module Opal::Syntax
   end
 
   # Optimisation barrier that keeps *obj* reachable up to this point.
-  #
-  # Native Tree-sitter handles (`TSNode`, `TSTreeCursor`, the `TSParser*`
-  # inside a `Parser`) do not keep their Crystal owner alive. In optimised
-  # builds the owner can become unreachable while a native call or loop
-  # still uses the handle, and with multi-threaded GC its finalizer
-  # (`ts_tree_delete`, `ts_parser_delete`) may run mid-call. Call this after
-  # the last raw use.
+  # Delegates to `Opal::Platform.keep_alive`.
   @[AlwaysInline]
   def self.keep_alive(obj : Reference) : Nil
-    ptr = obj.as(Void*)
-    asm("" :: "r"(ptr) : "memory" : "volatile")
+    Platform.keep_alive(obj)
   end
 
   # The Crystal language plus lookup tables between grammar IDs and the

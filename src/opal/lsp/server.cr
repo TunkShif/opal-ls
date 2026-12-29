@@ -7,7 +7,7 @@ require "./settings"
 require "../vfs"
 require "../version"
 require "../workspace/index"
-require "../base/memory"
+require "../platform/memory"
 require "../base/phase_timer"
 
 module Opal::LSP

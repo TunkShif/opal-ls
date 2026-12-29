@@ -256,25 +256,35 @@ module Opal::Syntax
       @@pool_lock.synchronize { @@pool.size }
     end
 
+    # Checks out a reusable `Parser` from the process-wide pool. Pair with
+    # `.checkin` (or prefer `.borrow`).
+    def self.checkout : Parser
+      @@pool_lock.synchronize { @@pool.pop? } || new
+    end
+
+    # Returns *parser* to the process-wide pool (or disposes it if full).
+    def self.checkin(parser : Parser) : Nil
+      return if parser.disposed?
+      dispose_excess = false
+      @@pool_lock.synchronize do
+        if @@pool.size < MAX_POOL
+          @@pool << parser
+        else
+          dispose_excess = true
+        end
+      end
+      parser.dispose if dispose_excess
+    end
+
     # Checks out a reusable `Parser` from the process-wide pool, yields it,
     # and returns it (or disposes it if the pool is full). Thread-safe and
     # re-entrancy-safe: concurrent or nested borrows receive distinct parsers.
     def self.borrow(&)
-      parser = @@pool_lock.synchronize { @@pool.pop? } || new
+      parser = checkout
       begin
         yield parser
       ensure
-        unless parser.disposed?
-          dispose_excess = false
-          @@pool_lock.synchronize do
-            if @@pool.size < MAX_POOL
-              @@pool << parser
-            else
-              dispose_excess = true
-            end
-          end
-          parser.dispose if dispose_excess
-        end
+        checkin(parser)
       end
     end
 

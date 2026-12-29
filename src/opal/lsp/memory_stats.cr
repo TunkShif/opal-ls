@@ -1,4 +1,4 @@
-require "../base/memory"
+require "../platform/memory"
 require "../syntax/tree"
 
 module Opal::LSP

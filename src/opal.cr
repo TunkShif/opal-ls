@@ -1,4 +1,5 @@
 require "./opal/version"
+require "./opal/platform"
 require "./opal/base/line_index"
 require "./opal/syntax"
 require "./opal/macros"
