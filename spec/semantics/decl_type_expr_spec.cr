@@ -63,6 +63,9 @@ describe DeclTypeExpr do
     DeclTypeExpr.parse("Array(String)", map, DefMap::PROGRAM).not_nil!.to_s(map).should eq "Array(String)"
     DeclTypeExpr.parse("Array(Int32?)", map, DefMap::PROGRAM).not_nil!.to_s(map).should eq "Array(Int32 | Nil)"
     DeclTypeExpr.parse("Hash(String, Array(Int32)?)", map, DefMap::PROGRAM).not_nil!.to_s(map).should eq "Hash(String, Array(Int32) | Nil)"
+    DeclTypeExpr.parse("Tuple()", map, DefMap::PROGRAM).not_nil!.to_s(map).should eq "Tuple()"
+    DeclTypeExpr.parse("Tuple(Int32)", map, DefMap::PROGRAM).not_nil!.to_s(map).should eq "Tuple(Int32)"
+    DeclTypeExpr.parse("Tuple(Int32, String)", map, DefMap::PROGRAM).not_nil!.to_s(map).should eq "Tuple(Int32, String)"
     DeclTypeExpr.parse("Outer::ItemPtr", map, DefMap::PROGRAM).not_nil!.to_s(map).should eq "Pointer(Outer::Item)"
     DeclTypeExpr.parse("MyArr(String)", map, DefMap::PROGRAM).not_nil!.to_s(map).should eq "Array(String)"
   end
@@ -144,8 +147,6 @@ describe DeclTypeExpr do
       "Array(Int32, String)",
       "Int32(String)",
       "StaticArray(Int32, 8)",
-      "Tuple(Int32)",
-      "Tuple(Int32, String)",
       "NamedTuple(a: Int32)",
       "Proc(Int32, String)",
       "Int32 -> String",

@@ -372,11 +372,38 @@ module Opal::Semantics
       parent_info = def_map[parent_id]
       next_local = {} of String => ResolvedType
       if args = resolved.type_args
-        parent_info.type_params.each_with_index do |param, i|
-          if arg = args[i]?
-            bound = cur_local.empty? ? arg : arg.substitute(def_map, cur_local)
-            next_local[param] = bound
-            bindings[param] = bound unless bindings.has_key?(param)
+        params = parent_info.type_params
+        if splat = parent_info.splat_index
+          post_count = params.size - splat - 1
+          mid_end = args.size - post_count
+          if mid_end >= splat
+            (0...splat).each do |i|
+              bound = cur_local.empty? ? args[i] : args[i].substitute(def_map, cur_local)
+              next_local[params[i]] = bound
+              bindings[params[i]] = bound unless bindings.has_key?(params[i])
+            end
+            if tuple_id = def_map.program.types["Tuple"]?
+              mid = (splat...mid_end).map do |i|
+                cur_local.empty? ? args[i] : args[i].substitute(def_map, cur_local)
+              end
+              bound = ResolvedNamed.new(tuple_id, false, mid)
+              next_local[params[splat]] = bound
+              bindings[params[splat]] = bound unless bindings.has_key?(params[splat])
+            end
+            ((splat + 1)...params.size).each do |i|
+              arg = args[mid_end + (i - splat - 1)]
+              bound = cur_local.empty? ? arg : arg.substitute(def_map, cur_local)
+              next_local[params[i]] = bound
+              bindings[params[i]] = bound unless bindings.has_key?(params[i])
+            end
+          end
+        else
+          params.each_with_index do |param, i|
+            if arg = args[i]?
+              bound = cur_local.empty? ? arg : arg.substitute(def_map, cur_local)
+              next_local[param] = bound
+              bindings[param] = bound unless bindings.has_key?(param)
+            end
           end
         end
       end
@@ -537,23 +564,27 @@ module Opal::Semantics
         return nil if @parse_depth >= MAX_PARSE_DEPTH
         @pos += 1
         skip_ws
-        return nil if accept_raw(')')
-        parsed = [] of ResolvedType
-        @parse_depth += 1
-        @in_generic_args += 1
-        begin
-          loop do
-            arg = parse_union || return nil
-            parsed << arg
-            skip_ws
-            break unless accept_raw(',')
+        if accept_raw(')')
+          return nil unless path == "Tuple" || path == "::Tuple"
+          args = [] of ResolvedType
+        else
+          parsed = [] of ResolvedType
+          @parse_depth += 1
+          @in_generic_args += 1
+          begin
+            loop do
+              arg = parse_union || return nil
+              parsed << arg
+              skip_ws
+              break unless accept_raw(',')
+            end
+          ensure
+            @in_generic_args -= 1
+            @parse_depth -= 1
           end
-        ensure
-          @in_generic_args -= 1
-          @parse_depth -= 1
+          return nil unless accept(')')
+          args = parsed
         end
-        return nil unless accept(')')
-        args = parsed
       end
 
       resolve_path_expr(path, args)
@@ -627,9 +658,20 @@ module Opal::Semantics
 
     private def instantiate_generic(id : TypeId, args : Array(ResolvedType)) : ResolvedType?
       info = @def_map[id]
+      if info.private_file.nil? && info.full_name == "Tuple"
+        return ResolvedNamed.new(id, false, args)
+      end
       params = info.type_params
-      return nil if params.empty? || params.size != args.size
-      return nil if variadic_generic?(info)
+      return nil if params.empty?
+      return nil if info.private_file.nil? && info.full_name.in?("NamedTuple", "Proc", "Union")
+
+      if splat = info.splat_index
+        return nil if args.size < params.size - 1
+        return ResolvedNamed.new(id, false, args)
+      end
+
+      return nil if params.size != args.size
+      return nil if params.any?(&.starts_with?('*'))
 
       # Normalize uninstantiated identity `Box(T)` == `Box` unless preserving
       # explicit generic arguments while walking ancestor bindings.
@@ -638,12 +680,6 @@ module Opal::Semantics
       end
 
       ResolvedNamed.new(id, false, args)
-    end
-
-    private def variadic_generic?(info : TypeInfo) : Bool
-      return true if info.full_name.in?("Tuple", "NamedTuple", "Proc", "Union")
-      return true if info.type_params.any?(&.starts_with?('*'))
-      info.sites.any? { |s| s.item.header.try(&.splat_index) != nil }
     end
 
     private def resolve_alias_node(id : TypeId) : ResolvedType?

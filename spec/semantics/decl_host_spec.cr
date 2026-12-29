@@ -1317,8 +1317,6 @@ describe "DeclTypeExpr, UnionTypeRef, and instantiated DeclTypeRef" do
       "Array(Int32, String)",
       "Int32(String)",
       "StaticArray(Int32, 8)",
-      "Tuple(Int32, String)",
-      "Tuple(Int32)",
       "NamedTuple(a: Int32)",
       "Int32 -> String",
       "{Int32, String}",
@@ -1335,6 +1333,11 @@ describe "DeclTypeExpr, UnionTypeRef, and instantiated DeclTypeRef" do
     ].each do |bad|
       host.resolve_path(bad).should be_nil, "expected nil for #{bad}"
     end
+
+    # Tuple(...) and Tuple() resolve with accurate name, size, and type_vars.
+    tup = expand_snippet("macro m\n{{Tuple(Int32, String).name}}|{{Tuple(Int32, String).size}}|{{Tuple(Int32, String).type_vars.size}}|{{Tuple().name}}|{{Tuple().size}}\nend", "m", host, f0)
+    tup.ok?.should be_true
+    tup.text.not_nil!.strip.should eq "Tuple(Int32, String)|2|2|Tuple()|0"
 
     # Fail-closed methods on instantiated generics and unions
     expand_snippet("macro m; {{Array(String).superclass}}; end", "m", host, f0).ok?.should be_false

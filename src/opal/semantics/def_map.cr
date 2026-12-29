@@ -57,6 +57,7 @@ module Opal::Semantics
     # Non-type members (defs, macros, constants, ivars, ...) by name.
     getter members = Hash(String, Array(Site)).new { |h, k| h[k] = [] of Site }
     getter type_params = [] of String
+    property splat_index : Int32? = nil
     # Raw superclass / include / extend texts with the site they come from;
     # resolved lazily by `DefMap`.
     getter superclass_refs = [] of {String, Site}
@@ -593,7 +594,10 @@ module Opal::Semantics
         info.flags_enum = true
       end
       if h = item.header
-        info.type_params.concat(h.type_params) if info.type_params.empty?
+        if info.type_params.empty?
+          info.type_params.concat(h.type_params)
+          info.splat_index = h.splat_index
+        end
         h.superclass.try do |s|
           info.superclass_refs << {s, site}
           record_segments(s, @ref_segments)

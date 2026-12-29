@@ -344,11 +344,16 @@ module Opal::Semantics
       when "name"
         generic_args = named_bool(named, "generic_args", default: true)
         if @type_args
-          Macros::MacroIdV.new(@metaclass || generic_args ? to_s : @def_map[@id].full_name)
+          keep_args = @metaclass || generic_args || (@def_map[@id].private_file.nil? && @def_map[@id].full_name == "Tuple")
+          Macros::MacroIdV.new(keep_args ? to_s : @def_map[@id].full_name)
         else
           res = DeclTypeRef.type_name(@def_map, @id, @metaclass, generic_args)
           record(host, "name", generic_args ? "true" : "false", DeclTypeRef.digest_string(@def_map, @id, "name", res))
           Macros::MacroIdV.new(res)
+        end
+      when "size"
+        if !@metaclass && @def_map[@id].private_file.nil? && @def_map[@id].full_name == "Tuple" && (ta = @type_args)
+          Macros::NumV.new(ta.size.to_i64)
         end
       when "<", "<=", ">", ">="
         other = args.first?.as?(Macros::TypeNodeV).try(&.ref) || return nil

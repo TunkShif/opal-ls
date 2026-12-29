@@ -6095,3 +6095,144 @@ describe "unified enum member and predicate registration" do
     lines.should contain "post_flags_methods=\"read?,write?,none?\""
   end
 end
+
+describe "generic module and class type parameters in macro hooks" do
+  it "binds regular, union, generic, alias, transitive, and variadic splat type params across included and inherited hooks" do
+    # Regression coverage for #29 Track 2 / #104
+    src = <<-CR
+      module Boxed(T)
+        macro included
+          def get_t : {{ T }}
+            uninitialized {{ T }}
+          end
+        end
+      end
+
+      class StrBox
+        include Boxed(String)
+      end
+
+      class GenBox(U)
+        include Boxed(U)
+      end
+
+      class UnionBox
+        include Boxed(Int32 | String)
+      end
+
+      class GenericArgBox
+        include Boxed(Array(Int32))
+      end
+
+      alias StrBoxed = Boxed(String)
+
+      class AliasHost
+        include StrBoxed
+      end
+
+      module Mid(X)
+        include Boxed(X)
+      end
+
+      class Leaf
+        include Mid(Bool)
+        {% puts "leaf_t=\#{T}|leaf_x=\#{X}" %}
+      end
+
+      class GenBase(T)
+        macro inherited
+          def base_t : {{ T }}
+            uninitialized {{ T }}
+          end
+        end
+      end
+
+      class SubStr < GenBase(String)
+      end
+
+      class SubGen(V) < GenBase(V)
+      end
+
+      module VariadicMod(*T)
+        macro included
+          {% puts "var_t=\#{T}|size=\#{T.size}|vars=\#{T.type_vars.map(&.name).join(",")}" %}
+          def tuple_t : {{ T }}
+            uninitialized {{ T }}
+          end
+        end
+      end
+
+      class VarHost
+        include VariadicMod(Int32, String)
+      end
+
+      module Var2(A, *B, C)
+        macro included
+          {% puts "var2_\#{@type}=\#{A}|B=\#{B}|size=\#{B.size}|C=\#{C}" %}
+          def head_a : {{ A }}
+            uninitialized {{ A }}
+          end
+          def mid_b : {{ B }}
+            uninitialized {{ B }}
+          end
+          def tail_c : {{ C }}
+            uninitialized {{ C }}
+          end
+        end
+      end
+
+      class Var2Host
+        include Var2(Int32, String, Bool, Float64)
+      end
+
+      class Var2Empty
+        include Var2(Int32, Float64)
+      end
+
+      module ExtMod(T)
+        macro extended
+          def self.ext_t : {{ T }}
+            uninitialized {{ T }}
+          end
+        end
+      end
+
+      class ExtHost
+        extend ExtMod(Float64)
+      end
+      CR
+
+    stdout = IO::Memory.new
+    map, _, _, _ = build_in_memory({"/proj/main.cr" => src}, ["/proj/main.cr"], stdout_io: stdout)
+
+    ret = ->(type_name : String, method_name : String) do
+      id = map.lookup_path(type_name).not_nil!
+      map.lookup_member(id, method_name).first.item.signature.not_nil!.return_type
+    end
+
+    ret.call("StrBox", "get_t").should eq "String"
+    ret.call("GenBox", "get_t").should eq "U"
+    ret.call("UnionBox", "get_t").should eq "Int32 | String"
+    ret.call("GenericArgBox", "get_t").should eq "Array(Int32)"
+    ret.call("AliasHost", "get_t").should eq "String"
+    ret.call("SubStr", "base_t").should eq "String"
+    ret.call("SubGen", "base_t").should eq "V"
+    ret.call("VarHost", "tuple_t").should eq "Tuple(Int32, String)"
+    ret.call("Var2Host", "head_a").should eq "Int32"
+    ret.call("Var2Host", "mid_b").should eq "Tuple(String, Bool)"
+    ret.call("Var2Host", "tail_c").should eq "Float64"
+    ret.call("Var2Empty", "head_a").should eq "Int32"
+    ret.call("Var2Empty", "mid_b").should eq "Tuple()"
+    ret.call("Var2Empty", "tail_c").should eq "Float64"
+
+    # Crystal evaluates `macro extended` in the instance scope where extended module type params are not in scope.
+    ext_host = map.lookup_path("ExtHost").not_nil!
+    map.lookup_member(ext_host, "self.ext_t").should be_empty
+
+    lines = stdout.to_s.lines
+    lines.should contain "leaf_t=Bool|leaf_x=Bool"
+    lines.should contain "var_t=Tuple(Int32, String)|size=2|vars=\"Int32,String\""
+    lines.should contain "var2_Var2Host=Int32|B=Tuple(String, Bool)|size=2|C=Float64"
+    lines.should contain "var2_Var2Empty=Int32|B=Tuple()|size=0|C=Float64"
+  end
+end
