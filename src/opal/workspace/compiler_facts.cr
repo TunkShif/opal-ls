@@ -508,6 +508,13 @@ module Opal::Workspace
       end
 
       sites = sites_at(map, owner, primary, file, offset, block_end)
+      # In Crystal, `Class` is its own metaclass (`Class.class == Class`), so the
+      # exporter reports `class Class` instance defs with `class_level = true`
+      # and `def self.|` with `class_level = false`.
+      if sites.empty? && map[owner].private_file.nil? && map[owner].full_name == "Class"
+        alt = Semantics::DefMap.member_key(item.name, !class_level)
+        sites = sites_at(map, owner, alt, file, offset, block_end)
+      end
       return false if sites.empty?
       return true unless sites.all? { |s| s.item.origin.macro? && s.item.kind.def? }
 
@@ -613,16 +620,162 @@ module Opal::Workspace
     end
 
     # Order encodes the positional count and splat index. Only the names
-    # after the splat distinguish overloads; defaults do not.
+    # after the splat distinguish overloads; defaults and block `&` params do
+    # not (the compiler exporter omits `&` from exported headers).
     private def parameter_signature(sig : Items::Signature?)
       return unless sig
       named_only = false
-      sig.params.map do |p|
+      result = [] of {Items::ParamKind, String?, String?, Bool}
+      sig.params.each do |p|
+        next if p.kind.block?
         name = named_only && p.kind.positional? ? p.call_name : nil
         named_only = true if p.kind.splat?
-        restriction = p.restriction.try(&.gsub(/\s+/, "").lchop("::"))
-        {p.kind, name, restriction, p.kind.splat? && p.name.nil?}
+        restriction = p.restriction.try { |r| CompilerFacts.normalize_restriction(r) }
+        result << {p.kind, name, restriction, p.kind.splat? && p.name.nil?}
       end
+      result
+    end
+
+    # Normalizes Crystal type-restriction spellings so macro-expanded signatures
+    # match Crystal's exported headers (`T?` == `T | ::Nil`, `T*` == `::Pointer(T)`,
+    # `::Foo::Bar` == `Foo::Bar`, `(A | B)` == `B | A`, `{A, B}` == `Tuple(A, B)`).
+    protected def self.normalize_restriction(text : String) : String
+      normalize_type_expr(text.gsub(/\s+/, ""))
+    end
+
+    private def self.normalize_type_expr(s : String) : String
+      s = strip_outer_parens(s)
+      return s if s.empty?
+
+      parts = split_top_level(s, '|')
+      if parts.size > 1
+        return normalize_union_parts(parts)
+      end
+
+      if s.ends_with?('?')
+        return normalize_union_parts([s[0...-1], "Nil"])
+      end
+
+      if s.ends_with?('*')
+        return "Pointer(#{normalize_type_expr(s[0...-1])})"
+      end
+
+      if s.ends_with?(".class")
+        return "#{normalize_type_expr(s[0...-6])}.class"
+      end
+
+      if s.starts_with?('{') && s.ends_with?('}') && matching_close(s, 0) == s.bytesize - 1
+        inner = s[1...-1]
+        elems = split_top_level(inner, ',')
+        if elems.any? { |e| top_level_index(e, ':') != nil }
+          norm = elems.map do |e|
+            if idx = top_level_index(e, ':')
+              "#{e[0...idx]}:#{normalize_type_expr(e[(idx + 1)..])}"
+            else
+              normalize_type_expr(e)
+            end
+          end
+          return "NamedTuple(#{norm.join(",")})"
+        else
+          return "Tuple(#{elems.map { |e| normalize_type_expr(e) }.join(",")})"
+        end
+      end
+
+      if (open_idx = top_level_index(s, '(')) && matching_close(s, open_idx) == s.bytesize - 1
+        head = s[0...open_idx].lchop("::")
+        inner = s[(open_idx + 1)...-1]
+        args = inner.empty? ? [] of String : split_top_level(inner, ',')
+        if head == "Union"
+          return normalize_union_parts(args)
+        end
+        norm_args = args.map { |a| normalize_type_expr(a) }
+        return "#{head}(#{norm_args.join(",")})"
+      end
+
+      s.lchop("::")
+    end
+
+    private def self.normalize_union_parts(parts : Array(String)) : String
+      flat = [] of String
+      parts.each do |part|
+        norm = normalize_type_expr(part)
+        next if norm.empty?
+        split_top_level(norm, '|').each do |member|
+          flat << member unless flat.includes?(member)
+        end
+      end
+      flat.sort!
+      flat.join('|')
+    end
+
+    private def self.strip_outer_parens(s : String) : String
+      while s.starts_with?('(') && s.ends_with?(')') && matching_close(s, 0) == s.bytesize - 1
+        s = s[1...-1]
+      end
+      s
+    end
+
+    private def self.matching_close(s : String, open_idx : Int32) : Int32?
+      bytes = s.to_slice
+      open_b = bytes[open_idx]
+      close_b = case open_b
+                when '('.ord then ')'.ord
+                when '{'.ord then '}'.ord
+                when '['.ord then ']'.ord
+                else              return nil
+                end
+      depth = 0
+      (open_idx...bytes.size).each do |i|
+        b = bytes[i]
+        if b == open_b
+          depth += 1
+        elsif b == close_b
+          depth -= 1
+          return i if depth == 0
+        end
+      end
+      nil
+    end
+
+    private def self.top_level_index(s : String, target : Char) : Int32?
+      bytes = s.to_slice
+      tb = target.ord.to_u8
+      depth = 0
+      bytes.each_with_index do |b, i|
+        if depth == 0 && b == tb
+          # Skip `::` when looking for single `:`.
+          if tb == ':'.ord && ((i + 1 < bytes.size && bytes[i + 1] == ':'.ord) || (i > 0 && bytes[i - 1] == ':'.ord))
+            next
+          end
+          return i
+        end
+        case b
+        when '('.ord, '{'.ord, '['.ord then depth += 1
+        when ')'.ord, '}'.ord, ']'.ord then depth -= 1 if depth > 0
+        end
+      end
+      nil
+    end
+
+    private def self.split_top_level(s : String, sep : Char) : Array(String)
+      bytes = s.to_slice
+      sb = sep.ord.to_u8
+      parts = [] of String
+      depth = 0
+      start = 0
+      bytes.each_with_index do |b, i|
+        case b
+        when '('.ord, '{'.ord, '['.ord then depth += 1
+        when ')'.ord, '}'.ord, ']'.ord then depth -= 1 if depth > 0
+        else
+          if depth == 0 && b == sb
+            parts << s.byte_slice(start, i - start)
+            start = i + 1
+          end
+        end
+      end
+      parts << s.byte_slice(start, bytes.size - start)
+      parts
     end
 
     # The expanded def cannot be typed from its own body: the expansion

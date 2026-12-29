@@ -664,4 +664,76 @@ describe "CompilerFacts macro fallback" do
     end_off = Workspace::CompilerFacts.macro_block_end(src, 0_u32)
     end_off.should eq src.bytesize.to_u32
   end
+
+  it "normalizes parameter restriction spellings, ignores block params, and handles Class metaclass polarity" do
+    # Regression coverage for #104
+    Workspace::CompilerFacts.normalize_restriction("Exception?").should eq(
+      Workspace::CompilerFacts.normalize_restriction("Exception | ::Nil")
+    )
+    Workspace::CompilerFacts.normalize_restriction("UC*").should eq(
+      Workspace::CompilerFacts.normalize_restriction("::Pointer(UC)")
+    )
+    Workspace::CompilerFacts.normalize_restriction("Crystal::ValueWithFinalizer(LibPCRE2::JITStack*)?").should eq(
+      Workspace::CompilerFacts.normalize_restriction("::Crystal::ValueWithFinalizer(::Pointer(::LibPCRE2::JITStack)) | Nil")
+    )
+    Workspace::CompilerFacts.normalize_restriction("(String | Int32)?").should eq(
+      Workspace::CompilerFacts.normalize_restriction("Nil | Int32 | String")
+    )
+    Workspace::CompilerFacts.normalize_restriction("Pointer(self)").should eq(
+      Workspace::CompilerFacts.normalize_restriction("::Pointer(self)")
+    )
+
+    src = <<-CR
+      class Class
+        def inspect(io : IO) : Nil
+        end
+
+        def self.|(other : U.class) forall U
+        end
+      end
+
+      class Box
+        property value : String?
+        def each_entry(&)
+        end
+      end
+      CR
+    tree = Items::Lower.lower(Syntax::Parser.new.parse(src))
+    map = Semantics::DefMap.new
+    fid = FileId.new(1_u32)
+    map.add_file(fid, tree)
+
+    # Macro-origin def whose restriction is `Exception?` and `&` block.
+    box_id = map.lookup_path("Box").not_nil!
+    each_site = map[box_id].members["each_entry"].first
+    macro_each = Items::Item.new(
+      Items::ItemKind::Def, "macro_each", each_site.item.range, each_site.item.name_range,
+      origin: Items::Origin::Macro,
+      signature: Items::Signature.new(
+        [
+          Items::Param.new(Items::ParamKind::Positional, "ex", "ex", "Exception?", "nil", each_site.item.name_range),
+          Items::Param.new(Items::ParamKind::Block, nil, nil, nil, nil, each_site.item.name_range),
+        ],
+        nil, [] of String, nil, false, false, nil,
+      ),
+    )
+    map.add_synthetic(box_id, fid, macro_each)
+
+    facts = Workspace::CompilerFacts.new(
+      [
+        # Class metaclass polarity: `inspect` exported class_level=true, `|` exported class_level=false.
+        Compiler::Exporter::MethodFact.new("Class", true, "public", "/a.cr", 2, 3, "inspect(io : IO) : Nil"),
+        Compiler::Exporter::MethodFact.new("Class", false, "public", "/a.cr", 5, 3, "|(other : U.class) forall U"),
+        # `property value : String?` vs `String | ::Nil`.
+        Compiler::Exporter::MethodFact.new("Box", false, "public", "/a.cr", 10, 3, "value=(value : String | ::Nil)"),
+        # Macro def with `Exception?` + `&` vs exported `Exception | ::Nil` without `&`.
+        Compiler::Exporter::MethodFact.new("Box", false, "public", "/a.cr", 11, 3, "macro_each(ex : Exception | ::Nil = nil)"),
+      ],
+      [] of Compiler::Exporter::IvarFact,
+    )
+
+    delta = Workspace::FactsDelta.new(detailed: true)
+    facts.apply(map, ->(_p : String) { fid }, ->(_p : String) { src.as(String?) }, Set{fid}, delta: delta).should eq 0
+    delta.missing_member_count.should eq 0
+  end
 end
