@@ -7,6 +7,7 @@ require "./settings"
 require "../vfs"
 require "../version"
 require "../workspace/index"
+require "../compiler/project_detect"
 require "../platform/memory"
 require "../base/phase_timer"
 

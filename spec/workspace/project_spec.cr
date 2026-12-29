@@ -150,4 +150,68 @@ describe Workspace::Project do
   ensure
     FileUtils.rm_rf(dir) if dir
   end
+
+  it "supports purely virtual filesystem callbacks without touching disk" do
+    root = "/virtual/demo"
+    stdlib = "/virtual/stdlib"
+    files = {
+      "/virtual/demo/shard.yml"        => "name: vdemo\ntargets:\n  vdemo:\n    main: src/main.cr\n",
+      "/virtual/demo/src/main.cr"      => "class Main; end\n",
+      "/virtual/demo/src/helper.cr"    => "class Helper; end\n",
+      "/virtual/demo/nested/shard.yml" => "name: nested\n",
+      "/virtual/demo/nested/sub.cr"    => "class Nested; end\n",
+      "/virtual/demo/lib/dep/dep.cr"   => "class Dep; end\n",
+    }
+    dirs = {
+      "/virtual/demo"                          => ["shard.yml", "src", "nested", "lib", ".hidden"],
+      "/virtual/demo/src"                      => ["main.cr", "helper.cr"],
+      "/virtual/demo/nested"                   => ["shard.yml", "sub.cr"],
+      "/virtual/demo/lib"                      => ["dep"],
+      "/virtual/demo/.hidden"                  => ["secret.cr"],
+      "/virtual/stdlib/lib_c/x86_64-linux-gnu" => [] of String,
+    }
+    children = ->(d : String) { dirs[d]? || [] of String }
+    file_exists = ->(p : String) { files.has_key?(p) }
+    dir_exists = ->(d : String) { dirs.has_key?(d) }
+    read_file = ->(p : String) { files[p] }
+
+    project = Workspace::Project.new(
+      root,
+      ["lib", stdlib],
+      stdlib,
+      "1.22.3",
+      "x86_64-unknown-linux-gnu",
+      children: children,
+      file_exists: file_exists,
+      dir_exists: dir_exists,
+      read_file: read_file,
+    )
+
+    project.crystal_path.should eq [
+      "/virtual/demo/lib",
+      "/virtual/stdlib",
+      "/virtual/stdlib/lib_c/x86_64-linux-gnu",
+    ]
+    project.source_files.should eq [
+      "/virtual/demo/src/helper.cr",
+      "/virtual/demo/src/main.cr",
+    ]
+    project.program_roots.should eq ["/virtual/demo/src/main.cr"]
+    project.resolved_entries.source.should eq Workspace::Project::EntrySource::ShardTargets
+    Workspace::Project.shard_targets(root, file_exists: file_exists, read_file: read_file).should eq [
+      "/virtual/demo/src/main.cr",
+    ]
+    Workspace::Project.find_root("/virtual/demo/src/helper.cr", file_exists: file_exists).should eq "/virtual/demo"
+    Workspace::Project.find_root("/virtual/demo/nested/sub.cr", file_exists: file_exists).should eq "/virtual/demo/nested"
+  end
+
+  it "exposes native compiler detection via Compiler::ProjectDetect" do
+    dir = File.tempname("opal-project-detect")
+    Dir.mkdir_p(dir)
+    project = Compiler::ProjectDetect.detect(dir, File.join(dir, "no-such-crystal"))
+    project.crystal_path.should eq [File.join(dir, "lib")]
+    project.target_triple.should eq Platform.default_triple
+  ensure
+    FileUtils.rm_rf(dir) if dir
+  end
 end

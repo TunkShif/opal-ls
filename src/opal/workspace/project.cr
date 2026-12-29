@@ -36,15 +36,39 @@ module Opal::Workspace
       missing : Array(String) = [] of String,
       shard_name : String? = nil
 
+    DEFAULT_CHILDREN    = ->(dir : String) { Dir.children(dir) }
+    DEFAULT_FILE_EXISTS = ->(path : String) { File.file?(path) }
+    DEFAULT_DIR_EXISTS  = ->(path : String) { Dir.exists?(path) }
+    DEFAULT_READ_FILE   = ->(path : String) { File.read(path) }
+
     # Lists a directory for the source walk (`Cache::Local#children`
     # when the cache is on).
-    property children : Proc(String, Array(String)) = ->(dir : String) { Dir.children(dir) }
+    property children : Proc(String, Array(String)) = DEFAULT_CHILDREN
+    # Optional filesystem callbacks for virtual/in-memory project layouts.
+    property file_exists : Proc(String, Bool) = DEFAULT_FILE_EXISTS
+    property dir_exists : Proc(String, Bool) = DEFAULT_DIR_EXISTS
+    property read_file : Proc(String, String) = DEFAULT_READ_FILE
     # Optional explicit entry paths (from `compiler.entries`), overriding
     # `shard.yml` targets and conventional `src/<name>.cr` discovery.
     property configured_entries : Array(String)? = nil
 
-    def initialize(@root : String, crystal_path : Array(String), @stdlib_dir, @crystal_version, @target_triple)
-      @crystal_path = Project.with_target_path(crystal_path.map { |p| File.expand_path(p, @root) }, @target_triple)
+    def initialize(
+      @root : String,
+      crystal_path : Array(String),
+      @stdlib_dir : String?,
+      @crystal_version : String?,
+      @target_triple : String,
+      *,
+      @children : Proc(String, Array(String)) = DEFAULT_CHILDREN,
+      @file_exists : Proc(String, Bool) = DEFAULT_FILE_EXISTS,
+      @dir_exists : Proc(String, Bool) = DEFAULT_DIR_EXISTS,
+      @read_file : Proc(String, String) = DEFAULT_READ_FILE,
+    )
+      @crystal_path = Project.with_target_path(
+        crystal_path.map { |p| File.expand_path(p, @root) },
+        @target_triple,
+        dir_exists: @dir_exists,
+      )
       @flags = Items.flags_for_triple(@target_triple)
       @resolver = RequireResolver.new(@crystal_path)
     end
@@ -52,11 +76,16 @@ module Opal::Workspace
     # *entries* plus `<entry>/lib_c/<arch>-<os>` for the first entry that
     # has it, as the compiler does (`CrystalPath#add_target_path`): the
     # stdlib's `require "c/stdint"` resolves there.
-    def self.with_target_path(entries : Array(String), triple : String) : Array(String)
+    def self.with_target_path(
+      entries : Array(String),
+      triple : String,
+      *,
+      dir_exists : Proc(String, Bool) = DEFAULT_DIR_EXISTS,
+    ) : Array(String)
       target = lib_c_target(triple) || return entries
       entries.each do |e|
         dir = File.join(e, "lib_c", target)
-        next unless Dir.exists?(dir)
+        next unless dir_exists.call(dir)
         return entries.includes?(dir) ? entries : entries + [dir]
       end
       entries
@@ -93,24 +122,6 @@ module Opal::Workspace
       "#{arch}-#{os}"
     end
 
-    # Queries the `crystal` executable (`crystal env`, `crystal --version`).
-    # Falls back to `lib` only when no compiler is found. Runs in *root*,
-    # so a version manager picks that project's Crystal (`.tool-versions`).
-    # Both commands run at once (13–15 ms each). Not cached per executable:
-    # `crystal` may be a version manager's shim that picks a Crystal per
-    # directory.
-    def self.detect(root : String, crystal : String = ENV["CRYSTAL"]? || "crystal") : Project
-      env_run = start(crystal, ["env", "CRYSTAL_PATH", "CRYSTAL_VERSION"], root)
-      version_run = start(crystal, ["--version"], root)
-      env = finish(env_run).try(&.lines) || [] of String
-      path = (env[0]? || "lib").split(Process::PATH_DELIMITER, remove_empty: true)
-      version = env[1]?.presence
-      triple = finish(version_run).try { |text| text[/Default target: (\S+)/, 1]? } || default_triple
-      stdlib = path.map { |p| File.expand_path(p, root) }.find { |p| File.file?(File.join(p, "prelude.cr")) }
-      Log.info { "project #{root}: crystal #{version || "?"} target #{triple} stdlib #{stdlib || "not found"}" }
-      new(root, path, stdlib, version, triple)
-    end
-
     # Workspace source files: everything under root except `lib/` (shards,
     # indexed through requires instead), hidden directories, and nested
     # directories with their own `shard.yml` (separate projects).
@@ -122,7 +133,12 @@ module Opal::Workspace
 
     # Resolved entry points of this project (respecting `#configured_entries`).
     def resolved_entries : ResolvedEntries
-      Project.resolve_entries(@root, @configured_entries)
+      Project.resolve_entries(
+        @root,
+        @configured_entries,
+        file_exists: @file_exists,
+        read_file: @read_file,
+      )
     end
 
     # Files that make up the project's program view: explicit
@@ -137,7 +153,7 @@ module Opal::Workspace
       return resolved.entries unless resolved.entries.empty?
       return [] of String unless resolved.has_shard
       src = File.join(@root, "src")
-      if Dir.exists?(src)
+      if @dir_exists.call(src)
         files = [] of String
         walk(src, files, top: false)
         return files.sort! unless files.empty?
@@ -152,16 +168,22 @@ module Opal::Workspace
     #    and `require "<name>"` verbatim)
     # 4. Otherwise no entries (`EntrySource::Missing` with `shard.yml`, or
     #    `EntrySource::None` without `shard.yml`).
-    def self.resolve_entries(root : String, configured : Array(String)? = nil) : ResolvedEntries
+    def self.resolve_entries(
+      root : String,
+      configured : Array(String)? = nil,
+      *,
+      file_exists : Proc(String, Bool) = DEFAULT_FILE_EXISTS,
+      read_file : Proc(String, String) = DEFAULT_READ_FILE,
+    ) : ResolvedEntries
       shard_path = File.join(root, "shard.yml")
-      has_shard = File.file?(shard_path)
+      has_shard = file_exists.call(shard_path)
 
       if configured
         existing = [] of String
         missing = [] of String
         configured.each do |entry|
           full = File.expand_path(entry, root)
-          if File.file?(full)
+          if file_exists.call(full)
             existing << full
           else
             missing << full
@@ -177,7 +199,7 @@ module Opal::Workspace
         return ResolvedEntries.new(has_shard: false, source: EntrySource::None, entries: [] of String)
       end
 
-      yaml = YAML.parse(File.read(shard_path))
+      yaml = YAML.parse(read_file.call(shard_path))
       shard_name = yaml["name"]?.try(&.as_s?).try(&.strip)
       shard_name = nil if shard_name && (shard_name.empty? || shard_name.includes?('/') || shard_name.includes?('\\') || shard_name.in?(".", ".."))
 
@@ -187,7 +209,7 @@ module Opal::Workspace
         targets.each_value do |t|
           main = t["main"]?.try(&.as_s?) || next
           full = File.expand_path(main, root)
-          if File.file?(full)
+          if file_exists.call(full)
             existing << full
           else
             missing << full
@@ -201,7 +223,7 @@ module Opal::Workspace
 
       if shard_name
         candidate = File.expand_path(File.join("src", "#{shard_name}.cr"), root)
-        if File.file?(candidate)
+        if file_exists.call(candidate)
           return ResolvedEntries.new(has_shard: true, source: EntrySource::Convention, entries: [candidate], shard_name: shard_name)
         end
       end
@@ -213,25 +235,34 @@ module Opal::Workspace
 
     # `targets.*.main` from `shard.yml` under *root*, as absolute paths of
     # existing files.
-    def self.shard_targets(root : String) : Array(String)
+    def self.shard_targets(
+      root : String,
+      *,
+      file_exists : Proc(String, Bool) = DEFAULT_FILE_EXISTS,
+      read_file : Proc(String, String) = DEFAULT_READ_FILE,
+    ) : Array(String)
       path = File.join(root, "shard.yml")
-      return [] of String unless File.file?(path)
-      yaml = YAML.parse(File.read(path))
+      return [] of String unless file_exists.call(path)
+      yaml = YAML.parse(read_file.call(path))
       targets = yaml["targets"]?.try(&.as_h?) || return [] of String
       targets.values.compact_map do |t|
         main = t["main"]?.try(&.as_s?) || next
         full = File.expand_path(main, root)
-        full if File.file?(full)
+        full if file_exists.call(full)
       end.uniq!
     rescue YAML::ParseException | File::Error
       [] of String
     end
 
     # Nearest directory at or above *path*'s directory with a `shard.yml`.
-    def self.find_root(path : String) : String?
+    def self.find_root(
+      path : String,
+      *,
+      file_exists : Proc(String, Bool) = DEFAULT_FILE_EXISTS,
+    ) : String?
       dir = File.dirname(path)
       loop do
-        return dir if File.file?(File.join(dir, "shard.yml"))
+        return dir if file_exists.call(File.join(dir, "shard.yml"))
         parent = File.dirname(dir)
         return nil if parent == dir
         dir = parent
@@ -246,44 +277,15 @@ module Opal::Workspace
       @children.call(dir).each do |name|
         next if name.starts_with?('.')
         full = File.join(dir, name)
-        if File.directory?(full)
+        if @dir_exists.call(full)
           next if top && name.in?("lib", "bin", "build", "vendor", "node_modules")
-          next if File.file?(File.join(full, "shard.yml")) # nested project
+          next if @file_exists.call(File.join(full, "shard.yml")) # nested project
           walk(full, files, top: false) unless File.symlink?(full)
         elsif name.ends_with?(".cr")
           files << full
         end
       end
     rescue File::Error
-    end
-
-    # Starts *cmd*; `finish` reads its output (small enough for the pipe
-    # buffer, so several can run before any is read).
-    private def self.start(cmd : String, args : Array(String), dir : String) : Process?
-      dir = Dir.current unless Dir.exists?(dir)
-      Process.new(cmd, args, output: Process::Redirect::Pipe, error: Process::Redirect::Close, chdir: dir)
-    rescue File::NotFoundError | IO::Error
-      nil
-    end
-
-    private def self.finish(process : Process?) : String?
-      process = process || return nil
-      text = process.output.gets_to_end
-      process.wait.success? ? text : nil
-    rescue IO::Error
-      nil
-    end
-
-    private def self.default_triple : String
-      {% if flag?(:darwin) %}
-        {% if flag?(:aarch64) %} "aarch64-apple-darwin" {% else %} "x86_64-apple-darwin" {% end %}
-      {% elsif flag?(:win32) %}
-        "x86_64-pc-windows-msvc"
-      {% elsif flag?(:aarch64) %}
-        "aarch64-unknown-linux-gnu"
-      {% else %}
-        "x86_64-unknown-linux-gnu"
-      {% end %}
     end
   end
 end
