@@ -6235,4 +6235,35 @@ describe "generic module and class type parameters in macro hooks" do
     lines.should contain "var2_Var2Host=Int32|B=Tuple(String, Bool)|size=2|C=Float64"
     lines.should contain "var2_Var2Empty=Int32|B=Tuple()|size=0|C=Float64"
   end
+
+  it "fails closed on external macro inputs (env, backticks, run, read_file, Crystal::LLVM_VERSION) without fabricating values" do
+    # Policy coverage for #104
+    src = <<-CR
+      class PolicyHost
+        {% if env("USE_PCRE1") %}
+          def from_env; end
+        {% end %}
+
+        {% if `echo hi` == "hi" %}
+          def from_cmd; end
+        {% end %}
+
+        {% if compare_versions(Crystal::LLVM_VERSION, "15.0.0") >= 0 %}
+          def from_llvm; end
+        {% end %}
+
+        {% if read_file?("secret.txt") %}
+          def from_file; end
+        {% end %}
+
+        def always_present : Int32
+          1
+        end
+      end
+      CR
+    map, _, _, _ = build_in_memory({"/proj/main.cr" => src}, ["/proj/main.cr"])
+    host = map.lookup_path("PolicyHost").not_nil!
+    map.lookup_member(host, "always_present").size.should eq 1
+    map.stats.failed.should eq 4
+  end
 end

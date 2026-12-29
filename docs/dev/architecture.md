@@ -119,11 +119,10 @@ crystal build/tool (background fibers) → diagnostics, residual compiler facts,
   expansion and source items lack: undeclared instance variable types
   (`@x = expr`, `out @x`, type-body `@x = v`, reopened stdlib types),
   macro-generated def bodies that still contain type-dependent macro syntax
-  (`@def`, `@type.instance_vars`, `typeof`, e.g. `JSON::Serializable`,
-  attached via `DefMap#attached_facts`), external/`run`/ECR/`{% raise %}` or
-  budget-capped declaration macros that fail closed, unemitted overloads
-  (`fact_key`, `fact_yields?` for `delegate`), and stdlib gap methods
-  (`Int32#+`, `Enum#to_i8`, etc.). Added items are labelled
+  (`@def`, `@type.instance_vars`, `typeof`, attached via `DefMap#attached_facts`),
+  external/`run`/ECR/`{% raise %}` or budget-capped declaration macros that
+  fail closed, and unemitted overloads (`fact_key`, `fact_yields?` for
+  `delegate`). Added items are labelled
   `Origin::Compiler` and dropped for files saved since the check. Two
   sources: per-check project facts (pre-filtered by
   `CompilerFacts.filter_source_defs` to drop obvious unconditional
@@ -145,11 +144,22 @@ crystal build/tool (background fibers) → diagnostics, residual compiler facts,
   `yield_summary`). The stdlib export sends bodies only for headers without
   a return type: its annotations are already exact and the pack stays near
   280 KiB.
+- **External macro input policy:** Declaration and body macro evaluation
+  never executes arbitrary shell commands or fabricates compiler/toolchain
+  metadata. `run(...)`, `system(...)`, and backtick `` `...` `` commands
+  always fail closed (e.g. `stdlib/openssl/lib_crypto.cr`); unprovided
+  toolchain constants like `Crystal::LLVM_VERSION` (`stdlib/intrinsics.cr`)
+  are never guessed or fabricated; and host environment / filesystem queries
+  (`env(...)` such as `stdlib/regex/engine.cr:4`, `read_file`, `file_exists?`)
+  fail closed by default so expansions stay pure and cache-deterministic
+  (explicit opt-in config hooks with cache invalidation keys belong to `#35`).
 - **`forward_missing_to`** lowers to a `macro method_missing` item with
   the target in `detail`; `Infer#forwarded` resolves a call on the
   target when no overload of the receiver fits (`forward_target`:
   ivar or no-argument method, generic bindings, 3 levels). Enum member
-  predicates are items too (`Lower#enum_predicates`).
+  predicates and `@[Flags]` `None`/`All`/`none?` are registered uniformly
+  in `DefMap#add_member` / `#finalize_enum_declaration` for both source
+  and macro-expanded enum members.
 
 ## Internals by area
 
