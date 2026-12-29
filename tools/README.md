@@ -32,6 +32,7 @@ usage comment.
 | `decl_diff ROOT [--entry FILE] [--flag FLAG]...` | declaration-level `DefMap` dump and rebuild timings for `macros/diff/decl_diff.py` |
 | `macro_failures ROOT [--entry FILE] [--flag FLAG]... [--max-expansions N] [--top N] [--json]` | failed declaration-level macro expansions grouped by phase, normalized reason, and origin (works on uncompilable projects) |
 | `facts_delta ROOT [--entry FILE] [--flag FLAG]... [--stdlib] [--top N] [--json]` | passive `CompilerFacts` delta telemetry grouping `missing_owner`, `missing_member` (macro/inline/hook span vs other), and `attached_body` gaps against a real compiler check |
+| `facts_audit ROOT [--entry FILE] [--flag FLAG]... [--mode prod\|raw] [--prefix DIR] [--file-bodies] [--no-stdlib] [--json OUT] [--events OUT]` | 4-config (A/B/C/D) compiler dependency audit comparing native vs. project/stdlib/both facts across declarations, attached-body selection funnels, `ivar_type`, local/block-arg types, call resolutions, and macro failures (#82 / #101) |
 | `macro_eval_batch FILE.cr` | evaluates top-level inline macros and macro calls in `FILE.cr` with `stdout_io` capture; used by `macros/parity/method_fuzz.py` and `ast_roundtrip.py` |
 | `macro_book_probe ROOT [--flag FLAG]... FILE...` | runs declaration-level macro expansion on standalone fixtures capturing `{% puts %}` output, failures, and `DefMap` types/methods; used by `macros/parity/macro_book_diff.py` |
 | `types_dump ROOT PREFIX` | every local's type as `file:line name type`; input for `tools/probes/types_diff.py` |
