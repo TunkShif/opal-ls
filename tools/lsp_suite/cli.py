@@ -51,7 +51,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--exclude-tag",
         default=None,
-        help="Comma-separated suite tags to exclude (e.g. tradeoffs).",
+        help="Comma-separated suite tags to exclude (e.g. tradeoffs, compiler_facts).",
+    )
+    ap.add_argument(
+        "--native-only",
+        action="store_true",
+        help="Exclude compiler_facts lifecycle suites and force compiler facts off for opal.",
     )
     ap.add_argument(
         "--track",
@@ -150,15 +155,18 @@ def main(argv: list[str] | None = None) -> int:
 
     suite_filter = [s.strip() for s in args.only.split(",") if s.strip()] if args.only else None
     tags = [t.strip() for t in args.tag.split(",") if t.strip()] if args.tag else None
-    exclude_tags = [t.strip() for t in args.exclude_tag.split(",") if t.strip()] if args.exclude_tag else None
+    exclude_tags = [t.strip() for t in args.exclude_tag.split(",") if t.strip()] if args.exclude_tag else []
+    if args.native_only and "compiler_facts" not in exclude_tags:
+        exclude_tags.append("compiler_facts")
 
     report = run_all(
         server_names=servers,
         suite_filter=suite_filter,
         tags=tags,
-        exclude_tags=exclude_tags,
+        exclude_tags=exclude_tags or None,
         strict_unsure=args.strict,
         track=args.track,
+        native_only=args.native_only,
     )
 
     print(format_terminal_report(report, verbose=args.verbose))

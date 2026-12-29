@@ -17,6 +17,7 @@
 #   make probes          build analysis probes into bin/probes/ (tools/README.md)
 #   make macro-parity    run all macro parity checks against Crystal (issue #49)
 #   make lsp-check       Python stdio LSP feature suite (tools/lsp_suite/)
+#   make lsp-check-native  Native-only stdio suite (compiler facts disabled)
 #   make nvim-check      headless Neovim real-editor E2E checks (tools/nvim/)
 #   make distclean  remove deps and build outputs
 
@@ -65,7 +66,7 @@ SOURCES := $(shell find src -name '*.cr' 2>/dev/null)
 # (positions and layout matter) and stays as written.
 FORMAT_PATHS := src spec tools/build/gen_syntax.cr tools/probes
 
-.PHONY: all build release deps spec spec-fast format format-check verify-static grammar-check grammar-check-ext grammar-test grammar-update syntax-gen version-check version-sync probes macro-parity lsp-check nvim-check showcase clean distclean
+.PHONY: all build release deps spec spec-fast format format-check verify-static grammar-check grammar-check-ext grammar-test grammar-update syntax-gen version-check version-sync probes macro-parity lsp-check lsp-check-native nvim-check showcase clean distclean
 
 all: build
 
@@ -205,6 +206,9 @@ LSP_SUITE_SERVERS ?= opal
 LSP_SUITE_ARGS ?= --exclude-tag tradeoffs
 lsp-check: release
 	python3 tools/lsp_suite/cli.py --server $(LSP_SUITE_SERVERS) $(LSP_SUITE_ARGS)
+
+lsp-check-native: release
+	python3 tools/lsp_suite/cli.py --server $(LSP_SUITE_SERVERS) $(LSP_SUITE_ARGS) --native-only
 
 # Copies each fixture project to a temp dir and drives the release binary
 # from headless Neovim for real-editor E2E checks (completion/snippets,

@@ -245,6 +245,18 @@ class TestAssertionsAndReport(unittest.TestCase):
             self.assertIn("Regressions: 1", diff)
             self.assertIn("Improvements: 1", diff)
 
+    def test_opal_lifecycle_native_split(self) -> None:
+        from lsp_suite.runner import all_suites
+
+        by_name = {s.name: s for s in all_suites()}
+        for name in ("cache_native", "facts_native", "factbodies_native"):
+            self.assertIn(name, by_name)
+            self.assertIn("native", by_name[name].tags)
+            self.assertNotIn("compiler_facts", by_name[name].tags)
+        for name in ("cache", "facts", "factbodies"):
+            self.assertIn(name, by_name)
+            self.assertIn("compiler_facts", by_name[name].tags)
+
 
 if __name__ == "__main__":
     unittest.main()

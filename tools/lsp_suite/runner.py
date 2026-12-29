@@ -77,6 +77,7 @@ def run_suite_on_server(
     profile: ServerProfile,
     *,
     strict_unsure: bool = False,
+    native_only: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     if spec.server_only and profile.name not in spec.server_only:
@@ -126,6 +127,8 @@ def run_suite_on_server(
         if spec.init_options_override and profile.name == "opal":
             for k, v in spec.init_options_override.items():
                 init_opts[k] = v
+        if native_only and profile.name == "opal":
+            init_opts["compiler"] = {"enabled": False, "facts": False}
 
         cmd = profile.build_cmd(log_path=log_path)
         env = profile.build_env(cache_dir=cache_dir)
@@ -174,6 +177,7 @@ def run_all(
     exclude_tags: list[str] | None = None,
     strict_unsure: bool = False,
     track: str = "stdio",
+    native_only: bool = False,
 ) -> dict[str, Any]:
     suites = all_suites()
     if suite_filter:
@@ -205,7 +209,12 @@ def run_all(
         if track in ("stdio", "all"):
             for spec in suites:
                 suite_outputs.append(
-                    run_suite_on_server(spec, profile, strict_unsure=strict_unsure)
+                    run_suite_on_server(
+                        spec,
+                        profile,
+                        strict_unsure=strict_unsure,
+                        native_only=native_only,
+                    )
                 )
         if track in ("nvim", "all"):
             suite_outputs.extend(
@@ -226,6 +235,7 @@ def run_all(
             "platform": sys.platform,
             "track": track,
             "strict_unsure": strict_unsure,
+            "native_only": native_only,
             "repo": REPO_ROOT,
         },
         "servers": server_results,
