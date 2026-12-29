@@ -464,6 +464,10 @@ module Opal::Macros
     end
 
     def macro_to_s(io : IO) : Nil
+      if @entries.empty?
+        io << "::NamedTuple.new"
+        return
+      end
       Macros.guard_container(self) do
         io << '{'
         @entries.each_with_index do |e, i|

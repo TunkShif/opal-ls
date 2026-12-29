@@ -1916,6 +1916,10 @@ describe "Macro type hierarchy and AST node dispatch parity" do
     )
 
     MacroSpec.expand!("macro y(n)\n{{ n.expressions.size }}:{{ n.expressions.join(\",\").id }}\nend", "y yield 1, 2").strip.should eq "2:1,2"
+
+    # Empty NamedTupleLiteral emits `::NamedTuple.new` (Crystal 1.22+ `to_s.cr`).
+    MacroSpec.expand!("macro kw(**opts)\n{{ opts }}|{{ opts.stringify.id }}\nend", "kw()").strip.should eq "::NamedTuple.new|::NamedTuple.new"
+    MacroSpec.expand!("macro ann_kw(a)\n{{ a.named_args }}\nend", "ann_kw(@[MyAnn])").strip.should eq "::NamedTuple.new"
   end
 
   it "exposes synthetic Path nodes for nilable, pointer, and tuple types and expands unescaped {{ }} inside escaped \\{% %}" do
