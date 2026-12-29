@@ -289,7 +289,8 @@ module Opal::Semantics
     def positions_changed : Nil
       @namespace_sites = nil
       @enum_derived.each do |(anchor, derived)|
-        derived.move_range_to(anchor.name_range, anchor.name_range)
+        range = anchor.kind.enum? ? TextRange.new(anchor.range.start, anchor.name_range.end) : anchor.name_range
+        derived.move_range_to(range, anchor.name_range)
       end
     end
 
@@ -473,23 +474,24 @@ module Opal::Semantics
     def finalize_enum_declaration(id : TypeId, file : FileId, enum_item : Items::Item) : Nil
       info = self[id]
       return unless info.kind.enum? && info.flags_enum?
+      header_range = TextRange.new(enum_item.range.start, enum_item.name_range.end)
       unless has_direct_constant?(info, "None")
         none_const = Items::Item.new(
-          Items::ItemKind::Constant, "None", enum_item.name_range, enum_item.name_range,
+          Items::ItemKind::Constant, "None", header_range, enum_item.name_range,
           origin: Items::Origin::Macro, conditions: enum_item.conditions.dup, detail: "0", order: enum_item.order,
         )
         add_enum_derived(info, file, enum_item, none_const)
 
         sig = Items::Signature.new([] of Items::Param, "Bool", [] of String, nil, false, false, nil)
         none_pred = Items::Item.new(
-          Items::ItemKind::Def, "none?", enum_item.name_range, enum_item.name_range,
+          Items::ItemKind::Def, "none?", header_range, enum_item.name_range,
           origin: Items::Origin::Macro, conditions: enum_item.conditions.dup, signature: sig, order: enum_item.order,
         )
         add_enum_derived(info, file, enum_item, none_pred)
       end
       unless has_direct_constant?(info, "All")
         all_const = Items::Item.new(
-          Items::ItemKind::Constant, "All", enum_item.name_range, enum_item.name_range,
+          Items::ItemKind::Constant, "All", header_range, enum_item.name_range,
           origin: Items::Origin::Macro, conditions: enum_item.conditions.dup, order: enum_item.order,
         )
         add_enum_derived(info, file, enum_item, all_const)

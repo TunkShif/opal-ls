@@ -38,8 +38,8 @@
   instance variable types (`@x = expr`, `out @x`), macro-generated def bodies
   that still contain type-dependent macro code (`@def`, `@type.instance_vars`,
   `typeof`, e.g. `JSON::Serializable`), external/`run`/ECR or fail-closed
-  declaration macros, and remaining stdlib gap methods (for example
-  macro-generated enum members like `Errno::ENOENT`).
+  declaration macros, and remaining stdlib macros that depend on external
+  commands/env or def-body reflection.
 - For fact-only methods and attached-fact bodies (methods typed from the code
   the last compiler check exported), a body made of macro code (`{% for %}`,
   `{{ }}`) or of a primitive stub is not exported, and the stdlib export keeps
