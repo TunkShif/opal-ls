@@ -120,6 +120,45 @@ describe DefMap do
     map.lookup_member(sub, "make").should be_empty
   end
 
+  it "seeds Crystal pre-prelude intrinsic types with zero fabricated sites and merges real reopenings" do
+    map = DefMap.new(seed_intrinsics: true)
+
+    int32 = map.lookup_path("Int32").not_nil!
+    int_t = map.lookup_path("Int").not_nil!
+    num_t = map.lookup_path("Number").not_nil!
+    float64 = map.lookup_path("Float64").not_nil!
+    arr_t = map.lookup_path("Array").not_nil!
+    tup_t = map.lookup_path("Tuple").not_nil!
+
+    map[int32].intrinsic?.should be_true
+    map[int32].sites.should be_empty
+    map[int32].declaration_sites.should be_empty
+    map.abstract?(int32).should be_false
+    map.abstract?(int_t).should be_true
+    map.abstract?(num_t).should be_true
+    map.abstract?(map.lookup_path("Object").not_nil!).should be_true
+    map.abstract?(map.lookup_path("Float").not_nil!).should be_true
+    map.abstract?(map.lookup_path("Enum").not_nil!).should be_true
+    map.ancestors(int32).map { |id| map[id].full_name }.should eq ["Int32", "Int", "Number", "Value", "Object"]
+    map.ancestors(float64).map { |id| map[id].full_name }.should eq ["Float64", "Float", "Number", "Value", "Object"]
+    map[arr_t].type_params.should eq ["T"]
+    map[map.lookup_path("StaticArray").not_nil!].type_params.should eq ["T", "N"]
+    # Variadic structural types keep empty type_params matching stdlib source.
+    map[tup_t].type_params.should be_empty
+    # Void and NoReturn stay outside DefMap for dedicated TypeExprParser/PseudoDocs handling.
+    map.lookup_path("Void").should be_nil
+    map.lookup_path("NoReturn").should be_nil
+
+    # Reopening in real source merges into the same TypeId and supplies real sites.
+    fid = FileId.new(42_u32)
+    tree = Items::Lower.lower(Syntax::Parser.new.parse("struct Int32 < Int\n  def +(other : Int32) : Int32; end\nend\n"))
+    map.add_file(fid, tree)
+    map.lookup_path("Int32").should eq int32
+    map[int32].declaration_sites.size.should eq 1
+    map[int32].declaration_sites.first.file.should eq fid
+    map.lookup_member(int32, "+").size.should eq 1
+  end
+
   it "finds the namespace at an offset" do
     src = "module M\n  class C\n    def x; end\n  end\nend\n"
     map = build({"a.cr" => src})

@@ -63,7 +63,7 @@ describe "definition of locals" do
       d = c.request("textDocument/definition", {textDocument: {uri: u}, position: c.pos("src/app.cr", "message\n    end", 0)})
       d[0]["range"]["start"].should eq JSON.parse(%({"line":6,"character":6}))
       h = c.request("textDocument/hover", {textDocument: {uri: u}, position: c.pos("src/app.cr", "times.times")})
-      h["contents"]["value"].as_s.should eq "```crystal\ntimes\n```\n\nparameter"
+      h["contents"]["value"].as_s.should eq "```crystal\ntimes : Int32\n```\n\nparameter"
       h = c.request("textDocument/hover", {textDocument: {uri: u}, position: c.pos("src/app.cr", "i.to_s")})
       h["contents"]["value"].as_s.should contain("block argument")
     end

@@ -70,7 +70,7 @@ describe "semantic tokens" do
       named.should contain({"times", "parameter", true})
       named.should contain({"message", "variable", true})
       named.should contain({"i", "parameter", false})
-      named.should contain({"String", "type", false})
+      named.should contain({"String", "class", false})
       # Positions are increasing.
       toks.map { |t| {t[0], t[1]} }.should eq toks.map { |t| {t[0], t[1]} }.sort
     end

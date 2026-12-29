@@ -342,10 +342,11 @@ module Opal::Semantics
       @on_yield : Proc(Nil)? = nil,
       @yield_interval : Time::Span = DEFAULT_YIELD_INTERVAL,
       @stdout_io : IO? = nil,
+      @seed_intrinsics : Bool = true,
     )
       @max_finished_expansions = max_finished_expansions ||
                                  (@max_expansions <= 0 ? 0 : Math.max(MAX_FINISHED_EXPANSIONS, @max_expansions // 5))
-      @def_map = DefMap.new(@flags)
+      @def_map = DefMap.new(@flags, seed_intrinsics: @seed_intrinsics)
       @node_loader = ->(site : Site) { load_site_node(@def_map, site) }
     end
 
@@ -389,7 +390,7 @@ module Opal::Semantics
     # Walks *roots* (typically `[prelude] + view_roots`) in program order,
     # followed by any unvisited files in *extra* (for `library_view`).
     def build(roots : Array(FileId), extra : Array(FileId) = [] of FileId) : DefMap
-      @def_map = DefMap.new(@flags)
+      @def_map = DefMap.new(@flags, seed_intrinsics: @seed_intrinsics)
       @visited.clear
       @expansion_count = 0
       @stored_expansions = 0

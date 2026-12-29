@@ -66,6 +66,11 @@ module Opal::Semantics
     # Set only for top-level file-private types (Crystal's per-file FileModule),
     # stored in `DefMap#@file_types[file]` rather than `PROGRAM.types`.
     property private_file : FileId? = nil
+    # Pre-prelude compiler intrinsic identity (`Program#initialize`): exists
+    # for lookup/subtyping before source files are walked, with zero fabricated
+    # editable sites until reopened by real source.
+    property? intrinsic = false
+    property? intrinsic_abstract = false
 
     def initialize(@id, @kind, @name, @full_name, @namespace)
     end
@@ -147,8 +152,82 @@ module Opal::Semantics
 
     PROGRAM = TypeId.new(0)
 
-    def initialize(@flags : Set(String) = Set(String).new)
+    # Pre-prelude intrinsic types created by Crystal's `Program#initialize`
+    # (`compiler/crystal/program.cr:156-265`) before loading `prelude.cr`.
+    # `Void`, `NoReturn`, and compiler built-in annotations stay outside
+    # `DefMap` so `TypeExprParser`, `IDE::PseudoDocs`, and `IDE::Annotations`
+    # keep their dedicated handling. Variadic structural types (`Tuple`,
+    # `NamedTuple`, `Proc`, `Union`) keep empty `type_params` matching stdlib
+    # source (`struct Tuple`, etc.).
+    record IntrinsicSpec,
+      name : String,
+      kind : TypeKind,
+      abstract : Bool = false,
+      type_params : Array(String) = [] of String
+
+    INTRINSIC_TYPES = [
+      IntrinsicSpec.new("Object", TypeKind::Class, abstract: true),
+      IntrinsicSpec.new("Reference", TypeKind::Class),
+      IntrinsicSpec.new("Value", TypeKind::Struct, abstract: true),
+      IntrinsicSpec.new("Struct", TypeKind::Struct, abstract: true),
+      IntrinsicSpec.new("Number", TypeKind::Struct, abstract: true),
+      IntrinsicSpec.new("Int", TypeKind::Struct, abstract: true),
+      IntrinsicSpec.new("Int8", TypeKind::Struct),
+      IntrinsicSpec.new("UInt8", TypeKind::Struct),
+      IntrinsicSpec.new("Int16", TypeKind::Struct),
+      IntrinsicSpec.new("UInt16", TypeKind::Struct),
+      IntrinsicSpec.new("Int32", TypeKind::Struct),
+      IntrinsicSpec.new("UInt32", TypeKind::Struct),
+      IntrinsicSpec.new("Int64", TypeKind::Struct),
+      IntrinsicSpec.new("UInt64", TypeKind::Struct),
+      IntrinsicSpec.new("Int128", TypeKind::Struct),
+      IntrinsicSpec.new("UInt128", TypeKind::Struct),
+      IntrinsicSpec.new("Float", TypeKind::Struct, abstract: true),
+      IntrinsicSpec.new("Float32", TypeKind::Struct),
+      IntrinsicSpec.new("Float64", TypeKind::Struct),
+      IntrinsicSpec.new("Nil", TypeKind::Struct),
+      IntrinsicSpec.new("Bool", TypeKind::Struct),
+      IntrinsicSpec.new("Char", TypeKind::Struct),
+      IntrinsicSpec.new("Symbol", TypeKind::Struct),
+      IntrinsicSpec.new("Class", TypeKind::Class, abstract: true),
+      IntrinsicSpec.new("Enum", TypeKind::Struct, abstract: true),
+      IntrinsicSpec.new("Pointer", TypeKind::Struct, type_params: ["T"]),
+      IntrinsicSpec.new("Tuple", TypeKind::Struct),
+      IntrinsicSpec.new("NamedTuple", TypeKind::Struct),
+      IntrinsicSpec.new("StaticArray", TypeKind::Struct, type_params: ["T", "N"]),
+      IntrinsicSpec.new("Proc", TypeKind::Struct),
+      IntrinsicSpec.new("Union", TypeKind::Struct),
+      IntrinsicSpec.new("String", TypeKind::Class),
+      IntrinsicSpec.new("Enumerable", TypeKind::Module, type_params: ["T"]),
+      IntrinsicSpec.new("Indexable", TypeKind::Module, type_params: ["T"]),
+      IntrinsicSpec.new("Array", TypeKind::Class, type_params: ["T"]),
+      IntrinsicSpec.new("Hash", TypeKind::Class, type_params: ["K", "V"]),
+      IntrinsicSpec.new("Regex", TypeKind::Class),
+      IntrinsicSpec.new("Range", TypeKind::Struct, type_params: ["B", "E"]),
+      IntrinsicSpec.new("Slice", TypeKind::Struct, type_params: ["T"]),
+      IntrinsicSpec.new("Exception", TypeKind::Class),
+      IntrinsicSpec.new("Crystal", TypeKind::Module),
+      IntrinsicSpec.new("GC", TypeKind::Module),
+    ]
+
+    def initialize(@flags : Set(String) = Set(String).new, *, seed_intrinsics : Bool = false)
       @types << TypeInfo.new(PROGRAM, TypeKind::Program, "", "", nil)
+      self.seed_intrinsics if seed_intrinsics
+    end
+
+    # Seeds Crystal's pre-prelude intrinsic types (`Program#initialize`) with
+    # zero fabricated source sites so early prelude macros (e.g. `primitives.cr`)
+    # can resolve and subtype them before their stdlib files are walked.
+    # Subsequent real declarations merge into the same `TypeId`s.
+    def seed_intrinsics : Nil
+      INTRINSIC_TYPES.each do |spec|
+        id = child_type(PROGRAM, spec.name, spec.kind)
+        info = self[id]
+        info.intrinsic = true
+        info.intrinsic_abstract = true if spec.abstract
+        info.type_params.concat(spec.type_params) if info.type_params.empty? && !spec.type_params.empty?
+      end
+      invalidate_caches
     end
 
     def program : TypeInfo
@@ -661,7 +740,7 @@ module Opal::Semantics
     BUILTIN_SUPERCLASSES = {
       "Reference" => "Object", "Value" => "Object", "Struct" => "Value", "Number" => "Value",
       "Int" => "Number", "Float" => "Number", "Nil" => "Value", "Bool" => "Value", "Char" => "Value",
-      "Symbol" => "Value", "Pointer" => "Struct", "Tuple" => "Struct", "NamedTuple" => "Struct",
+      "Symbol" => "Value", "Class" => "Value", "Pointer" => "Struct", "Tuple" => "Struct", "NamedTuple" => "Struct",
       "StaticArray" => "Struct", "Proc" => "Struct", "Enum" => "Value", "Union" => "Value",
       "Int8" => "Int", "Int16" => "Int", "Int32" => "Int", "Int64" => "Int", "Int128" => "Int",
       "UInt8" => "Int", "UInt16" => "Int", "UInt32" => "Int", "UInt64" => "Int", "UInt128" => "Int",
@@ -786,9 +865,10 @@ module Opal::Semantics
       end
     end
 
-    # Any site declares the type `abstract`.
+    # Any site declares the type `abstract`, or it is an abstract compiler intrinsic.
     def abstract?(id : TypeId) : Bool
-      self[id].sites.any? { |s| s.item.header.try(&.is_abstract) || false }
+      info = self[id]
+      info.intrinsic_abstract? || info.sites.any? { |s| s.item.header.try(&.is_abstract) || false }
     end
 
     # Whether code inside *scope* can call a `protected` method owned by

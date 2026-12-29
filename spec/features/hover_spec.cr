@@ -176,7 +176,8 @@ describe "type hover" do
       h = c.request("textDocument/hover", {textDocument: {uri: u}, position: c.pos("src/app.cr", "Base")})
       h["contents"]["value"].as_s.should contain("abstract class Dep::Base")
       h = c.request("textDocument/hover", {textDocument: {uri: u}, position: c.pos("src/app.cr", "VERSION")})
-      h["contents"]["value"].as_s.should contain(%(App::VERSION = "1.0"))
+      h["contents"]["value"].as_s.should contain("App::VERSION : String")
+      h["contents"]["value"].as_s.should contain(%(= `"1.0"`))
     end
   end
 end
@@ -1475,6 +1476,24 @@ describe "hover on inline def-body macros" do
       c.hover!("src/app.cr", "bg = ").should contain("bg : Bag\n")
       # Definition on alias literal name navigates to the alias declaration.
       c.locations("textDocument/definition", "src/app.cr", "StringMap{", 0).map(&.line).should eq [23]
+    end
+  end
+
+  it "hovers site-less intrinsic types without fabricating definition locations" do
+    files = {
+      "src/app.cr" => <<-CR,
+        def f(x : Int32, y : Array(String)) : Int
+          x
+        end
+        CR
+    }
+    with_client(files) do |c|
+      c.open("src/app.cr")
+      c.hover!("src/app.cr", "Int32").should contain("struct Int32 < Int")
+      c.hover!("src/app.cr", "Int32").should contain("compiler intrinsic")
+      c.hover!("src/app.cr", "Int\n").should contain("abstract struct Int < Number")
+      c.hover!("src/app.cr", "Array(").should contain("class Array(T) < Reference")
+      c.locations("textDocument/definition", "src/app.cr", "Int32").should be_empty
     end
   end
 end

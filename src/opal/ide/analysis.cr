@@ -335,6 +335,13 @@ module Opal::IDE
         return hit
       end
       first = results.first? || return nil
+      if first[:sites].empty?
+        id = def_map.lookup_path_raw(first[:full_name]) || return nil
+        info = def_map[id]
+        return nil unless info.intrinsic?
+        md = String.build { |io| describe_intrinsic(info, io) }
+        return HoverInfo.new(md, first[:range])
+      end
       md = String.build do |io|
         # Header from the first declaration; doc from the first one that
         # has a doc, like the compiler (`type.doc ||= node.doc`): `File`
@@ -348,6 +355,21 @@ module Opal::IDE
         end
       end
       HoverInfo.new(md, first[:range])
+    end
+
+    private def describe_intrinsic(info : Semantics::TypeInfo, io : IO) : Nil
+      io << "```crystal\n"
+      io << "abstract " if info.intrinsic_abstract?
+      io << info.kind.to_s.downcase << ' ' << info.full_name
+      unless info.type_params.empty?
+        io << '('
+        info.type_params.join(io, ", ")
+        io << ')'
+      end
+      if sup = def_map.superclass(info.id)
+        io << " < " << def_map[sup].full_name
+      end
+      io << "\n```\n\n_compiler intrinsic_"
     end
 
     # The `constant` naming the annotation in `@[Name(...)]` at *offset*.
