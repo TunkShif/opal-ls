@@ -628,6 +628,7 @@ module Opal::Workspace
     # The expanded def cannot be typed from its own body: the expansion
     # node is missing, the body is empty, or it still contains `{%` / `{{`.
     private def macro_body_needs_fact?(map : Semantics::DefMap, item : Items::Item, text : String) : Bool
+      return false if map.enum_derived?(item)
       if item.exact_source?
         # Typing will check the actual body of the real-file def.
         source = text.byte_slice?(item.range.start, item.range.size)

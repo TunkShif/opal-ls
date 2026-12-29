@@ -227,17 +227,22 @@ describe Lower do
     find(t, "Cb").kind.should eq ItemKind::Alias
     color = find(t, "Color")
     color.header.not_nil!.base_type.should eq "UInt8"
-    color.children.map(&.name).should eq ["Red", "Green", "red?", "green?"]
+    color.children.map(&.name).should eq ["Red", "Green"]
     find(t, "@x").kind.should eq ItemKind::InstanceVar
   end
 
-  it "adds the enum member predicates the compiler defines" do
+  it "lowers enum members and @[Flags] annotations without duplicating synthetic predicates" do
     t = items_of(<<-CR)
       @[Flags]
       # perms
       enum Perm
         Read
-        All
+        Write
+      end
+
+      @[::Flags]
+      private enum Secret : UInt8
+        Alpha = 1
       end
 
       enum Color
@@ -245,14 +250,17 @@ describe Lower do
         All
       end
       CR
-    preds = ->(name : String) { find(t, name).children.select(&.kind.def?) }
-    # At the member's name, like the compiler's location; `Bool`.
-    red = preds.call("Color").first
-    {red.name, red.origin, red.signature.not_nil!.return_type}.should eq({"http_server?", Origin::Macro, "Bool"})
-    red.name_range.should eq find(t, "HTTPServer").name_range
-    preds.call("Color").map(&.name).should eq ["http_server?", "all?"]
-    # `@[Flags]`: `none?`, never `all?`.
-    preds.call("Perm").map(&.name).should eq ["read?", "none?"]
+    perm = find(t, "Perm")
+    perm.annotations.should eq ["Flags"]
+    perm.children.map(&.name).should eq ["Read", "Write"]
+    secret = find(t, "Secret")
+    secret.annotations.should eq ["::Flags"]
+    secret.visibility.should eq Visibility::Private
+    secret.header.not_nil!.base_type.should eq "UInt8"
+    secret.children.map(&.name).should eq ["Alpha"]
+    color = find(t, "Color")
+    color.children.map(&.name).should eq ["HTTPServer", "All"]
+    color.children.none?(&.kind.def?).should be_true
   end
 
   it "lowers lib declarations" do

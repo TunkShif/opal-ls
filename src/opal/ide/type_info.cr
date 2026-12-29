@@ -374,6 +374,7 @@ the current instance"
       node = @state.tree.node_at(offset, offset, named: true) || return nil
       map = @typing.def_map
       ns = map.namespace_at(@state.id, offset)
+      return nil if map[ns].kind.enum?
       generated = [] of Items::Item
       call = node.parent
       if call && call.kind.call? && call.field(Syntax::Field::Method) == node && call.field(Syntax::Field::Receiver).nil?

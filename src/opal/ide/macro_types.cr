@@ -715,7 +715,7 @@ module Opal
             end
           end
         end
-        sites.uniq { |s| {s.file.value, s.item.range.start} }
+        sites.uniq { |s| {s.file.value, s.item.range.start, s.item.name, s.item.expansion, s.item.fact_key} }
       end
 
       private def def_value(site : Semantics::Site) : V?

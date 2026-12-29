@@ -319,6 +319,7 @@ module Opal::Semantics
     @skip_current_scope = false
     @syntax_trees = {} of FileId => Syntax::Tree
     @range_trees = [] of Syntax::Tree
+    @synth_def_nodes = {} of {String, String?} => Syntax::Node?
     @pinned_tree_ids = Set(UInt64).new
     @next_yield : Time::Instant? = nil
     @yield_ops = 0
@@ -451,6 +452,7 @@ module Opal::Semantics
       @def_map
     ensure
       @node_cache.clear
+      @synth_def_nodes.clear
       dispose_owned_trees
     end
 
@@ -539,7 +541,9 @@ module Opal::Semantics
       new_line_index = LineIndex.new(new_text)
       file_str = @file_path.call(file) || ""
       loader = ->(site : Site) do
-        if site.file == file && site.item.expansion.nil? && !site.item.origin.compiler?
+        if def_map.enum_derived?(site.item) && site.item.kind.def?
+          synthetic_def_node(site.item.name, site.item.signature.try(&.return_type))
+        elsif site.file == file && site.item.expansion.nil? && !site.item.origin.compiler?
           r = old_to_new_item[site.item.object_id]?.try(&.range) || site.item.range
           parse_node_from_text(new_text, new_line_index, r)
         else
@@ -633,6 +637,7 @@ module Opal::Semantics
       true
     ensure
       @node_cache.clear
+      @synth_def_nodes.clear
       dispose_owned_trees
     end
 
@@ -1434,6 +1439,9 @@ module Opal::Semantics
           raw_ranges: raw_ranges,
           item_files: item_files,
         )
+        if item.kind.enum? && first_decl
+          @def_map.finalize_enum_declaration(target, item_file, item)
+        end
       else
         @def_map.add_member(ns, item_file, item)
         if item.kind.macro?
@@ -2948,6 +2956,9 @@ module Opal::Semantics
     end
 
     private def load_site_node(def_map : DefMap, site : Site) : Syntax::Node?
+      if def_map.enum_derived?(site.item) && site.item.kind.def?
+        return synthetic_def_node(site.item.name, site.item.signature.try(&.return_type))
+      end
       if exp_ref = site.item.expansion
         return def_map.expansions.node_at(exp_ref[0], exp_ref[1])
       end
@@ -2960,6 +2971,17 @@ module Opal::Semantics
         end
       end
       parse_node_at(site.file, site.item.range)
+    end
+
+    private def synthetic_def_node(name : String, return_type : String?) : Syntax::Node?
+      key = {name, return_type}
+      return @synth_def_nodes[key] if @synth_def_nodes.has_key?(key)
+      src = return_type ? "def #{name} : #{return_type}\nend\n" : "def #{name}\nend\n"
+      tree = Syntax::Parser.parse(src)
+      @range_trees << tree
+      node = tree.root.named_child(0)
+      node = nil unless node && (node.kind.method_def? || node.kind.abstract_method_def?)
+      @synth_def_nodes[key] = node
     end
 
     private def macro_body_fingerprint(site : Site) : UInt64?

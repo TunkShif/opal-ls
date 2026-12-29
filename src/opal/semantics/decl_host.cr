@@ -693,6 +693,7 @@ module Opal::Semantics
     ) : Array({Site, Syntax::Node?})
       method_sites(def_map, id, metaclass, all: all).map do |s|
         node = node_loader.call(s)
+        node = nil if node && !(node.kind.method_def? || node.kind.abstract_method_def?)
         def_map.record_reflected_def(s, node) if node
         {s, node}
       end

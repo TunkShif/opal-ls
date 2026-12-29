@@ -1213,13 +1213,15 @@ module Opal::IDE
       branches.uniq
     end
 
-    # Members of enum *id*, nil for `@[Flags]` enums.
+    # Members of enum *id*, nil for `@[Flags]` enums. Reads `info.members`
+    # so macro-generated enum constants are included alongside source ones.
     private def enum_members(id : Semantics::TypeId) : Array(String)?
-      info = @typing.def_map[id]
-      return nil if info.sites.any? { |s| s.item.annotations.any? { |a| a == "Flags" || a == "::Flags" } }
+      map = @typing.def_map
+      return nil if map.flags_enum?(id)
+      info = map[id]
       names = [] of String
-      info.sites.each do |s|
-        s.item.children.each { |c| names << c.name if c.kind.constant? }
+      info.members.each_value do |sites|
+        sites.each { |s| names << s.item.name if s.item.kind.constant? }
       end
       names.uniq!
       names.empty? ? nil : names

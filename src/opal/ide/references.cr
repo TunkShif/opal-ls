@@ -140,10 +140,10 @@ module Opal::IDE
     end
 
     # built-in hardcoded accessor/record macro items (`getter`, `property`,
-    # `record`): excludes declaration-expanded macros and exact-source
-    # (`{{ yield }}`) items.
-    private def accessor_macro_item?(item : Items::Item) : Bool
-      item.origin.macro? && !item.exact_source? && item.expansion.nil?
+    # `record`): excludes declaration-expanded macros, exact-source
+    # (`{{ yield }}`) items, and compiler-derived enum predicates/constants.
+    private def accessor_macro_item?(map : Semantics::DefMap, item : Items::Item) : Bool
+      item.origin.macro? && !item.exact_source? && item.expansion.nil? && !map.enum_derived?(item)
     end
 
     # The accessor declaration whose name is at *offset*, or whose member
@@ -152,17 +152,17 @@ module Opal::IDE
       map = ctx.typing.def_map
       seed = case t
              when MethodTarget
-               t.sites.find { |s| accessor_macro_item?(s.item) && s.item.kind.def? }
+               t.sites.find { |s| accessor_macro_item?(map, s.item) && s.item.kind.def? }
              when IvarTarget
                owner = resolve_owner_id(map, t.owner_name, t.owner_file)
-               owner.try { |o| map[o].members[t.name]?.try &.find { |s| accessor_macro_item?(s.item) } }
+               owner.try { |o| map[o].members[t.name]?.try &.find { |s| accessor_macro_item?(map, s.item) } }
              else
                # On the name in `property name = "x"` (a class-body local
                # for the body lowering, nothing for the targets above).
                ns = map.namespace_at(ctx.state.id, offset)
                found = nil.as(Semantics::Site?)
                map[ns].each_member_site do |s|
-                 if s.file == ctx.state.id && accessor_macro_item?(s.item) && s.item.name_range.touches?(offset) &&
+                 if s.file == ctx.state.id && accessor_macro_item?(map, s.item) && s.item.name_range.touches?(offset) &&
                     (s.item.kind.def? || s.item.kind.instance_var? || s.item.kind.class_var?)
                    found = s
                  end
@@ -180,7 +180,7 @@ module Opal::IDE
       methods = [] of Semantics::Site
       ivar = nil.as(IvarTarget?)
       map[owner].each_member_site do |s|
-        next unless s.file == seed.file && accessor_macro_item?(s.item) && s.item.name_range == seed.item.name_range
+        next unless s.file == seed.file && accessor_macro_item?(map, s.item) && s.item.name_range == seed.item.name_range
         if s.item.kind.def?
           methods << s
         elsif s.item.kind.instance_var? || s.item.kind.class_var?
@@ -194,8 +194,8 @@ module Opal::IDE
       # Generated members share the name token: `site_key` alone would
       # merge the getter and the setter.
       init = nil.as(Semantics::Site?)
-      if map[owner].sites.any? { |s| accessor_macro_item?(s.item) && s.item.kind.struct? }
-        init = map[owner].members["initialize"]?.try &.find { |s| s.file == seed.file && accessor_macro_item?(s.item) }
+      if map[owner].sites.any? { |s| accessor_macro_item?(map, s.item) && s.item.kind.struct? }
+        init = map[owner].members["initialize"]?.try &.find { |s| s.file == seed.file && accessor_macro_item?(map, s.item) }
       end
       AccessorTarget.new(base, methods.uniq { |m| {site_key(m), m.item.name} }, ivar, seed.file, seed.item.name_range, init)
     end
@@ -443,7 +443,7 @@ module Opal::IDE
       ns = map.namespace_at(ctx.state.id, offset)
       map[ns].each_member_site do |site|
         next unless site.file == ctx.state.id && References.callable?(site.item)
-        next unless site.item.origin.source? || site.item.exact_source? || accessor_macro_item?(site.item)
+        next unless site.item.origin.source? || site.item.exact_source? || accessor_macro_item?(map, site.item)
         return true if site.item.name_range.touches?(offset)
       end
       false
@@ -488,7 +488,7 @@ module Opal::IDE
       map = ctx.typing.def_map
       owner = resolve_owner_id(map, target.owner_name, target.owner_file) || return nil
       sites = map[owner].members[target.name]? || return nil
-      if sites.any? { |s| accessor_macro_item?(s.item) }
+      if sites.any? { |s| accessor_macro_item?(map, s.item) }
         "`#{target.name}` comes from an accessor macro; rename the accessor instead"
       elsif sites.any? { |s| s.item.origin.macro? && !s.item.exact_source? } || sites.all?(&.item.origin.compiler?)
         # Compiler facts also type ivars written in source; only an ivar
@@ -514,7 +514,7 @@ module Opal::IDE
       map[ns].each_member_site do |site|
         next unless site.file == ctx.state.id
         next unless References.callable?(site.item)
-        next unless site.item.origin.source? || site.item.exact_source? || accessor_macro_item?(site.item)
+        next unless site.item.origin.source? || site.item.exact_source? || accessor_macro_item?(map, site.item)
         if site.item.name_range.touches?(offset)
           return MethodTarget.new(site.item.name, [site], ns)
         end

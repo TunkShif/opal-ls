@@ -71,6 +71,8 @@ module Opal::Semantics
     # editable sites until reopened by real source.
     property? intrinsic = false
     property? intrinsic_abstract = false
+    # Set on the first declaration of a `@[Flags]` / `@[::Flags]` enum.
+    property? flags_enum = false
 
     def initialize(@id, @kind, @name, @full_name, @namespace)
     end
@@ -149,6 +151,11 @@ module Opal::Semantics
     # lazily by `Types::Infer#capturing_name?`. Lives on the DefMap so
     # multiple live views never thrash a shared class cache.
     property capturing_names : Set(String)? = nil
+    # Compiler-synthesized enum predicates and `@[Flags]` `None`/`All`/`none?`
+    # items paired with their anchor item (member constant or enum declaration)
+    # so in-place position updates (`#positions_changed`) keep them aligned.
+    @enum_derived = [] of {Items::Item, Items::Item}
+    @enum_derived_ids = Set(UInt64).new
 
     PROGRAM = TypeId.new(0)
 
@@ -277,9 +284,29 @@ module Opal::Semantics
     end
 
     # Item positions moved in place (`Item#move_to`); drops what caches
-    # them. Declarations are unchanged, so lookups stay valid.
+    # them and realigns enum-derived items with their anchors. Declarations
+    # are unchanged, so lookups stay valid.
     def positions_changed : Nil
       @namespace_sites = nil
+      @enum_derived.each do |(anchor, derived)|
+        derived.move_range_to(anchor.name_range, anchor.name_range)
+      end
+    end
+
+    # True when *item* carries a `@[Flags]` or `@[::Flags]` annotation.
+    def self.flags_annotation?(item : Items::Item) : Bool
+      item.annotations.any? do |a|
+        s = a.strip
+        s == "Flags" || s == "::Flags"
+      end
+    end
+
+    def flags_enum?(id : TypeId) : Bool
+      self[id].flags_enum?
+    end
+
+    def enum_derived?(item : Items::Item) : Bool
+      @enum_derived_ids.includes?(item.object_id)
     end
 
     # Remember a real-file `def` whose source text a macro reflected.
@@ -423,7 +450,9 @@ module Opal::Semantics
     end
 
     # Adds a single non-type member item to *ns* (or to its resolved explicit
-    # receiver for `def Foo.bar`).
+    # receiver for `def Foo.bar`). Enum member constants immediately receive
+    # their compiler-defined predicate (`#{name.underscore}? : Bool`) in
+    # program order, matching `TopLevelVisitor#visit_enum_member`.
     def add_member(ns : TypeId, file : FileId, item : Items::Item) : Nil
       owner = member_owner(ns, item, file)
       self[owner].members[member_key(item)] << Site.new(file, item)
@@ -433,7 +462,70 @@ module Opal::Semantics
           @explicit_def_sites << {file, item, owner}
           @namespace_sites = nil
         end
+      elsif self[owner].kind.enum? && item.kind.constant? && !item.origin.compiler?
+        register_enum_predicate(owner, file, item)
       end
+    end
+
+    # Completes the first declaration of a `@[Flags]` enum by adding compiler-
+    # generated `None` (+ `none?`) and `All` (without `all?`) unless already
+    # declared, matching `TopLevelVisitor#visit(EnumDef)` (`unless existed`).
+    def finalize_enum_declaration(id : TypeId, file : FileId, enum_item : Items::Item) : Nil
+      info = self[id]
+      return unless info.kind.enum? && info.flags_enum?
+      unless has_direct_constant?(info, "None")
+        none_const = Items::Item.new(
+          Items::ItemKind::Constant, "None", enum_item.name_range, enum_item.name_range,
+          origin: Items::Origin::Macro, conditions: enum_item.conditions.dup, detail: "0", order: enum_item.order,
+        )
+        add_enum_derived(info, file, enum_item, none_const)
+
+        sig = Items::Signature.new([] of Items::Param, "Bool", [] of String, nil, false, false, nil)
+        none_pred = Items::Item.new(
+          Items::ItemKind::Def, "none?", enum_item.name_range, enum_item.name_range,
+          origin: Items::Origin::Macro, conditions: enum_item.conditions.dup, signature: sig, order: enum_item.order,
+        )
+        add_enum_derived(info, file, enum_item, none_pred)
+      end
+      unless has_direct_constant?(info, "All")
+        all_const = Items::Item.new(
+          Items::ItemKind::Constant, "All", enum_item.name_range, enum_item.name_range,
+          origin: Items::Origin::Macro, conditions: enum_item.conditions.dup, order: enum_item.order,
+        )
+        add_enum_derived(info, file, enum_item, all_const)
+      end
+    end
+
+    private def register_enum_predicate(owner : TypeId, file : FileId, member : Items::Item) : Nil
+      info = self[owner]
+      in_lib = info.namespace.try { |p| self[p].kind.lib? } || false
+      # Non-lib `@[Flags]` forbids redefining `All`; `lib` `@[Flags]` permits
+      # explicit `All` and defines `all?` for it (`top_level_visitor.cr:806`).
+      return if info.flags_enum? && !in_lib && member.name == "All"
+
+      pred_name = "#{member.name.underscore}?"
+      pred_doc = if member.doc.try(&.starts_with?(":nodoc:"))
+                   ":nodoc:"
+                 else
+                   "Returns `true` if this enum value #{info.flags_enum? ? "contains" : "equals"} `#{member.name}`"
+                 end
+      sig = Items::Signature.new([] of Items::Param, "Bool", [] of String, nil, false, false, nil)
+      pred = Items::Item.new(
+        Items::ItemKind::Def, pred_name, member.name_range, member.name_range,
+        origin: Items::Origin::Macro, doc: pred_doc, conditions: member.conditions.dup,
+        signature: sig, order: member.order,
+      )
+      add_enum_derived(info, file, member, pred)
+    end
+
+    private def add_enum_derived(info : TypeInfo, file : FileId, anchor : Items::Item, derived : Items::Item) : Nil
+      info.members[member_key(derived)] << Site.new(file, derived)
+      @enum_derived << {anchor, derived}
+      @enum_derived_ids << derived.object_id
+    end
+
+    private def has_direct_constant?(info : TypeInfo, name : String) : Bool
+      !!info.members[name]?.try(&.any?(&.item.kind.constant?))
     end
 
     # Inserts a non-type member item into *ns* (or its resolved explicit receiver)
@@ -495,6 +587,9 @@ module Opal::Semantics
       info = self[target]
       info.sites << site
       info.private_type = true if item.visibility.private?
+      if info.kind.enum? && info.sites.size == 1 && DefMap.flags_annotation?(item)
+        info.flags_enum = true
+      end
       if h = item.header
         info.type_params.concat(h.type_params) if info.type_params.empty?
         h.superclass.try do |s|

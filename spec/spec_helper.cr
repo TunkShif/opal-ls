@@ -18,12 +18,14 @@ class Opal::Semantics::DefMap
     return if Opal::Items::Cond.all(item.conditions, @flags) == false
     if item.kind.namespace? || item.kind.alias? || item.kind.type_def?
       target = declare_namespace(file, item, ns)
+      first_decl = self[target].sites.size == 1
       site = self[target].sites.last
       item.mixins.each do |m|
         next if Opal::Items::Cond.all(m.conditions, @flags) == false
         m.extend ? add_extend(target, m.path, site) : add_include(target, m.path, site)
       end
       item.children.each { |child| add_test_item(file, child, target) }
+      finalize_enum_declaration(target, file, item) if item.kind.enum? && first_decl
     else
       add_member(ns, file, item)
     end

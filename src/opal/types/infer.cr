@@ -1464,15 +1464,12 @@ module Opal::Types
         const_file = sep.empty? && o == Semantics::DefMap::PROGRAM ? @file : nil
         if found = map.lookup_constant_site(o, name, file: const_file, include_private: sep.empty?)
           _, site = found
-          # Enum members are values of the enum, whatever their value text.
+          # Enum members (including `@[Flags]` `None`/`All`) are values of the
+          # enum, whatever their value text.
           if (eo = enum_owner(o, site))
             return @table.named(eo)
           end
           return const_value_type(site, o)
-        end
-        # `@[Flags]` enums get `None` and `All` from the compiler.
-        if name.in?("None", "All") && map[o].kind.enum? && flags_enum?(o)
-          return @table.named(o)
         end
       end
       # Defined by the compiler, with no source (`ARGC_UNSAFE`,
@@ -1532,7 +1529,7 @@ module Opal::Types
     end
 
     private def flags_enum?(id : Semantics::TypeId) : Bool
-      map[id].sites.any? { |s| s.item.annotations.any? { |a| a == "Flags" || a == "::Flags" } }
+      map.flags_enum?(id)
     end
 
     # The type item *text* names, without following aliases.

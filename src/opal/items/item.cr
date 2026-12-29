@@ -380,6 +380,11 @@ module Opal::Items
       end
     end
 
+    # Updates only byte ranges (used when syncing derived items such as enum
+    # predicates and `@[Flags]` constants to their moved anchor item).
+    def move_range_to(@range : TextRange, @name_range : TextRange) : Nil
+    end
+
     # Takes the positions and non-child declarations of *other* without
     # descending into `#children`. Used when splicing children in place.
     def move_shallow_to(other : Item) : Nil

@@ -1273,6 +1273,7 @@ module Opal::Workspace
 
       live_maps.each { |map| remap_reflected_def_bodies(map, state.id, old.items, new_items) }
       old.items.move_to(new_items)
+      live_maps.each(&.positions_changed)
       @entries[state.id] = Entry.new(path, old.items, new_entry.fingerprint, new_entry.structural_fingerprint, new_entry.requires, new_entry.resolved_requires)
       {true, UpdateReason::EarlyCutoffInPlace, nil}
     end
