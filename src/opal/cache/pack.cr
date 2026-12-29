@@ -1,7 +1,7 @@
 require "../items/item"
 require "../items/cond"
 require "../macros/span_map"
-require "../base/stable_hash"
+require "../text/stable_hash"
 require "log"
 require "../version"
 

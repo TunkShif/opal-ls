@@ -1,5 +1,5 @@
-require "../base/text_range"
-require "../base/stable_hash"
+require "../text/text_range"
+require "../text/stable_hash"
 require "./cond"
 
 module Opal::Items

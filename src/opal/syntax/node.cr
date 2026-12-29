@@ -1,6 +1,6 @@
 require "./grammar"
-require "../base/text_range"
-require "../base/line_index"
+require "../text/text_range"
+require "../text/line_index"
 
 module Opal::Syntax
   # A Tree-sitter node bound to the tree that owns it.

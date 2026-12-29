@@ -1,4 +1,4 @@
-require "../base/text_range"
+require "../text/text_range"
 require "../syntax/kinds"
 require "../items/cond"
 

@@ -1,6 +1,6 @@
 require "../types"
 require "../macros"
-require "../base/phase_timer"
+require "../runtime/phase_timer"
 require "./locals"
 require "./macro_types"
 

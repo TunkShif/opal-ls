@@ -1,4 +1,4 @@
-require "../vfs"
+require "../workspace/vfs"
 require "../semantics/def_map"
 
 module Opal::IDE

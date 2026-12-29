@@ -2,8 +2,8 @@ require "./def_map"
 require "./host_read"
 require "./decl_type_expr"
 require "../macros/interpreter"
-require "../base/stable_hash"
-require "../syntax/tree"
+require "../text/stable_hash"
+require "../syntax/parser"
 
 module Opal::Semantics
   struct FlagRead < HostRead

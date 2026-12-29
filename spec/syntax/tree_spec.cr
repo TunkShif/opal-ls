@@ -95,12 +95,12 @@ describe Syntax::Parser do
   it "reparses incrementally and reports changed ranges" do
     old = parser.parse(SAMPLE)
     off = SAMPLE.byte_index("[1, 2, 3]").not_nil!.to_u32
-    tree = parser.reparse(old, [TextEdit.new(TextRange.new(off + 1, off + 2), "10")])
+    tree = parser.reparse(old, [Opal::TextEdit.new(TextRange.new(off + 1, off + 2), "10")])
     tree.text.should contain("[10, 2, 3]")
     tree.root.sexp.should eq parser.parse(tree.text).root.sexp
     old.text.should eq SAMPLE
 
-    edit = TextEdit.insert(off, "x = 1; ")
+    edit = Opal::TextEdit.insert(off, "x = 1; ")
     ranges = parser.reparse(old, [edit]).changed_ranges.not_nil!
     ranges.should_not be_empty
     ranges.all? { |r| r.start >= SAMPLE.byte_index("def greet").not_nil! }.should be_true
@@ -108,7 +108,7 @@ describe Syntax::Parser do
 
   it "applies sequential edits like LSP incremental sync" do
     old = parser.parse("a = 1\n")
-    edits = [TextEdit.insert(5, "\nb = 2"), TextEdit.new(TextRange.new(0, 1), "abc")]
+    edits = [Opal::TextEdit.insert(5, "\nb = 2"), Opal::TextEdit.new(TextRange.new(0, 1), "abc")]
     tree = parser.reparse(old, edits)
     tree.text.should eq "abc = 1\nb = 2\n"
     tree.root.sexp.should eq parser.parse(tree.text).root.sexp
@@ -134,7 +134,7 @@ describe Syntax::Parser do
           b += 1
         end
         insert = rng.rand < 0.3 ? "" : snippets.sample(rng)
-        tree = parser.reparse(tree, [TextEdit.new(TextRange.new(a.to_u32, b.to_u32), insert)])
+        tree = parser.reparse(tree, [Opal::TextEdit.new(TextRange.new(a.to_u32, b.to_u32), insert)])
         tree.root.sexp.should eq parser.parse(tree.text).root.sexp
       end
     end

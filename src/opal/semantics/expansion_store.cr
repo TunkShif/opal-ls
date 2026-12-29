@@ -1,7 +1,7 @@
-require "../base/text_range"
+require "../text/text_range"
 require "../items/item"
 require "../macros/span_map"
-require "../syntax/tree"
+require "../syntax/parser"
 require "./host_read"
 
 module Opal::Semantics

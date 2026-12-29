@@ -4,12 +4,12 @@ require "./json_rpc"
 require "./job"
 require "./progress"
 require "./settings"
-require "../vfs"
+require "../workspace/vfs"
 require "../version"
 require "../workspace/index"
 require "../compiler/project_detect"
 require "../platform/memory"
-require "../base/phase_timer"
+require "../runtime/phase_timer"
 
 module Opal::LSP
   Log = ::Log.for("opal.lsp")

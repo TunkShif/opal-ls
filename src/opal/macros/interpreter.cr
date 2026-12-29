@@ -1,6 +1,6 @@
 require "log"
 require "semantic_version"
-require "../base/cooperative"
+require "../runtime/cooperative"
 require "./span_map"
 require "./value"
 require "./convert"

@@ -1,5 +1,5 @@
 require "../items"
-require "../base/stable_hash"
+require "../text/stable_hash"
 require "../semantics/def_map"
 require "../compiler/exporter"
 

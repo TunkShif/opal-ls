@@ -1,4 +1,4 @@
-require "../base/text_range"
+require "../text/text_range"
 
 module Opal::Macros
   enum SpanKind : UInt8

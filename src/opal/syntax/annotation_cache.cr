@@ -1,4 +1,4 @@
-require "./tree"
+require "./parser"
 
 module Opal::Syntax
   # Bounded thread-safe LRU cache for parsed `@[...]` annotation texts.

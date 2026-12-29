@@ -1,6 +1,7 @@
 require "uri"
-require "./base/line_index"
-require "./syntax"
+require "../text/line_index"
+require "../text/text_edit"
+require "../syntax"
 
 module Opal
   # One file's text at one revision, plus its parse.

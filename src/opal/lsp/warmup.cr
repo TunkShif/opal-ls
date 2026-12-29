@@ -1,6 +1,6 @@
 require "./server"
 require "../ide/references"
-require "../base/cooperative"
+require "../runtime/cooperative"
 
 module Opal::LSP
   # Background warm-up: infers every body of the project's

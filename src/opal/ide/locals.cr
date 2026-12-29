@@ -1,6 +1,6 @@
 require "../hir"
-require "../vfs"
-require "../base/phase_timer"
+require "../workspace/vfs"
+require "../runtime/phase_timer"
 
 module Opal::IDE
   enum CursorBias

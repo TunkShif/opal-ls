@@ -1,5 +1,5 @@
-require "../base/cooperative"
-require "../base/stable_hash"
+require "../runtime/cooperative"
+require "../text/stable_hash"
 require "./ty"
 
 module Opal::Types

@@ -1,5 +1,5 @@
 require "../spec_helper"
-require "../../src/opal/base/stable_hash"
+require "../../src/opal/text/stable_hash"
 
 describe Opal::StableHash do
   it "is XXH64 with seed 0 (vectors from xxhsum -H64)" do
@@ -42,7 +42,7 @@ describe Opal::StableHash do
   it "is the same in another process", tags: "slow" do
     # `require` doesn't take absolute paths: run the source itself.
     buf = IO::Memory.new
-    src = File.read(File.expand_path("../../src/opal/base/stable_hash.cr", __DIR__))
+    src = File.read(File.expand_path("../../src/opal/text/stable_hash.cr", __DIR__))
     src += %(\nprint Opal::StableHash.hash("hello"))
     Process.run(ENV["CRYSTAL"]? || "crystal", ["eval", src], output: buf, error: STDERR).success?.should be_true
     buf.to_s.should eq Opal::StableHash.hash("hello").to_s

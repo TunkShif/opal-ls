@@ -1,5 +1,5 @@
 require "./def_map"
-require "../base/stable_hash"
+require "../text/stable_hash"
 require "../macros/interpreter"
 
 module Opal::Semantics

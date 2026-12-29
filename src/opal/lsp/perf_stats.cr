@@ -1,5 +1,5 @@
 require "../types/infer"
-require "../base/phase_timer"
+require "../runtime/phase_timer"
 
 module Opal::LSP
   # Lightweight per-method latency tracker and `opal/perfStats` handler.

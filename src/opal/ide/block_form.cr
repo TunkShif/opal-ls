@@ -1,4 +1,4 @@
-require "../vfs"
+require "../workspace/vfs"
 
 module Opal::IDE
   # `{ ... }` ↔ `do ... end` for the block under the cursor: a

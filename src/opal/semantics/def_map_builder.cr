@@ -2,8 +2,8 @@ require "log"
 require "./def_map"
 require "./decl_host"
 require "./build_stats"
-require "../base/stable_hash"
-require "../base/line_index"
+require "../text/stable_hash"
+require "../text/line_index"
 require "../syntax"
 
 module Opal::Semantics

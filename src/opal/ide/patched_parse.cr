@@ -1,5 +1,5 @@
 require "../syntax"
-require "../vfs"
+require "../workspace/vfs"
 
 module Opal::IDE
   # Parses a patched copy of an open file, restricting Tree-sitter to the

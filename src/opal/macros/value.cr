@@ -1,4 +1,4 @@
-require "../base/stable_hash"
+require "../text/stable_hash"
 
 module Opal::Macros
   # Nesting limit for `macro_to_s` and `value_equals?`. A cycle or a
