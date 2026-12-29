@@ -669,8 +669,8 @@ the archived [roadmap](../archive/roadmap.md)):
 - Compiler facts from the cache can be stale when the file that caused
   them changed while the server was off (e.g. a subclass that a
   `macro finished` in another file iterates); the first check fixes them.
-- Stdlib members that do not expand directly from source (`Enum#to_i8`,
-  number operators like `Int32#+`, and def-body macros) come from the stdlib
+- Stdlib members that do not expand directly from source (for example
+  macro-generated enum members like `Errno::ENOENT` and def-body macros) come from the stdlib
   facts: none before the first check of the first session (then from the
   global pack), and none with `compiler.enabled` or `compiler.facts` off.
   Only a header without a return type keeps its body in the stdlib export,
