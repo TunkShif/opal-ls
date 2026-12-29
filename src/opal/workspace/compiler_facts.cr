@@ -16,6 +16,7 @@ module Opal::Workspace
       MissingOwner
       MissingMember
       AttachedBody
+      AddedIvar
     end
 
     record Entry,
@@ -27,26 +28,30 @@ module Opal::Workspace
       file : String,
       line : Int32,
       span_kind : String,
-      span_label : String
+      span_label : String,
+      producer : String = "",
+      builtin_macro : Bool = false,
+      target_object_id : UInt64 = 0_u64
 
     getter? detailed : Bool
     getter missing_owner_count = 0
     getter missing_member_count = 0
     getter missing_member_macro_count = 0
     getter attached_body_count = 0
+    getter added_ivar_count = 0
     getter entries = [] of Entry
 
     def initialize(@detailed : Bool = false)
     end
 
     def empty? : Bool
-      @missing_owner_count == 0 && @missing_member_count == 0 && @attached_body_count == 0
+      @missing_owner_count == 0 && @missing_member_count == 0 && @attached_body_count == 0 && @added_ivar_count == 0
     end
 
-    def record_missing_owner(f : Opal::Compiler::Exporter::MethodFact, name : String) : Nil
+    def record_missing_owner(f : Opal::Compiler::Exporter::MethodFact, name : String, producer : String = "") : Nil
       @missing_owner_count += 1
       return unless @detailed
-      @entries << Entry.new(Kind::MissingOwner, f.owner, f.class_level, name, f.header, f.file, f.line, "missing_owner", f.owner)
+      @entries << Entry.new(Kind::MissingOwner, f.owner, f.class_level, name, f.header, f.file, f.line, "missing_owner", f.owner, producer: producer)
     end
 
     def record_missing_member(
@@ -54,11 +59,12 @@ module Opal::Workspace
       name : String,
       span_kind : String,
       span_label : String,
+      producer : String = "",
     ) : Nil
       @missing_member_count += 1
       @missing_member_macro_count += 1 if span_kind != "other"
       return unless @detailed
-      @entries << Entry.new(Kind::MissingMember, f.owner, f.class_level, name, f.header, f.file, f.line, span_kind, span_label)
+      @entries << Entry.new(Kind::MissingMember, f.owner, f.class_level, name, f.header, f.file, f.line, span_kind, span_label, producer: producer)
     end
 
     def record_attached_body(
@@ -66,15 +72,29 @@ module Opal::Workspace
       name : String,
       span_kind : String,
       span_label : String,
+      *,
+      producer : String = "",
+      builtin_macro : Bool = false,
+      target_object_id : UInt64 = 0_u64,
     ) : Nil
       @attached_body_count += 1
       return unless @detailed
-      @entries << Entry.new(Kind::AttachedBody, f.owner, f.class_level, name, f.header, f.file, f.line, span_kind, span_label)
+      @entries << Entry.new(
+        Kind::AttachedBody, f.owner, f.class_level, name, f.header, f.file, f.line, span_kind, span_label,
+        producer: producer, builtin_macro: builtin_macro, target_object_id: target_object_id,
+      )
+    end
+
+    def record_added_ivar(f : Opal::Compiler::Exporter::IvarFact, file : String, producer : String = "") : Nil
+      @added_ivar_count += 1
+      return unless @detailed
+      @entries << Entry.new(Kind::AddedIvar, f.owner, false, f.name, f.type, file, 0, "ivar", f.type, producer: producer)
     end
 
     def summary : String
       other = @missing_member_count - @missing_member_macro_count
-      "missing_owner=#{@missing_owner_count} missing_member=#{@missing_member_count} (macro=#{@missing_member_macro_count}, other=#{other}) attached_body=#{@attached_body_count}"
+      base = "missing_owner=#{@missing_owner_count} missing_member=#{@missing_member_count} (macro=#{@missing_member_macro_count}, other=#{other}) attached_body=#{@attached_body_count}"
+      @added_ivar_count > 0 ? "#{base} added_ivar=#{@added_ivar_count}" : base
     end
   end
 
@@ -298,6 +318,8 @@ module Opal::Workspace
       *,
       delta : FactsDelta? = nil,
       file_tree : (FileId -> Items::ItemTree?)? = nil,
+      file_path : (FileId -> String?)? = nil,
+      producer : String = "",
     ) : Int32
       signatures = parse_headers
       files = {} of String => {FileId, LineIndex?}
@@ -310,7 +332,7 @@ module Opal::Workspace
           if d = delta
             file, index = files.fetch(f.file) { files[f.file] = {file_id.call(f.file), line_index(f.file, text)} }
             if index && (visible.nil? || visible.includes?(file))
-              d.record_missing_owner(f, parsed.name)
+              d.record_missing_owner(f, parsed.name, producer: producer)
             end
           end
           next
@@ -324,13 +346,13 @@ module Opal::Workspace
         next if visible && !visible.includes?(file)
         offset = index.offset(LineCol.new((f.line - 1).to_u32, (f.column - 1).to_u32), PositionEncoding::UTF32)
         item = method_item(parsed, f, i, index, offset)
-        if declared?(map, owner, file, item, offset, f.file, index, f, delta, span_cache, file_tree)
+        if declared?(map, owner, file, item, offset, f.file, index, f, delta, span_cache, file_tree, producer)
           next
         end
         map.add_synthetic(owner, file, item)
         if d = delta
           sk, sl = classify_span(map, file, offset, span_cache.not_nil!, file_tree)
-          d.record_missing_member(f, item.name, sk, sl)
+          d.record_missing_member(f, item.name, sk, sl, producer: producer)
         end
         added += 1
       end
@@ -361,6 +383,9 @@ module Opal::Workspace
         item = Items::Item.new(Items::ItemKind::InstanceVar, f.name, site.item.name_range, site.item.name_range,
           origin: Items::Origin::Compiler, detail: f.type)
         map.add_synthetic(owner, site.file, item)
+        if d = delta
+          d.record_added_ivar(f, file_path.try(&.call(site.file)) || "", producer: producer)
+        end
         added += 1
       end
       added
@@ -471,6 +496,7 @@ module Opal::Workspace
       delta : FactsDelta?,
       span_cache : Hash(FileId, Array(SpanTag))?,
       file_tree : (FileId -> Items::ItemTree?)?,
+      producer : String = "",
     ) : Bool
       class_level = !item.signature.try(&.receiver).nil?
       primary = Semantics::DefMap.member_key(item.name, class_level)
@@ -494,7 +520,12 @@ module Opal::Workspace
           map.attached_facts[target.object_id] = {body, item.fact_header}
           if d = delta
             sk, sl = classify_span(map, file, offset, span_cache.not_nil!, file_tree)
-            d.record_attached_body(fact, item.name, sk, sl)
+            d.record_attached_body(
+              fact, item.name, sk, sl,
+              producer: producer,
+              builtin_macro: target.builtin_macro_item?,
+              target_object_id: target.object_id,
+            )
           end
         end
       end

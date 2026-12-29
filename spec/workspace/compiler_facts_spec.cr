@@ -605,6 +605,54 @@ describe "CompilerFacts macro fallback" do
     counts_only.entries.should be_empty
   end
 
+  it "records added ivars, producer labels, and builtin_macro flags in FactsDelta" do
+    src = <<-CR
+      class Widget
+        getter count : Int32
+
+        def initialize
+          @title = make
+        end
+      end
+      CR
+    tree = Items::Lower.lower(Syntax::Parser.new.parse(src))
+    map = Semantics::DefMap.new
+    fid = FileId.new(1_u32)
+    map.add_file(fid, tree)
+
+    facts = Workspace::CompilerFacts.new(
+      [Compiler::Exporter::MethodFact.new("Widget", false, "public", "/w.cr", 2, 3, "count()", body: "@count")],
+      [Compiler::Exporter::IvarFact.new("Widget", "@title", "String")],
+    )
+    delta = Workspace::FactsDelta.new(detailed: true)
+    facts.apply(
+      map,
+      ->(_p : String) { fid },
+      ->(_p : String) { src.as(String?) },
+      Set{fid},
+      delta: delta,
+      file_tree: ->(id : FileId) { id == fid ? tree : nil },
+      file_path: ->(id : FileId) { id == fid ? "/w.cr" : nil },
+      producer: "project",
+    ).should eq 1
+
+    delta.attached_body_count.should eq 1
+    delta.added_ivar_count.should eq 1
+    delta.summary.should contain "added_ivar=1"
+
+    attached = delta.entries.find!(&.kind.attached_body?)
+    attached.producer.should eq "project"
+    attached.builtin_macro.should be_true
+    attached.target_object_id.should_not eq 0_u64
+
+    ivar = delta.entries.find!(&.kind.added_ivar?)
+    ivar.owner.should eq "Widget"
+    ivar.name.should eq "@title"
+    ivar.header.should eq "String"
+    ivar.file.should eq "/w.cr"
+    ivar.producer.should eq "project"
+  end
+
   it "skips strings and comments when finding macro block end" do
     src = <<-CR
       {% begin %}

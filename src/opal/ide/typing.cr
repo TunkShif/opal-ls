@@ -152,6 +152,14 @@ module Opal::IDE
 
     getter crystal_version : String?
 
+    # Optional audit hooks (zero allocations when nil):
+    # - `on_fact_body_used`: called when `def_node` returns a `:synthetic_body`
+    #   (`Origin::Compiler`) or `:attached_body` (`DefMap#attached_facts`) node.
+    # - `on_def_body_expansion`: called with the full `Macros::Result` whenever
+    #   `expand_def_body` runs an uncached expansion.
+    property on_fact_body_used : Proc(Semantics::Site, Symbol, Nil)? = nil
+    property on_def_body_expansion : Proc(Semantics::Site, Macros::Result, Nil)? = nil
+
     def initialize(
       @def_map : Semantics::DefMap,
       @vfs : VFS,
@@ -517,6 +525,7 @@ module Opal::IDE
         path = VFS.path_for(@vfs.uri(site.file)) || ""
         res = Macros::Expander.new(host, step_limit: DEF_BODY_STEP_LIMIT, max_output: DEF_BODY_MAX_OUTPUT)
           .expand_def_body(def_node, path)
+        @on_def_body_expansion.try(&.call(site, res))
         @def_body_expansions[key] = res.text
       ensure
         @expanding_def_bodies.delete(key)
@@ -665,7 +674,11 @@ module Opal::IDE
       # A compiler fact's range is the code that generated the def, not a
       # def; its body comes from the facts.
       if item.origin.compiler?
-        return fact_node(item, item.fact_body, item.fact_header)
+        if node = fact_node(item, item.fact_body, item.fact_header)
+          @on_fact_body_used.try(&.call(site, :synthetic_body))
+          return node
+        end
+        return nil
       end
       # Synthesized declaration-macro items have their CST in the DefMap's
       # ExpansionStore; exact-source (`{{ yield }}`) items use the real file.
@@ -677,6 +690,7 @@ module Opal::IDE
       # Either kind of macro def can still contain a def-body macro.
       if (fact = @def_map.attached_facts[item.object_id]?) && (node.nil? || unexpanded_macro_body?(node))
         if materialised = fact_node(item, fact[0], fact[1])
+          @on_fact_body_used.try(&.call(site, :attached_body))
           return materialised
         end
       end

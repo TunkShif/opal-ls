@@ -519,10 +519,11 @@ module Opal::Workspace
           unless @facts.empty? && @stdlib_facts.empty?
             delta = @facts_delta || (@on_facts_delta ? FactsDelta.new(detailed: false) : nil)
             tree_for = delta ? ->(id : FileId) { @entries[id]?.try(&.items) } : nil
+            path_for = delta && delta.detailed? ? ->(id : FileId) { VFS.path_for(@vfs.uri(id)) } : nil
             elapsed = Time.measure do
               file_id = ->(path : String) { @vfs.id_for(VFS.uri_for(path)) }
-              @fact_members = @stdlib_facts.apply(candidate, file_id, ->saved_text(String), visible, delta: delta, file_tree: tree_for) +
-                              @facts.apply(candidate, file_id, ->saved_text(String), visible, delta: delta, file_tree: tree_for)
+              @fact_members = @stdlib_facts.apply(candidate, file_id, ->saved_text(String), visible, delta: delta, file_tree: tree_for, file_path: path_for, producer: "stdlib") +
+                              @facts.apply(candidate, file_id, ->saved_text(String), visible, delta: delta, file_tree: tree_for, file_path: path_for, producer: "project")
             end
             if d = delta
               @on_facts_delta.try &.call(d)
