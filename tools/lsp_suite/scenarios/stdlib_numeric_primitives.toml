@@ -1,0 +1,43 @@
+name = "stdlib_numeric_primitives"
+fixture = "conformance_semantics/stdlib_numeric_primitives"
+entry_file = "src/app.cr"
+tags = ["portable", "conformance", "semantics"]
+
+[[steps]]
+action = "annotated"
+file = "src/app.cr"
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 40
+text = "  n."
+
+[[steps]]
+action = "completion"
+name = "Int32 completion includes primitives.cr arithmetic and conversion methods"
+file = "src/app.cr"
+line = 40
+col = 4
+expect_includes = ["+", "&+", "to_i64", "to_f64", "to_u8!", "unsafe_chr", "unsafe_div"]
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 40
+text = "  n.unsafe_div("
+
+[[steps]]
+action = "signature_help"
+name = "signatureHelp on Int32#unsafe_div shows primitives.cr overloads"
+file = "src/app.cr"
+line = 40
+col = 15
+expect_contains = ["unsafe_div", "other"]
+expect_min_sigs = 10
+
+[[steps]]
+action = "edit_line"
+file = "src/app.cr"
+line = 40
+text = "  # scratch_numeric"

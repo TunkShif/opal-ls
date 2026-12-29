@@ -1,0 +1,6 @@
+name: stdlib_numeric_primitives
+version: 0.1.0
+
+targets:
+  app:
+    main: src/app.cr

@@ -155,7 +155,10 @@ def _run_facts_native(s: SuiteSession) -> None:
     """Semantic assertions on tools/fixtures/facts with compiler facts disabled."""
     f = "src/app.cr"
     s.check_hover("hover a (Color::Red.to_i8) native", f, (14, 0), expect_type="Int8")
+    s.check_hover("hover to_i8 native", f, (14, 16), expect_type="Int8")
     s.check_hover("hover b (1 + 2) native", f, (15, 0), expect_type="Int32")
+    s.check_hover("hover + on 1 + 2 native", f, (15, 6), expect_contains=["Int32#+"])
+    s.check_definition("def + on 1 + 2 native", f, (15, 6), expect_file="primitives.cr")
     s.check_hover("hover c (enum pred) native", f, (16, 0), expect_type="Bool")
     s.check_hover("hover red? native", f, (16, 16), expect_contains=["red?"])
     s.check_completion("complete Color::Red. has red? native", f, (16, 15), expect_includes=["red?"])
