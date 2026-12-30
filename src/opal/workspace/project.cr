@@ -15,6 +15,9 @@ module Opal::Workspace
     getter target_triple : String
     getter flags : Set(String)
     getter resolver : RequireResolver
+    # Names confirmed absent by the toolchain adapter. Never contains
+    # environment values. Virtual projects default to no external inputs.
+    getter absent_stdlib_env : Set(String)
 
     # How a project's entry points were determined.
     enum EntrySource
@@ -59,6 +62,7 @@ module Opal::Workspace
       @crystal_version : String?,
       @target_triple : String,
       *,
+      @absent_stdlib_env : Set(String) = Set(String).new,
       @children : Proc(String, Array(String)) = DEFAULT_CHILDREN,
       @file_exists : Proc(String, Bool) = DEFAULT_FILE_EXISTS,
       @dir_exists : Proc(String, Bool) = DEFAULT_DIR_EXISTS,

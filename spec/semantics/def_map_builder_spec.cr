@@ -34,6 +34,7 @@ private def build_in_memory(
   crystal_version : String? = "1.22.2",
   cache : ExpansionCache? = nil,
   stdlib_paths : Set(String) = Set(String).new,
+  absent_stdlib_env : Set(String) = Set(String).new,
   max_expansions : Int32 = DefMapBuilder::MAX_EXPANSIONS,
   max_finished_hooks : Int32 = DefMapBuilder::MAX_FINISHED_HOOKS,
   max_finished_expansions : Int32? = nil,
@@ -73,6 +74,7 @@ private def build_in_memory(
 
   builder = DefMapBuilder.new(
     flags: flags,
+    absent_stdlib_env: absent_stdlib_env,
     crystal_version: crystal_version,
     cache: cache,
     file_tree: ->(id : FileId) { id_to_tree[id]? },
@@ -6234,6 +6236,27 @@ describe "generic module and class type parameters in macro hooks" do
     lines.should contain "var_t=Tuple(Int32, String)|size=2|vars=\"Int32,String\""
     lines.should contain "var2_Var2Host=Int32|B=Tuple(String, Bool)|size=2|C=Float64"
     lines.should contain "var2_Var2Empty=Int32|B=Tuple()|size=0|C=Float64"
+  end
+
+  it "isolates confirmed absent stdlib inputs across cached expansions and workspace macros" do
+    path = "/lib/engine.cr"
+    files = {path => <<-CR}
+      class Pattern; end
+      module Pattern::Modern; end
+      {% unless flag?(:legacy) || !(env("LEGACY") || "").empty? %}
+        alias Pattern::Engine = Modern
+      {% end %}
+      CR
+    cache = ExpansionCache.new
+    available = Set{"LEGACY"}
+    [true, false, true].each do |supplied|
+      inputs = supplied ? available : Set(String).new
+      map, _, _, _ = build_in_memory(files, [path], cache: cache, stdlib_paths: Set{path}, absent_stdlib_env: inputs)
+      map.stats.failed.should eq(supplied ? 0 : 1)
+      map.lookup_path("Pattern::Engine").should eq map.lookup_path("Pattern::Modern") if supplied
+    end
+    map, _, _, _ = build_in_memory(files, [path], cache: cache, absent_stdlib_env: available)
+    map.stats.failed.should eq 1
   end
 
   it "fails closed on external macro inputs (env, backticks, run, read_file, Crystal::LLVM_VERSION) without fabricating values" do

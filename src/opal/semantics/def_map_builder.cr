@@ -334,6 +334,7 @@ module Opal::Semantics
       @crystal_version : String? = nil,
       @cache : ExpansionCache? = nil,
       @stdlib_file : FileId -> Bool = ->(_f : FileId) { false },
+      absent_stdlib_env : Set(String) = Set(String).new,
       @persistent_lookup : Proc(ExpansionCache::Key, Proc(Array(HostRead), Bool), ExpansionCache::Entry?)? = nil,
       @persistent_record : Proc(ExpansionCache::Key, ExpansionCache::Entry, Nil)? = nil,
       @max_expansions : Int32 = MAX_EXPANSIONS,
@@ -352,6 +353,8 @@ module Opal::Semantics
     )
       @max_finished_expansions = max_finished_expansions ||
                                  (@max_expansions <= 0 ? 0 : Math.max(MAX_FINISHED_EXPANSIONS, @max_expansions // 5))
+      @absent_stdlib_env = absent_stdlib_env.dup
+      @stdlib_env_hash = absent_stdlib_env.empty? ? 0_u64 : StableHash.hash(absent_stdlib_env.to_a.sort.join('\0'))
       @def_map = DefMap.new(@flags, seed_intrinsics: @seed_intrinsics)
       @node_loader = ->(site : Site) { load_site_node(@def_map, site) }
     end
@@ -2632,11 +2635,12 @@ module Opal::Semantics
         cached_tree : Items::ItemTree? = nil
         decl_host : DeclHost? = nil
 
+        supplied = depth == 0 && !@absent_stdlib_env.empty? && @stdlib_file.call(real_file)
         if depth == 0 && (cache = @cache)
           cache_key = ExpansionCache::Key.new(
             macro_file: real_file,
             macro_range: im.range,
-            macro_fingerprint: 0x1000_0000_u64 + im.kind.value.to_u64,
+            macro_fingerprint: (0x1000_0000_u64 + im.kind.value.to_u64) ^ (supplied ? @stdlib_env_hash : 0_u64),
             call_file: real_file,
             call_range: real_range,
             call_text_hash: im.text_hash,
@@ -2670,6 +2674,7 @@ module Opal::Semantics
             ns,
             real_file,
             flags: @flags,
+            absent_env: supplied ? @absent_stdlib_env : nil,
             crystal_version: @crystal_version,
             node_loader: @node_loader,
             file_path: @file_path,

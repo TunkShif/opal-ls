@@ -26,6 +26,12 @@ module Opal::Macros
       nil
     end
 
+    # No host I/O. Only a declaration host with explicit input can
+    # distinguish an absent variable from an unsupported query.
+    def env_absent?(name : String) : Bool
+      false
+    end
+
     # `flag?(:x)`; nil → fail.
     def flag?(name : String) : Bool?
       nil
@@ -1911,6 +1917,11 @@ module Opal::Macros
     # top-level macro methods).
     private def eval_top_level(name : String, args : Array(Value), node : Syntax::Node, named_args = nil, block = nil) : Value
       case name
+      when "env"
+        if args.size == 1 && (key = args.first.as?(StrV)) && @host.env_absent?(key.value)
+          return NilV.new
+        end
+        fail!("unsupported top-level macro method env", node)
       when "raise"
         fail!(macro_raise_message(args), node)
       when "flag?"

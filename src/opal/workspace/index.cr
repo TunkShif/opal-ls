@@ -610,6 +610,7 @@ module Opal::Workspace
         file_text: ->(id : FileId) { current_text(id) },
         resolve_require: ->(req : String, from_path : String) { resolve_require_ids(req, from_path) },
         stdlib_file: ->(id : FileId) { stdlib_file?(id) },
+        absent_stdlib_env: @project.absent_stdlib_env,
         persistent_lookup: persistent_lookup,
         persistent_record: persistent_record,
         max_expansions: @max_expansions,

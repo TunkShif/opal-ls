@@ -1034,7 +1034,12 @@ module Opal::Semantics
       @crystal_version : String? = nil,
       @node_loader : Site -> Syntax::Node? = ->(_s : Site) { nil.as(Syntax::Node?) },
       @file_path : FileId -> String? = ->(_f : FileId) { nil.as(String?) },
+      @absent_env : Set(String)? = nil,
     )
+    end
+
+    def env_absent?(name : String) : Bool
+      !!@absent_env.try(&.includes?(name))
     end
 
     def self.container_syntax_node?(node : Syntax::Node) : Bool

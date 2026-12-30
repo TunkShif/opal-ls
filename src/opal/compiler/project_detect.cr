@@ -22,7 +22,11 @@ module Opal::Compiler
       triple = finish(version_run).try { |text| text[/Default target: (\S+)/, 1]? } || Platform.default_triple
       stdlib = path.map { |p| File.expand_path(p, root) }.find { |p| File.file?(File.join(p, "prelude.cr")) }
       Workspace::Log.info { "project #{root}: crystal #{version || "?"} target #{triple} stdlib #{stdlib || "not found"}" }
-      Workspace::Project.new(root, path, stdlib, version, triple)
+      # regex/engine.cr selects PCRE2 only when this legacy switch is
+      # absent or empty. Do not expose host values to the interpreter.
+      absent = Set(String).new
+      absent << "USE_PCRE1" unless ENV.has_key?("USE_PCRE1")
+      Workspace::Project.new(root, path, stdlib, version, triple, absent_stdlib_env: absent)
     end
 
     # Starts *cmd*; `finish` reads its output (small enough for the pipe
