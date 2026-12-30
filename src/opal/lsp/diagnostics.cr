@@ -451,24 +451,247 @@ module Opal::LSP
       VFS.path_for(vfs.canonical_uri(VFS.uri_for(path))) || path
     end
 
+    # -- single diagnostic publication aggregator ----------------------------
+
+    NATIVE_DIAG_SLICE      = 50.milliseconds
+    NATIVE_DIAG_MAX_SLICES = 40
+
     # Per real file, the URI its diagnostics were last published under. A
     # file can change names (the compiler and the client name files
     # differently, a folder alias appears): the old name is cleared, or a
     # client that keys diagnostics by URI keeps them.
     @published_uris = {} of String => String
+    # Keys for which a non-empty diagnostics list is currently published in
+    # the client (so clearing back to `[]` always publishes, while clean files
+    # that never had diagnostics do not emit redundant empty notifications).
+    @published_nonempty = Set(String).new
+    # Separate per-source diagnostic buckets keyed by canonical realpath key.
+    @compiler_diagnostics = {} of String => {String, Array(Diagnostic)}
+    @native_diagnostics = {} of String => {String, Int64?, Array(Diagnostic)}
+    # Staleness guards for debounced/cooperative native diagnostic runs.
+    @native_diag_gen = Hash(FileId, UInt64).new(0_u64)
+    @program_diag_gen = 0_u64
+    @active_native_diag_fibers = 0
 
-    private def publish_problems(file : String, problems : Array(Compiler::Problem)) : Nil
+    def native_diagnostics_busy? : Bool
+      @active_native_diag_fibers > 0
+    end
+
+    private def native_diagnostics_enabled? : Bool
+      @settings.bool("diagnostics.enabled")
+    end
+
+    private def native_diagnostic_options : IDE::DiagnosticsOptions
+      disabled = @settings.strings?("diagnostics.disabledRules").try(&.to_set) || Set(String).new
+      IDE::DiagnosticsOptions.new(enabled: native_diagnostics_enabled?, disabled_rules: disabled)
+    end
+
+    private def stop_native_diagnostics : Nil
+      @program_diag_gen += 1
+      @native_diag_gen.clear
+    end
+
+    private def diag_file_key(file_or_uri : String) : String
+      path = file_or_uri.starts_with?("file://") ? (VFS.path_for(file_or_uri) || file_or_uri) : file_or_uri
+      File.realpath(path) rescue path
+    end
+
+    # Schedules a debounced, cooperatively cancellable native diagnostic pass
+    # for open overlay *state*. When `diagnostics.debounceMs <= 0`, runs
+    # immediately for deterministic testing while still honoring staleness and
+    # cooperative guards.
+    private def schedule_native_diagnostics(state : FileState) : Nil
+      return unless @state.initialized? && native_diagnostics_enabled?
+      return if indexes.empty?
+
+      file_id = state.id
+      uri = state.uri
+      doc_rev = state.revision
+      doc_ver = state.version
+      file_gen = (@native_diag_gen[file_id] = (@native_diag_gen[file_id]? || 0_u64) + 1_u64)
+      prog_gen = @program_diag_gen
+      debounce = @settings.int("diagnostics.debounceMs").milliseconds
+
+      if debounce <= Time::Span::ZERO
+        run_native_diagnostics_for(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
+        return
+      end
+
+      @active_native_diag_fibers += 1
+      spawn(name: "opal-native-diag") do
+        begin
+          sleep debounce
+          run_native_diagnostics_for(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
+        rescue ex
+          Log.error(exception: ex) { "native diagnostics failed for #{uri}" }
+        ensure
+          @active_native_diag_fibers -= 1
+        end
+      end
+    end
+
+    private def native_diag_stale?(file_id : FileId, uri : String, doc_rev : UInt64, doc_ver : Int64?, file_gen : UInt64, prog_gen : UInt64) : Bool
+      return true unless @state.initialized? && native_diagnostics_enabled?
+      return true if @native_diag_gen[file_id]? != file_gen || @program_diag_gen != prog_gen
+      cur = vfs.file?(uri)
+      return true unless cur && cur.overlay? && cur.revision == doc_rev && cur.version == doc_ver
+      false
+    end
+
+    private def run_native_diagnostics_for(
+      file_id : FileId,
+      uri : String,
+      doc_rev : UInt64,
+      doc_ver : Int64?,
+      file_gen : UInt64,
+      prog_gen : UInt64,
+    ) : Nil
+      return if native_diag_stale?(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
+      cur = vfs.file?(uri) || return
+      options = native_diagnostic_options
+
+      result : IDE::DiagnosticsResult? = nil
+      NATIVE_DIAG_MAX_SLICES.times do
+        return if native_diag_stale?(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
+        Cooperative.arm(NATIVE_DIAG_SLICE) do
+          native_diag_stale?(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
+        end
+        begin
+          result = @session.diagnostics(cur, options: options)
+          break
+        rescue Cooperative::Abort
+          return if native_diag_stale?(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
+          Fiber.yield
+        ensure
+          Cooperative.disarm
+        end
+      end
+      res = result || return
+      # Final staleness check right before publication.
+      return if native_diag_stale?(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
+
+      client_uri = vfs.client_uri(cur.id)
+      key = diag_file_key(cur.uri)
+      diags = res.diagnostics.map { |d| native_diagnostic_json(d, cur) }
+      had_native = @native_diagnostics.has_key?(key)
+      if diags.empty?
+        @native_diagnostics.delete(key)
+        publish_aggregated(key, client_uri, clear_version: doc_ver) if had_native
+      else
+        @native_diagnostics[key] = {client_uri, doc_ver, diags}
+        publish_aggregated(key, client_uri)
+      end
+    end
+
+    private def clear_native_diagnostics_for(file_id : FileId, uri : String) : Nil
+      @native_diag_gen[file_id] = (@native_diag_gen[file_id]? || 0_u64) + 1_u64
+      key = diag_file_key(uri)
+      removed = @native_diagnostics.delete(key)
+      return unless removed
+      client_uri = vfs.client_uri(file_id)
+      publish_aggregated(key, client_uri)
+    end
+
+    # Bumps program generation and re-evaluates all open overlays (or clears
+    # all published native diagnostics when `diagnostics.enabled` is false).
+    private def reschedule_open_native_diagnostics : Nil
+      @program_diag_gen += 1
+      unless native_diagnostics_enabled?
+        keys = @native_diagnostics.keys
+        keys.each do |key|
+          entry = @native_diagnostics.delete(key) || next
+          publish_aggregated(key, entry[0])
+        end
+        return
+      end
+      return unless @state.initialized? && !indexes.empty?
+      vfs.each_open_id do |id|
+        if state = vfs.file_by_id?(id)
+          schedule_native_diagnostics(state)
+        end
+      end
+    end
+
+    private def publish_problems(file : String, problems : Array(Compiler::Problem), *, force : Bool = false) : Nil
       lines = File.file?(file) ? LineIndex.new(File.read(file)) : LineIndex.new("")
       diagnostics = problems.map { |p| diagnostic_json(p, lines) }
       uri = vfs.client_uri(VFS.uri_for(file))
-      key = File.realpath(file) rescue file
+      key = diag_file_key(file)
+      had_compiler = @compiler_diagnostics.has_key?(key)
+      if diagnostics.empty?
+        @compiler_diagnostics.delete(key)
+      else
+        @compiler_diagnostics[key] = {uri, diagnostics}
+      end
+      publish_aggregated(key, uri, force: force || !diagnostics.empty? || had_compiler)
+    rescue ex
+      Log.error(exception: ex) { "publishing diagnostics for #{file} failed" }
+    end
+
+    # Merges `"crystal"` and `"opal"` diagnostic buckets for *key* and writes
+    # a single `textDocument/publishDiagnostics` notification. Suppresses
+    # `"opal"` diagnostics on lines already covered by an authoritative
+    # `"crystal"` diagnostic.
+    private def publish_aggregated(key : String, uri : String, *, force : Bool = false, clear_version : Int64? = nil) : Nil
+      comp = @compiler_diagnostics[key]?.try(&.[1]) || [] of Diagnostic
+      nat_entry = @native_diagnostics[key]?
+      nat = nat_entry ? nat_entry[2] : [] of Diagnostic
+
+      merged = merge_diagnostics(comp, nat)
+      if merged.empty? && !force && !@published_nonempty.includes?(key)
+        return
+      end
+
       if (old = @published_uris[key]?) && old != uri
         @transport.write(JsonRpc.notification("textDocument/publishDiagnostics", PublishDiagnosticsParams.new(old, [] of Diagnostic)))
       end
       @published_uris[key] = uri
-      @transport.write(JsonRpc.notification("textDocument/publishDiagnostics", PublishDiagnosticsParams.new(uri, diagnostics)))
-    rescue ex
-      Log.error(exception: ex) { "publishing diagnostics for #{file} failed" }
+      if merged.empty?
+        @published_nonempty.delete(key)
+      else
+        @published_nonempty << key
+      end
+
+      # Attach document `version` only when publishing pure native diagnostics
+      # that match the current open overlay version (disk-based compiler
+      # diagnostics may lag unsaved edits and omit `version`).
+      version : Int64? = nil
+      if comp.empty? && (ver = nat_entry ? nat_entry[1] : clear_version)
+        if (cur = vfs.file?(vfs.canonical_uri(uri))) && cur.overlay? && cur.version == ver
+          version = ver
+        end
+      end
+
+      @transport.write(JsonRpc.notification("textDocument/publishDiagnostics", PublishDiagnosticsParams.new(uri, merged, version: version)))
+    end
+
+    private def merge_diagnostics(comp : Array(Diagnostic), nat : Array(Diagnostic)) : Array(Diagnostic)
+      return comp if nat.empty?
+      return nat if comp.empty?
+      comp_lines = comp.map(&.range.start.line).to_set
+      merged = comp.dup
+      nat.each do |d|
+        merged << d unless comp_lines.includes?(d.range.start.line)
+      end
+      merged
+    end
+
+    private def native_diagnostic_json(d : IDE::Diagnostic, state : FileState) : Diagnostic
+      related = d.related.compact_map do |r|
+        li = r.file == state.id ? state.line_index : vfs.line_index_for(r.file)
+        next unless li
+        DiagnosticRelatedInformation.new(Location.new(vfs.client_uri(r.file), range_json(li, r.range)), r.message)
+      end
+      tags = d.tags.empty? ? nil : d.tags.map(&.value)
+      Diagnostic.new(
+        range: range_json(state, d.range),
+        severity: d.severity.value,
+        source: "opal",
+        message: d.message,
+        related_information: related,
+        code: d.code,
+        tags: tags,
+      )
     end
 
     private def diagnostic_json(p : Compiler::Problem, lines : LineIndex) : Diagnostic

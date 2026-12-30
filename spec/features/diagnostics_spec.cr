@@ -1,0 +1,151 @@
+require "../support/feature_client"
+require "../support/prelude"
+require "../support/fixtures"
+
+describe "native diagnostics" do
+  it "publishes live syntax and unresolved require diagnostics on unsaved edits and clears on fix or close" do
+    with_client({
+      "src/app.cr"    => "require \"./helper\"\nputs 1\n",
+      "src/helper.cr" => "x = 1\n",
+    }, PRELUDE_FILES) do |c|
+      u = c.open("src/app.cr")
+      # Clean file never emits spurious empty publishDiagnostics notifications.
+      c.notifications("textDocument/publishDiagnostics").should be_empty
+
+      # Introduce an unresolved relative require in an unsaved buffer (v2).
+      c.notify("textDocument/didChange", {
+        textDocument:   {uri: u, version: 2},
+        contentChanges: [{text: "require \"./missing\"\nputs 1\n"}],
+      })
+      notifs = c.notifications("textDocument/publishDiagnostics")
+      notifs.size.should eq 1
+      notifs.last["version"].as_i64.should eq 2_i64
+      diags = notifs.last["diagnostics"].as_a
+      diags.size.should eq 1
+      d = diags.first
+      d["source"].should eq "opal"
+      d["code"].should eq "workspace.unresolved_require"
+      d["severity"].should eq 1
+      d["message"].should eq "can't find file './missing'"
+      # Optional LSP fields must be omitted, never serialized as null.
+      d.as_h.has_key?("tags").should be_false
+      d.as_h.values.none?(&.raw.nil?).should be_true
+
+      # Introduce a syntax error (v3).
+      c.notify("textDocument/didChange", {
+        textDocument:   {uri: u, version: 3},
+        contentChanges: [{text: "def broken(\n"}],
+      })
+      diags = c.diagnostics("src/app.cr").not_nil!
+      diags.size.should eq 1
+      diags.first["code"].should eq "syntax.error"
+      c.notifications("textDocument/publishDiagnostics").last["version"].as_i64.should eq 3_i64
+
+      # Fix the buffer (v4) -> publishes empty array with version 4.
+      c.notify("textDocument/didChange", {
+        textDocument:   {uri: u, version: 4},
+        contentChanges: [{text: "require \"./helper\"\nputs 2\n"}],
+      })
+      c.diagnostics("src/app.cr").should eq [] of JSON::Any
+      c.notifications("textDocument/publishDiagnostics").last["version"].as_i64.should eq 4_i64
+
+      # Break again (v5) and close -> clears published diagnostics.
+      c.notify("textDocument/didChange", {
+        textDocument:   {uri: u, version: 5},
+        contentChanges: [{text: "require \"./missing\"\n"}],
+      })
+      c.diagnostics("src/app.cr").not_nil!.size.should eq 1
+      c.notify("textDocument/didClose", {textDocument: {uri: u}})
+      c.diagnostics("src/app.cr").should eq [] of JSON::Any
+    end
+  end
+
+  it "respects diagnostics.enabled and diagnostics.disabledRules live via didChangeConfiguration" do
+    with_client({
+      "src/app.cr" => "require \"./missing\"\ndef broken(\n",
+    }, PRELUDE_FILES) do |c|
+      c.open("src/app.cr")
+      diags = c.diagnostics("src/app.cr").not_nil!
+      diags.map(&.["code"].as_s).sort.should eq ["syntax.error", "workspace.unresolved_require"]
+
+      # Disable one rule via configuration update.
+      c.notify("workspace/didChangeConfiguration", {
+        settings: {opal: {diagnostics: {disabledRules: ["workspace.unresolved_require"]}}},
+      })
+      diags = c.diagnostics("src/app.cr").not_nil!
+      diags.map(&.["code"].as_s).should eq ["syntax.error"]
+
+      # Disable native diagnostics entirely -> clears immediately.
+      c.notify("workspace/didChangeConfiguration", {
+        settings: {opal: {diagnostics: {enabled: false}}},
+      })
+      c.diagnostics("src/app.cr").should eq [] of JSON::Any
+
+      # Re-enable -> republishes.
+      c.notify("workspace/didChangeConfiguration", {
+        settings: {opal: {diagnostics: {enabled: true, disabledRules: [] of String}}},
+      })
+      diags = c.diagnostics("src/app.cr").not_nil!
+      diags.map(&.["code"].as_s).sort.should eq ["syntax.error", "workspace.unresolved_require"]
+    end
+  end
+
+  it "re-evaluates open buffers when a required file is created on disk" do
+    with_client({
+      "src/app.cr" => "require \"./later\"\n",
+    }, PRELUDE_FILES) do |c|
+      c.open("src/app.cr")
+      c.diagnostics("src/app.cr").not_nil!.map(&.["code"].as_s).should eq ["workspace.unresolved_require"]
+
+      later_path = File.join(c.root, "src/later.cr")
+      File.write(later_path, "module Later; end\n")
+      c.notify("workspace/didChangeWatchedFiles", {
+        changes: [{uri: VFS.uri_for(later_path), type: 1}],
+      })
+      c.diagnostics("src/app.cr").should eq [] of JSON::Any
+    end
+  end
+
+  it "cancels stale debounced diagnostic passes and never publishes superseded versions" do
+    with_client({
+      "src/app.cr" => "x = 1\n",
+    }, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 40}) do |c|
+      u = c.open("src/app.cr")
+      # Rapid burst: v2 broken -> v3 clean -> v4 broken -> v5 clean.
+      c.notify("textDocument/didChange", {textDocument: {uri: u, version: 2}, contentChanges: [{text: "def broken(\n"}]})
+      c.notify("textDocument/didChange", {textDocument: {uri: u, version: 3}, contentChanges: [{text: "x = 2\n"}]})
+      c.notify("textDocument/didChange", {textDocument: {uri: u, version: 4}, contentChanges: [{text: "require \"./nope\"\n"}]})
+      c.notify("textDocument/didChange", {textDocument: {uri: u, version: 5}, contentChanges: [{text: "x = 3\n"}]})
+      c.wait_diagnostics
+
+      # None of the superseded broken versions (v2 or v4) may ever be published.
+      c.notifications("textDocument/publishDiagnostics").should be_empty
+
+      # Now send a broken v6 and wait -> v6 is published once.
+      c.notify("textDocument/didChange", {textDocument: {uri: u, version: 6}, contentChanges: [{text: "require \"./nope\"\n"}]})
+      c.wait_diagnostics
+      notifs = c.notifications("textDocument/publishDiagnostics")
+      notifs.size.should eq 1
+      notifs.last["version"].as_i64.should eq 6_i64
+      notifs.last["diagnostics"].as_a.map(&.["code"].as_s).should eq ["workspace.unresolved_require"]
+    end
+  end
+
+  it "merges compiler and native diagnostics without duplicating lines covered by crystal", tags: "slow" do
+    with_client({
+      "shard.yml" => "name: x\ntargets:\n  x:\n    main: src/x.cr\n",
+      "src/x.cr"  => "require \"./missing\"\n",
+    }, compiler: COMPILER_ON) do |c|
+      c.wait_compiler
+      c.open("src/x.cr")
+      c.wait_compiler
+      c.wait_diagnostics
+
+      diags = c.diagnostics("src/x.cr").not_nil!
+      # Line 0 has both a crystal error and a native unresolved_require -> crystal wins, no duplicate on line 0.
+      line0 = diags.select { |d| d["range"]["start"]["line"].as_i == 0 }
+      line0.size.should eq 1
+      line0.first["source"].should eq "crystal"
+    end
+  end
+end

@@ -12,6 +12,7 @@ require "./references"
 require "./completion"
 require "./semantic_tokens"
 require "./macro_expand"
+require "./diagnostics"
 
 module Opal::IDE
   # Result of a document lifecycle mutation (`open`, `change`, `close`,
@@ -835,6 +836,15 @@ module Opal::IDE
       on_progress.try(&.call("", state.id))
       references_finder(idx, max_candidates: max_candidates, on_progress: on_progress)
         .rename_plan(ctx, offset, new_name, search)
+    end
+
+    def diagnostics(
+      state : FileState,
+      *,
+      options : DiagnosticsOptions = DiagnosticsOptions.new,
+    ) : DiagnosticsResult
+      idx = index_for_query(state.id)
+      Diagnostics.new(state, idx, options).run
     end
 
     private def type_hierarchy(

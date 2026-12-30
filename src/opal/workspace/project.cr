@@ -74,7 +74,7 @@ module Opal::Workspace
         dir_exists: @dir_exists,
       )
       @flags = Items.flags_for_triple(@target_triple)
-      @resolver = RequireResolver.new(@crystal_path)
+      @resolver = RequireResolver.new(@crystal_path, file_exists: @file_exists, dir_exists: @dir_exists)
     end
 
     # *entries* plus `<entry>/lib_c/<arch>-<os>` for the first entry that

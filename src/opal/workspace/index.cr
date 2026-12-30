@@ -638,6 +638,24 @@ module Opal::Workspace
       nil
     end
 
+    # True when `require "req"` in *from_path* resolves to an existing file
+    # or glob directory in this project (or an enclosing nested project's `lib/`).
+    def require_found?(req : String, from_path : String) : Bool
+      return true if @project.resolver.found?(req, from_path)
+      return false if req.starts_with?('.')
+      if nested = Project.find_root(from_path, file_exists: @project.file_exists)
+        if nested != @project.root
+          nested_lib = File.join(nested, "lib")
+          if @project.dir_exists.call(nested_lib)
+            r = RequireResolver.new([nested_lib], file_exists: @project.file_exists, dir_exists: @project.dir_exists)
+            r.unsaved = @project.resolver.unsaved
+            return true if r.found?(req, from_path)
+          end
+        end
+      end
+      false
+    end
+
     private def resolve_require_ids(req : String, from_path : String) : Array(FileId)
       paths = @entries[id_of(from_path)]?.try(&.resolved_requires[req]?) ||
               @project.resolver.resolve(req, from_path)

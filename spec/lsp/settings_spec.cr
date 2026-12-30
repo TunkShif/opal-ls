@@ -9,6 +9,9 @@ describe Settings do
     s = Settings.new
     s.bool("compiler.enabled").should be_true
     s.bool("compiler.facts").should be_false
+    s.bool("diagnostics.enabled").should be_true
+    s.int("diagnostics.debounceMs").should eq 150
+    s.strings?("diagnostics.disabledRules").should be_nil
     s.float("budgets.references").should eq 5.0
     s.int("budgets.maxExpansions").should eq 50_000
     s.float("budgets.macroExpansion").should eq 30.0

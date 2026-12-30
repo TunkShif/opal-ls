@@ -307,7 +307,7 @@ module Opal::LSP
 
       case method
       when "initialize"       then initialize_request(params)
-      when "shutdown"         then @state = State::ShuttingDown; stop_compiler; @warmup_generation += 1; end_all_progress; indexes.each(&.flush_cache); nil
+      when "shutdown"         then @state = State::ShuttingDown; stop_native_diagnostics; stop_compiler; @warmup_generation += 1; end_all_progress; indexes.each(&.flush_cache); nil
       when "opal/syntaxTree"  then syntax_tree(params)
       when "opal/expandMacro" then expand_macro(params)
       when "opal/clearCache"  then clear_cache(params)
@@ -474,6 +474,7 @@ module Opal::LSP
       end
       # Keep the indexes in root order (the primary one first).
       @session.sort_roots!(@roots)
+      reschedule_open_native_diagnostics
       warmup_restart(WarmupRestartTrigger::Folders) unless fresh.empty?
     end
 
@@ -637,6 +638,9 @@ module Opal::LSP
         @warned_capped_roots.clear
         indexes.each { |idx| apply_expansion_budgets(idx) }
         warmup_restart(WarmupRestartTrigger::Settings, detail: "expansion_budgets")
+        reschedule_open_native_diagnostics
+      elsif changed.any?(&.starts_with?("diagnostics."))
+        reschedule_open_native_diagnostics
       end
     end
 
@@ -729,6 +733,7 @@ module Opal::LSP
       res = @session.open(doc["uri"].as_s, doc["text"].as_s, doc["version"].as_i64)
       state = res.state.not_nil!
       compiler_opened(state.uri)
+      schedule_native_diagnostics(state)
       Log.debug { "didOpen #{state.uri} v#{state.version} (#{state.text.bytesize} bytes)" }
     end
 
@@ -751,6 +756,11 @@ module Opal::LSP
         reason: res.reason.snake_name,
         detail: res.detail,
       )
+      if res.decls_changed || !res.def_changes.nil?
+        reschedule_open_native_diagnostics
+      else
+        schedule_native_diagnostics(state)
+      end
       Log.debug do
         ranges = state.tree.changed_ranges.try(&.join(", ")) || "full"
         reason_str = res.detail ? "#{res.reason.snake_name}(#{res.detail})" : res.reason.snake_name
@@ -761,8 +771,10 @@ module Opal::LSP
     private def did_close(params : JSON::Any) : Nil
       uri = params["textDocument"]["uri"].as_s
       res = @session.close(uri)
+      clear_native_diagnostics_for(res.file_id, uri)
       if res.removed
         edited(res.file_id, true, trigger: WarmupRestartTrigger::FileRemoved, reason: "file_removed")
+        reschedule_open_native_diagnostics
       elsif res.reverted
         edited(
           res.file_id,
@@ -771,15 +783,18 @@ module Opal::LSP
           reason: res.reason.snake_name,
           detail: res.detail,
         )
+        reschedule_open_native_diagnostics if res.decls_changed || !res.def_changes.nil?
       end
     end
 
     # FileChangeType: 1 created, 2 changed, 3 deleted.
     private def did_change_watched(params : JSON::Any) : Nil
+      any_disk_change = false
       params["changes"].as_a.each do |c|
         uri = c["uri"].as_s
         deleted = c["type"]?.try(&.as_i) == 3
         res = @session.disk_changed(uri, deleted: deleted)
+        any_disk_change = true
         compiler_saved(uri) unless deleted
         next if deleted || res.state.nil?
         edited(
@@ -790,6 +805,7 @@ module Opal::LSP
           detail: res.detail,
         )
       end
+      reschedule_open_native_diagnostics if any_disk_change
     end
 
     # -- debug --------------------------------------------------------------

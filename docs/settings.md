@@ -17,6 +17,14 @@ and wrong types are logged and ignored. Settings marked *restart* are read once,
 | `compiler.debounceMs` | int | `150` | Delay before a check after a save, in milliseconds. *restart* |
 | `compiler.facts` | bool | `false` | Opt-in legacy fallback: add the facts exporter to each check for compiler-exported macro methods and ivar types, and export stdlib facts once per Crystal version and target (cached in the global layer). *restart* |
 
+## `diagnostics`
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `diagnostics.enabled` | bool | `true` | Publish live native diagnostics computed from Opal's syntax, declaration, and semantic layers without waiting for save or `crystal build`. |
+| `diagnostics.debounceMs` | int | `150` | Delay before running native diagnostics after an edit, in milliseconds. |
+| `diagnostics.disabledRules` | string array | — | Native diagnostic rule codes to suppress (for example, `["workspace.unresolved_require"]`). |
+
 ## `references`
 
 | Key | Type | Default | |

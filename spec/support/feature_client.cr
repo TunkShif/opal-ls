@@ -20,7 +20,8 @@ class FeatureClient
   # reuse a project directory (a second session over the same files).
   def initialize(files : Hash(String, String), stdlib : Hash(String, String)? = nil, compiler = {enabled: false}, workspace_caps = {} of String => String, references = {includePossible: false}, budgets = {} of String => Float64,
                  cache = {enabled: false}, root : String? = nil, warmup = {enabled: false}, crystal_version : String? = nil,
-                 text_document_caps = {} of String => String, real_stdlib = false, folders : Array(String)? = nil)
+                 text_document_caps = {} of String => String, real_stdlib = false, folders : Array(String)? = nil,
+                 diagnostics = {debounceMs: 0})
     @root = root || File.tempname("opal-feat")
     files.each do |path, text|
       full = File.join(@root, path)
@@ -56,7 +57,7 @@ class FeatureClient
     # *folders*: workspace folders (relative to the temp dir) instead of
     # `rootUri`.
     ws = folders.try &.map { |f| {uri: VFS.uri_for(File.join(@root, f)), name: f} }
-    @init_result = request("initialize", {rootUri: VFS.uri_for(@root), workspaceFolders: ws, capabilities: {general: {positionEncodings: ["utf-16"]}, workspace: workspace_caps, textDocument: text_document_caps}, initializationOptions: {compiler: compiler, references: references, budgets: budgets, cache: cache, warmup: warmup}})
+    @init_result = request("initialize", {rootUri: VFS.uri_for(@root), workspaceFolders: ws, capabilities: {general: {positionEncodings: ["utf-16"]}, workspace: workspace_caps, textDocument: text_document_caps}, initializationOptions: {compiler: compiler, diagnostics: diagnostics, references: references, budgets: budgets, cache: cache, warmup: warmup}})
     notify("initialized", {} of String => String)
   end
 
@@ -151,6 +152,16 @@ class FeatureClient
     end
   end
 
+  # Waits for debounced background native diagnostics fibers to finish.
+  def wait_diagnostics(timeout = 10.seconds) : Nil
+    deadline = Time.instant + timeout
+    sleep 10.milliseconds
+    while @server.native_diagnostics_busy?
+      raise "native diagnostics still busy" if Time.instant > deadline
+      sleep 10.milliseconds
+    end
+  end
+
   # Latest diagnostics published for *path*.
   def diagnostics(path : String) : Array(JSON::Any)?
     u = uri(path)
@@ -211,8 +222,8 @@ class FeatureClient
   end
 end
 
-def with_client(files, stdlib = nil, compiler = {enabled: false}, workspace_caps = {} of String => String, references = {includePossible: false}, budgets = {} of String => Float64, *, real_stdlib = false, &)
-  c = FeatureClient.new(files, stdlib, compiler, workspace_caps, references, budgets, real_stdlib: real_stdlib)
+def with_client(files, stdlib = nil, compiler = {enabled: false}, workspace_caps = {} of String => String, references = {includePossible: false}, budgets = {} of String => Float64, *, real_stdlib = false, diagnostics = {debounceMs: 0}, &)
+  c = FeatureClient.new(files, stdlib, compiler, workspace_caps, references, budgets, real_stdlib: real_stdlib, diagnostics: diagnostics)
   yield c
 ensure
   c.try(&.cleanup)

@@ -162,8 +162,12 @@ module Opal::LSP
 
     getter range : Range
     getter severity : Int32
+    @[JSON::Field(emit_null: false)]
+    getter code : String?
     getter source : String
     getter message : String
+    @[JSON::Field(emit_null: false)]
+    getter tags : Array(Int32)?
     @[JSON::Field(key: "relatedInformation")]
     getter related_information : Array(DiagnosticRelatedInformation)
 
@@ -173,6 +177,8 @@ module Opal::LSP
       @source : String,
       @message : String,
       @related_information : Array(DiagnosticRelatedInformation) = [] of DiagnosticRelatedInformation,
+      @code : String? = nil,
+      @tags : Array(Int32)? = nil,
     )
     end
   end
@@ -181,9 +187,11 @@ module Opal::LSP
     include JSON::Serializable
 
     getter uri : String
+    @[JSON::Field(emit_null: false)]
+    getter version : Int64?
     getter diagnostics : Array(Diagnostic)
 
-    def initialize(@uri : String, @diagnostics : Array(Diagnostic))
+    def initialize(@uri : String, @diagnostics : Array(Diagnostic), @version : Int64? = nil)
     end
   end
 

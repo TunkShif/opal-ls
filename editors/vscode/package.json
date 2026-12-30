@@ -211,6 +211,25 @@
           "default": false,
           "description": "Opt-in legacy fallback: add the facts exporter to each check for compiler-exported macro methods and ivar types. (Requires server restart.)"
         },
+        "opal.diagnostics.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Publish live native diagnostics computed from Opal's syntax, declaration, and semantic layers without waiting for save."
+        },
+        "opal.diagnostics.debounceMs": {
+          "type": "integer",
+          "default": 150,
+          "minimum": 0,
+          "description": "Delay before running native diagnostics after an edit, in milliseconds."
+        },
+        "opal.diagnostics.disabledRules": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Native diagnostic rule codes to suppress (for example, `workspace.unresolved_require`)."
+        },
         "opal.references.includePossible": {
           "type": "boolean",
           "default": false,

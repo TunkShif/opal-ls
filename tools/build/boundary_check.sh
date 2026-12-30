@@ -87,7 +87,8 @@ idx.update(state)
 typing = Opal::IDE::Typing.new(idx.def_map, vfs)
 analysis = Opal::IDE::Analysis.new(state, idx)
 tokens = Opal::IDE::SemanticTokens.new(state, Opal::IDE::Bodies.new(state), idx.def_map)
-_ = {typing, analysis, tokens}
+diags = Opal::IDE::Diagnostics.new(state, idx).run
+_ = {typing, analysis, tokens, diags}
 EOF
 
 echo "checking src/opal/core.cr..."

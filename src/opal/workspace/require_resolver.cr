@@ -19,35 +19,53 @@ module Opal::Workspace
 
     # *entries* are absolute directories; relative `CRYSTAL_PATH` entries
     # such as `lib` should be expanded against the project root first.
-    def initialize(@entries : Array(String))
+    def initialize(
+      @entries : Array(String),
+      *,
+      @file_exists : Proc(String, Bool) = ->(p : String) { File.file?(p) },
+      @dir_exists : Proc(String, Bool) = ->(p : String) { Dir.exists?(p) },
+    )
     end
 
-    # Absolute paths for `require "path"` in *from_file*. Empty when not found.
+    # Absolute paths for `require "path"` in *from_file*. Empty when not found
+    # or when a wildcard matches an empty existing directory.
     def resolve(path : String, from_file : String?) : Array(String)
+      resolve?(path, from_file) || [] of String
+    end
+
+    # True when `require "path"` in *from_file* resolves to an existing file
+    # or an existing glob directory (even if that directory currently contains
+    # zero `.cr` files, matching Crystal's `CrystalPath#find`).
+    def found?(path : String, from_file : String?) : Bool
+      !resolve?(path, from_file).nil?
+    end
+
+    # Resolved paths, or `nil` when *path* does not exist.
+    def resolve?(path : String, from_file : String?) : Array(String)?
       if path.starts_with?('.')
-        return [] of String unless from_file
-        find_relative(path, File.dirname(from_file)) || [] of String
+        return nil unless from_file
+        find_relative(path, File.dirname(from_file))
       else
         @entries.each do |dir|
           if found = find_relative(path, dir)
             return found
           end
         end
-        [] of String
+        nil
       end
     end
 
     private def find_relative(filename : String, dir : String) : Array(String)?
       if filename.ends_with?("/*") || (recursive = filename.ends_with?("/**"))
         sub = File.join(dir, filename[0..filename.rindex!('/')])
-        return nil unless Dir.exists?(sub)
+        return nil unless @dir_exists.call(sub)
         files = [] of String
-        gather(sub, files, !!recursive)
+        gather(sub, files, !!recursive) if Dir.exists?(sub)
         return files
       end
       each_expansion(filename, dir) do |candidate|
         full = File.expand_path(candidate)
-        return [full] if File.file?(full) || @unsaved.includes?(full)
+        return [full] if @file_exists.call(full) || @unsaved.includes?(full)
       end
       nil
     end
