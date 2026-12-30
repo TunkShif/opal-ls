@@ -34,6 +34,7 @@ module Opal::Types
     getter builtin_calls : Set(HIR::ExprId)
     getter return_type : TyId
     getter ctx : DefContext
+    getter completion_status : CompletionStatus
 
     def initialize(
       @table : TypeTable,
@@ -44,7 +45,12 @@ module Opal::Types
       @resolutions : Hash(HIR::ExprId, CallResolution),
       @builtin_calls : Set(HIR::ExprId),
       @return_type : TyId,
+      @completion_status : CompletionStatus = CompletionStatus::COMPLETE,
     )
+    end
+
+    def complete? : Bool
+      @completion_status.complete?
     end
 
     def type_of(id : HIR::ExprId) : TyId
@@ -135,6 +141,8 @@ module Opal::Types
     # Shared summary cache (one per Typing). Without one, unannotated
     # returns stay unknown.
     property summaries : Summaries? = nil
+    # Whether this body inference completed without budget cuts or unconverged SCCs.
+    property completion_status : CompletionStatus = CompletionStatus::COMPLETE
     # Types for unrestricted params by index in the def's signature, from
     # the call being summarised.
     property param_args = [] of TyId
@@ -430,7 +438,7 @@ module Opal::Types
     # this transient solver (CFG, worklist, caches, CST/source references,
     # and closures) can be collected once `run` completes.
     def to_result : InferResult
-      InferResult.new(@table, @ctx, @types, @binding_types, @dead_binding_types, @resolutions, @builtin_calls, return_type)
+      InferResult.new(@table, @ctx, @types, @binding_types, @dead_binding_types, @resolutions, @builtin_calls, return_type, @completion_status)
     end
 
     # The type a call gets from this def's body when it is narrower than
@@ -788,6 +796,10 @@ module Opal::Types
         alive = transfer(b, @in[b.id.value], @in_responds[b.id.value]? || EMPTY_RESPONDS)
         propagate(b, alive)
       end
+      if @pending.any?
+        @completion_status = @completion_status.merge(CompletionStatus.incomplete(IncompleteReason::DataflowBudget))
+        @summaries.try &.note_incomplete_reason(IncompleteReason::DataflowBudget)
+      end
     end
 
     private def enqueue(b : Int32) : Nil
@@ -1043,7 +1055,7 @@ module Opal::Types
       live = srcs.select { |s| @end_env.has_key?(s.block.value) } if live.empty? && !@main_pass
       ts = live.compact_map { |s| source_type(s) }
       res = @table.union(ts)
-      res == @table.no_return && ts.any? { |t| t == @table.pending } ? @table.unknown : res
+      res == @table.pending && !@summarising ? @table.unknown : res
     end
 
     private def merge_type(id : HIR::ExprId) : TyId
@@ -1346,6 +1358,7 @@ module Opal::Types
       case e.syntax
       when .array_node?
         elem = e.type_text.try { |t| parse_type(t, e) } || (elems.empty? ? @table.unknown : union_or_unknown(elems))
+        return @table.pending if e.type_text.nil? && elem == @table.pending
         @table.named!("Array", [elem])
       when .hash_node?
         if k = e.type_text
@@ -2269,6 +2282,10 @@ module Opal::Types
       elems = values
       many = values.size == 1 && targets.size > 1
       if many
+        if values[0] == @table.pending
+          targets.each { |tgt| write_target(tgt, @table.pending) }
+          return @table.pending
+        end
         t = @table[values[0]]
         elems = if t.kind.tuple?
                   t.args
@@ -2596,9 +2613,54 @@ module Opal::Types
     end
 
     private def narrow_to(current : TyId, target : TyId) : TyId
+      return @table.pending if current == @table.pending
       return target if @table.unknown?(current)
       kept = @table.members(current).select { |m| subtype?(m, target) }
-      kept.empty? ? target : @table.union(kept)
+      return @table.union(kept) unless kept.empty?
+      possible = @table.members(target).select { |tm| may_intersect?(current, tm) }
+      possible.empty? ? @table.no_return : @table.union(possible)
+    end
+
+    # Conservative check for whether a runtime value of type *a* could satisfy
+    # `is_a?(b)`. Returns false only when both sides are provably disjoint
+    # (e.g. `Int32` vs `Float32` / `Float64`, or unrelated non-module classes/structs).
+    private def may_intersect?(a : TyId, b : TyId) : Bool
+      return true if a == b || @table.unknown?(a) || @table.unknown?(b)
+      ta, tb = @table[a], @table[b]
+      return ta.args.any? { |m| may_intersect?(m, b) } if ta.kind.union?
+      return tb.args.any? { |m| may_intersect?(a, m) } if tb.kind.union?
+      return true if ta.kind.type_param? || tb.kind.type_param?
+      return false if ta.kind.no_return? || tb.kind.no_return?
+      if ta.kind.metaclass? || tb.kind.metaclass?
+        return may_intersect?(ta.args[0], tb.args[0]) if ta.kind.metaclass? && tb.kind.metaclass?
+        other = ta.kind.metaclass? ? tb : ta
+        return false unless other.kind.named?
+        oid = other.def_id.not_nil!
+        return true if map[oid].kind.module?
+        cls = map.lookup_path("::Class")
+        return cls ? map.ancestors(cls).includes?(oid) : true
+      end
+      if ta.kind.named_tuple? && tb.kind.named_tuple?
+        return false unless ta.names.size == tb.names.size
+        return ta.names.each_with_index.all? do |name, i|
+          j = tb.names.index(name)
+          j ? may_intersect?(ta.args[i], tb.args[j]) : false
+        end
+      end
+      if (ta.kind.tuple? && tb.kind.tuple?) || (ta.kind.proc? && tb.kind.proc?)
+        return false unless ta.args.size == tb.args.size
+        return ta.args.zip(tb.args).all? { |x, y| may_intersect?(x, y) }
+      end
+      aid = ta.kind.named? ? ta.def_id : Types.structural_def(map, ta)
+      bid = tb.kind.named? ? tb.def_id : Types.structural_def(map, tb)
+      return true unless aid && bid
+      ka, kb = map[aid].kind, map[bid].kind
+      return true if ka.module? || kb.module? || ka.type_def? || kb.type_def?
+      if aid == bid
+        return true if ta.args.empty? || tb.args.empty? || ta.args.size != tb.args.size
+        return ta.args.zip(tb.args).all? { |x, y| may_intersect?(x, y) }
+      end
+      map.ancestors(aid).includes?(bid) || map.ancestors(bid).includes?(aid)
     end
 
     private def exclude(current : TyId, target : TyId) : TyId
@@ -2857,6 +2919,7 @@ module Opal::Types
       end
 
       if name == "try" && recv_t && e.block
+        return @table.pending if recv_t == @table.pending
         # `x.try { |v| ... }`: v is x without Nil. The block runs for the
         # non-nil members (`Object#try`), `Nil#try` returns nil. With an
         # unknown receiver the result is still the block's value or nil.
@@ -2881,11 +2944,16 @@ module Opal::Types
 
       # `obj.@x`: the receiver's ivar.
       if name.starts_with?('@') && recv_t
+        return @table.pending if recv_t == @table.pending
         ivar_owner = @table[recv_t].def_id
         return ivar_owner && @table[recv_t].kind.named? ? lookup_ivar_type(ivar_owner, name, false) : @table.unknown
       end
 
       recv_t ||= implicit_receiver(e)
+      # A call whose receiver is still a provisional fixed-point seed (`Pending`)
+      # stays `Pending` (bottom) rather than jumping to `Unknown` (top), keeping
+      # recursive expressions like `pong(n - 1) + 1` monotone across SCC passes.
+      return @table.pending if recv_t == @table.pending
       receiver_type = recv_t || implicit_self(e)
       if name == "value" && args.empty? && (rt = @table[receiver_type]).kind.named? && map[rt.def_id.not_nil!].kind.enum?
         return enum_base(rt.def_id.not_nil!)

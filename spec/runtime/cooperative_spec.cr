@@ -107,7 +107,8 @@ describe Opal::Cooperative do
         a_cut.returns == table.pending ? Types::Summaries::Summary.new(t1, [] of Types::TyId) : Types::Summaries::Summary.new(t2, [] of Types::TyId)
       end
     end
-    res.returns.should eq t2
+    # Monotone SCC join converges pass 1 (`t1`) and pass 2 (`t2`) to `t1 | t2`.
+    res.returns.should eq table.union(t1, t2)
     summaries.size.should eq 2
   end
 

@@ -230,7 +230,11 @@ module Opal::Types
       if calls = per_body[body.range]?
         return calls
       end
-      inf = @results[{state.id, state.revision, body.range}]? || run(state, body).to_result
+      inf = @results[{state.id, state.revision, body.range}]? || begin
+        live, _, status = @summaries.open_scope { run(state, body) }
+        live.completion_status = live.completion_status.merge(status)
+        live.to_result
+      end
       calls = BodyCalls.new
       body.exprs.each do |e|
         next unless e.kind.call?
@@ -270,26 +274,32 @@ module Opal::Types
 
     # Live, uncached `Types::Infer` solver for the body containing *offset*
     # (patched copies in completion/signature help, or callers that replay
-    # `env_before`/`binding_type_at`/`resolve_call`).
+    # `env_before`/`binding_type_at`/`resolve_call`). Runs inside an explicit
+    # `@summaries.open_scope` budget scope matching `infer_body`.
     def infer_at_live(state : FileState, bodies : Bodies, offset : UInt32) : {HIR::Body, Types::Infer}?
       body = bodies.at(offset) || return nil
-      {body, run(state, body)}
+      inf, _, status = @summaries.open_scope { run(state, body) }
+      inf.completion_status = inf.completion_status.merge(status)
+      {body, inf}
     end
 
     # Cached inference of *body* (one of *state*'s `Bodies`), stored as an
     # immutable `Types::InferResult` (dropping transient solver state) and
-    # bounded by an LRU. The summaries it read are kept with it: an edit
-    # that drops one of them drops the result (`#invalidate_summaries`),
-    # even in a file this one only calls into.
+    # bounded by an LRU. Incomplete/budget-cut results are never committed to
+    # `@results` so query order cannot poison later requests. The summaries it
+    # read are kept with it: an edit that drops one of them drops the result
+    # (`#invalidate_summaries`), even in a file this one only calls into.
     def infer_body(state : FileState, body : HIR::Body) : Types::InferResult
       key = {state.id, state.revision, body.range}
       if cached = @results.delete(key)
         @results[key] = cached
         return cached
       end
-      inf, reads = @summaries.open_scope { run(state, body) }
+      inf, reads, status = @summaries.open_scope { run(state, body) }
+      merged_status = inf.completion_status.merge(status)
+      inf.completion_status = merged_status
       res = inf.to_result
-      if @max_results > 0
+      if @max_results > 0 && merged_status.complete?
         if @results.size >= @max_results
           if evicted = @results.shift?
             @result_reads.delete(evicted[0])

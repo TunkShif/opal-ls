@@ -145,7 +145,7 @@ describe "CPA inference baseline and solver observability" do
   end
 
   describe "depth-cut query-order poisoning" do
-    it "reproduces cached Unknown poisoning when querying a deep chain before a shallow entry" do
+    it "does not poison cached summaries or InferResults when a deep chain hits MAX_DEPTH" do
       defs = (0..11).map do |i|
         "def link#{i}\n  link#{i + 1}\nend"
       end.join("\n\n")
@@ -167,16 +167,44 @@ describe "CPA inference baseline and solver observability" do
         end
         CR
 
-      # Order 1: query deep_entry first (hits MAX_DEPTH = 12), then shallow_entry.
+      # Order 1: query deep_entry first (hits MAX_DEPTH = 12), then shallow_entry, then deep_entry again.
       typing_deep_first, state1, _ = cpa_setup(src)
-      deep_res = cpa_def_locals(typing_deep_first, state1, "d = link0")
-      shallow_after_deep = cpa_def_locals(typing_deep_first, state1, "s = link11")
+      bodies1 = Types::Bodies.new(state1)
+      deep_off = src.byte_index("d = link0").not_nil!.to_u32
+      shallow_off = src.byte_index("s = link11").not_nil!.to_u32
 
+      deep_body, deep_inf = typing_deep_first.infer_at(state1, bodies1, deep_off).not_nil!
+      deep_inf.complete?.should be_false
+      deep_inf.completion_status.reason.should eq Types::IncompleteReason::DepthBudget
       typing_deep_first.summaries.depth_cuts.should be > 0
-      deep_res["d"].should eq "?"
-      # Baseline Track B1 bug: link11 was committed as Unknown during link0's depth cut.
-      # Target (Track B1): shallow_after_deep["s"] == "Int32" and uncached > 0.
-      shallow_after_deep["s"].should eq "?"
+      typing_deep_first.summaries.uncached.should be > 0
+      typing_deep_first.summaries.size.should eq 0
+      typing_deep_first.memory_stats[:results_total].should eq 0
+      deep_b = deep_body.bindings.find! { |b| b.name == "d" }
+      typing_deep_first.table.to_s(deep_inf.binding_type(deep_b.id)).should eq "?"
+
+      # Repeating the same depth-0 query before any dependency commits reuses the
+      # non-authoritative incomplete memo in O(1) without re-exploring the chain,
+      # while still reporting Incomplete and leaving @cache / @results clean.
+      computed_before = typing_deep_first.summaries.computed
+      _, deep_repeat = typing_deep_first.infer_at(state1, bodies1, deep_off).not_nil!
+      deep_repeat.complete?.should be_false
+      deep_repeat.completion_status.reason.should eq Types::IncompleteReason::DepthBudget
+      typing_deep_first.summaries.computed.should eq computed_before
+      typing_deep_first.summaries.size.should eq 0
+      typing_deep_first.memory_stats[:results_total].should eq 0
+
+      # Shallow query is NOT poisoned by the earlier depth cut (depth 0 < memo depth 11)
+      # and transitively evicts link0..link10 from the incomplete memo upon commit.
+      shallow_body, shallow_inf = typing_deep_first.infer_at(state1, bodies1, shallow_off).not_nil!
+      shallow_inf.complete?.should be_true
+      shallow_b = shallow_body.bindings.find! { |b| b.name == "s" }
+      typing_deep_first.table.to_s(shallow_inf.binding_type(shallow_b.id)).should eq "Int32"
+
+      # Re-querying deep_entry succeeds cleanly because tainted results were not cached.
+      _, deep_retry = typing_deep_first.infer_at(state1, bodies1, deep_off).not_nil!
+      deep_retry.complete?.should be_true
+      typing_deep_first.table.to_s(deep_retry.binding_type(deep_b.id)).should eq "Int32"
 
       # Order 2 (fresh engine): querying shallow_entry first resolves both cleanly.
       typing_shallow_first, state2, _ = cpa_setup(src)
@@ -189,7 +217,7 @@ describe "CPA inference baseline and solver observability" do
   end
 
   describe "unconverged recursive SCC handling" do
-    it "reproduces committed false NoReturn on an 8-def ring exceeding MAX_SCC_ITERS" do
+    it "converges an 8-def ring via dirty worklist and never commits false NoReturn when capped" do
       src = <<-CR
         def ring0(n : Int32)
           ring1(n - 1) if n > 0
@@ -238,16 +266,237 @@ describe "CPA inference baseline and solver observability" do
         end
         CR
 
+      # Default budget: dirty worklist + reverse edges converges all 8 ring members to Int32.
       typing, state, _ = cpa_setup(src)
       got = cpa_def_locals(typing, state, "a = ring0")
 
       got["a"].should eq "Int32"
-      typing.summaries.scc_exits_iter_capped.should be > 0
-      # Baseline Track B1 bug: unconverged ring5/ring6 are committed as NoReturn.
-      # Target (Track B1): never NoReturn (converge to "Int32" with worklist/reverse edges,
-      # or stay "?" without committing if budget-capped).
-      got["b"].should eq "NoReturn"
-      got["c"].should eq "NoReturn"
+      got["b"].should eq "Int32"
+      got["c"].should eq "Int32"
+      typing.summaries.scc_exits_converged.should be >= 1
+      typing.summaries.scc_exits_iter_capped.should eq 0
+      typing.summaries.uncached.should eq 0
+
+      # Artificially capped SCC budget (max_scc_iters: 0): unconverged members must NEVER
+      # commit to cache or fabricate false NoReturn.
+      parser = Syntax::Parser.new
+      map = Semantics::DefMap.new(Set(String).new)
+      map.add_file(FileId.new(0_u32), Items::Lower.lower(parser.parse(PRELUDE)))
+      vfs = VFS.new
+      uri = "file:///ring_cap.cr"
+      id = vfs.id_for(uri)
+      map.add_file(id, Items::Lower.lower(parser.parse(src)))
+      cap_state = vfs.open(uri, src, 1_i64)
+      bodies = Types::Bodies.new(cap_state)
+      off = src.byte_index("a = ring0").not_nil!.to_u32
+      body = bodies.at(off).not_nil!
+
+      table = Types::TypeTable.new(map)
+      sums = Types::Summaries.new(table, max_scc_iters: 0)
+      ctx = Types::DefContext.new(Semantics::DefMap::PROGRAM, table.unknown, [] of String)
+      _, _, status = sums.open_scope do
+        inf = Types::Infer.new(body, ctx, table)
+        inf.summaries = sums
+        inf.source_loader = ->(s : Semantics::Site) { cap_state.tree.node_at(s.item.range.start, s.item.range.end) }
+        inf.with_tree(cap_state.tree).run
+        b_binding = body.bindings.find! { |x| x.name == "b" }
+        c_binding = body.bindings.find! { |x| x.name == "c" }
+        # Unconverged ring5/ring6 sanitize Pending to Unknown (never false NoReturn)
+        # and are memoized only within the active scope without committing to @cache.
+        table.to_s(inf.binding_type(b_binding.id)).should eq "?"
+        table.to_s(inf.binding_type(c_binding.id)).should eq "?"
+      end
+      status.incomplete?.should be_true
+      status.reason.should eq Types::IncompleteReason::SccIterCap
+      sums.scc_exits_iter_capped.should be > 0
+      sums.uncached.should be > 0
+      sums.size.should eq 0
+    end
+
+    it "never turns provisional Pending into NoReturn for pure recursion cycles" do
+      src = <<-CR
+        def spin(n : Int32)
+          spin(n - 1)
+        end
+
+        def entry(flag : Bool)
+          a = spin(1)
+          b = flag ? 1 : spin(1)
+          {a, b}
+        end
+        CR
+
+      typing, state, _ = cpa_setup(src)
+      got = cpa_def_locals(typing, state, "a = spin")
+      got["a"].should eq "?"
+      # Committed Pending is sanitized to Unknown so it never vanishes from a caller's union.
+      got["b"].should eq "?"
+    end
+  end
+
+  describe "structural type-nesting depth cap and live budget scope" do
+    it "caps nested container types so polymorphic recursion becomes an immediate SCC cycle" do
+      src = <<-CR
+        def wrap(x, n : Int32)
+          n <= 0 ? x : wrap([x], n - 1)
+        end
+
+        def entry
+          r = wrap(1, 5)
+          r
+        end
+        CR
+
+      typing, state, _ = cpa_setup(src)
+      bodies = Types::Bodies.new(state)
+      off = src.byte_index("r = wrap").not_nil!.to_u32
+      body, inf = typing.infer_at(state, bodies, off).not_nil!
+      b = body.bindings.find! { |x| x.name == "r" }
+      ty = inf.binding_type(b.id)
+
+      # Depth cap triggers an SCC cycle well below MAX_DEPTH with zero depth cuts.
+      typing.summaries.depth_cuts.should eq 0
+      typing.summaries.scc_exits_converged.should be >= 1
+      inf.complete?.should be_true
+      typing.table.depth_of(ty).should be <= Types::TypeTable::MAX_TYPE_DEPTH
+      # Outer container structure (Array) is preserved.
+      typing.table.to_s(ty).should contain("Array(")
+    end
+
+    it "preserves Pending vs NoReturn union laws and bounds Tuple/NamedTuple/Proc nesting" do
+      parser = Syntax::Parser.new
+      map = Semantics::DefMap.new(Set(String).new)
+      map.add_file(FileId.new(0_u32), Items::Lower.lower(parser.parse(PRELUDE)))
+      table = Types::TypeTable.new(map)
+      int32 = table.named!("Int32")
+
+      # Pending never collapses to NoReturn.
+      table.union([table.pending]).should eq table.pending
+      table.union([table.pending, table.no_return]).should eq table.pending
+      table.union(table.pending, table.no_return).should eq table.pending
+      table.union(table.no_return, table.pending).should eq table.pending
+      table.union([table.no_return]).should eq table.no_return
+      table.union([table.pending, int32]).should eq int32
+      table.union(table.pending, int32).should eq int32
+
+      # Tuple, NamedTuple, Proc depth cap preserves outer container and caps depth.
+      tup = int32
+      nt = int32
+      pr = int32
+      10.times do
+        tup = table.tuple([tup])
+        nt = table.named_tuple(["v"], [nt])
+        pr = table.proc([int32], pr)
+      end
+      table.depth_of(tup).should eq Types::TypeTable::MAX_TYPE_DEPTH
+      table.depth_of(nt).should eq Types::TypeTable::MAX_TYPE_DEPTH
+      table.depth_of(pr).should eq Types::TypeTable::MAX_TYPE_DEPTH
+      table[tup].kind.should eq Types::TyKind::Tuple
+      table[nt].kind.should eq Types::TyKind::NamedTuple
+      table[pr].kind.should eq Types::TyKind::Proc
+      table.to_s(tup).should start_with("Tuple(Tuple(")
+      table.to_s(tup).should contain("?")
+    end
+
+    it "gives infer_at_live an explicit budget scope matching infer_body" do
+      defs = (0..11).map do |i|
+        "def d#{i}\n  d#{i + 1}\nend"
+      end.join("\n\n")
+      src = <<-CR
+        #{defs}
+
+        def d12
+          1
+        end
+
+        def live_entry
+          x = d0
+          x
+        end
+        CR
+
+      typing, state, _ = cpa_setup(src)
+      bodies = Types::Bodies.new(state)
+      off = src.byte_index("x = d0").not_nil!.to_u32
+      _, live = typing.infer_at_live(state, bodies, off).not_nil!
+      live.completion_status.incomplete?.should be_true
+      live.completion_status.reason.should eq Types::IncompleteReason::DepthBudget
+      typing.summaries.size.should eq 0
+    end
+
+    it "prunes provably disjoint is_a? branches while keeping downcasts, modules, and reordered NamedTuples" do
+      src = <<-CR
+        module Marker
+        end
+
+        class Base
+        end
+
+        class Sub < Base
+        end
+
+        def dead_float(x : Int32)
+          if x.is_a?(Float32 | Float64)
+            return unknown_call_that_does_not_exist(x)
+          end
+          x
+        end
+
+        def downcast(x : Base)
+          if x.is_a?(Sub)
+            return x
+          end
+          nil
+        end
+
+        def module_check(x : Base)
+          if x.is_a?(Marker)
+            return x
+          end
+          nil
+        end
+
+        def named_tuple_check(x : NamedTuple(a: Int32, b: String))
+          if x.is_a?(NamedTuple(b: String, a: Int32))
+            return x
+          end
+          nil
+        end
+
+        def named_tuple_disjoint(x : NamedTuple(a: Int32))
+          if x.is_a?(NamedTuple(b: Int32))
+            return unknown_call_that_does_not_exist(x)
+          end
+          x
+        end
+
+        def tuple_arity_mismatch(x : Tuple(Int32, String))
+          if x.is_a?(Tuple(Int32))
+            return unknown_call_that_does_not_exist(x)
+          end
+          x
+        end
+
+        def entry(b : Base, nt : NamedTuple(a: Int32, b: String), nt2 : NamedTuple(a: Int32), tup : Tuple(Int32, String))
+          r1 = dead_float(1)
+          r2 = downcast(b)
+          r3 = module_check(b)
+          r4 = named_tuple_check(nt)
+          r5 = tuple_arity_mismatch(tup)
+          r6 = named_tuple_disjoint(nt2)
+          {r1, r2, r3, r4, r5, r6}
+        end
+        CR
+
+      typing, state, _ = cpa_setup(src)
+      got = cpa_def_locals(typing, state, "r1 = dead_float")
+      got["r1"].should eq "Int32"
+      got["r2"].should eq "Sub?"
+      got["r3"].should eq "Marker?"
+      got["r4"].should contain("a: Int32")
+      got["r4"].should contain("b: String")
+      got["r5"].should eq "Tuple(Int32, String)"
+      got["r6"].should eq "NamedTuple(a: Int32)"
     end
   end
 
@@ -471,7 +720,9 @@ describe "CPA inference baseline and solver observability" do
       inf2.summaries = sums2
       inf2.source_loader = ->(s : Semantics::Site) { state.tree.node_at(s.item.range.start, s.item.range.end) }
       inf2.with_tree(state.tree).run
-      sums2.scc_exits_size_capped.should eq 1
+      sums2.scc_exits_size_capped.should be >= 1
+      sums2.size.should eq 0
+      sums2.uncached.should be > 0
     end
   end
 end

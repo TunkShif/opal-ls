@@ -3,6 +3,45 @@ require "../text/stable_hash"
 require "./ty"
 
 module Opal::Types
+  # Reason a summary or body inference did not run to full completion.
+  enum IncompleteReason
+    DepthBudget
+    TotalBudget
+    SccIterCap
+    SccSizeCap
+    SccBudgetCap
+    DataflowBudget
+  end
+
+  # Whether a summary computation, SCC fixpoint, or body inference completed
+  # cleanly or was tainted by a budget cut / unconverged cycle. Tracked
+  # independently of `TyId` so incomplete results are never committed to
+  # reusable caches.
+  struct CompletionStatus
+    getter reason : IncompleteReason?
+
+    COMPLETE = new(nil)
+
+    def initialize(@reason : IncompleteReason? = nil)
+    end
+
+    def complete? : Bool
+      @reason.nil?
+    end
+
+    def incomplete? : Bool
+      !@reason.nil?
+    end
+
+    def self.incomplete(reason : IncompleteReason) : self
+      new(reason)
+    end
+
+    def merge(other : CompletionStatus) : CompletionStatus
+      incomplete? ? self : other
+    end
+  end
+
   # On-demand method summaries.
   #
   # The summary of a def for one call shape — (def, self type, argument
@@ -82,6 +121,19 @@ module Opal::Types
     # Maximum fixed-point sweeps and members per Tarjan SCC.
     MAX_SCC_ITERS =   4
     MAX_SCC_SIZE  = 256
+    # Bound on the non-authoritative incomplete memo table.
+    MAX_INCOMPLETE_MEMO = 4096
+
+    private struct IncompleteMemo
+      getter min_depth : Int32
+      getter remaining_total : Int32
+      getter value : Summary
+      getter status : CompletionStatus
+      getter deps : Set(AnyKey)
+
+      def initialize(@min_depth, @remaining_total, @value, @status, @deps)
+      end
+    end
 
     private class SccNode
       getter key : AnyKey
@@ -90,9 +142,13 @@ module Opal::Types
       property version : Int32
       property reads : Set(Read)
       property scc_deps : Hash(AnyKey, Int32)
+      property inc_deps : Set(AnyKey)
       getter item : Items::Item?
       getter shape_key : ShapeKey?
       property lowlink : Int32
+      property eval_depth : Int32
+      getter entry_remaining_total : Int32
+      property status : CompletionStatus
 
       def initialize(
         @key : AnyKey,
@@ -101,9 +157,13 @@ module Opal::Types
         @version : Int32,
         @reads : Set(Read),
         @scc_deps : Hash(AnyKey, Int32),
+        @inc_deps : Set(AnyKey),
         @item : Items::Item?,
         @shape_key : ShapeKey?,
         @lowlink : Int32,
+        @eval_depth : Int32,
+        @entry_remaining_total : Int32,
+        @status : CompletionStatus = CompletionStatus::COMPLETE,
       )
       end
     end
@@ -192,14 +252,26 @@ module Opal::Types
     # `Items::Item` for each cached def key, so `#invalidate_file` reads its
     # current (possibly shifted) range after `Item#move_to`.
     @items = {} of Key => Items::Item
-    # Read sets and intra-SCC dependency versions of the summaries being computed.
+    # Read sets, intra-SCC dependency versions, incomplete dependency keys,
+    # and completion statuses of the summaries currently being computed.
     @frames = [] of Set(Read)
     @scc_dep_frames = [] of Hash(AnyKey, Int32)
+    @inc_dep_frames = [] of Set(AnyKey)
+    @status_frames = [] of CompletionStatus
     @scc_members = [] of SccNode
     @working = {} of AnyKey => SccNode
-    # Read sets of the callers of `#open_scope` (one body inference), so
-    # `Typing` can drop a cached result whose inputs changed.
+    # Read sets and completion statuses of callers of `#open_scope` (one body
+    # inference), so `Typing` can drop stale results and avoid caching tainted ones.
     @scopes = [] of Set(Read)
+    @scope_statuses = [] of CompletionStatus
+    # Non-authoritative memo of incomplete/budget-cut summaries. Never exposed
+    # as `@cache` (`#size`) and never returned as `Complete` (hits always
+    # propagate `Incomplete` to the caller). Reused only when the current call
+    # has no more remaining depth/work budget than the failed attempt, and
+    # transitively evicted via `@incomplete_rev` whenever any incomplete
+    # dependency commits to `@cache` (or on any file invalidation).
+    @incomplete_memo = {} of AnyKey => IncompleteMemo
+    @incomplete_rev = {} of AnyKey => Set(AnyKey)
 
     # Current revision of a file (open buffers change without a DefMap
     # rebuild when only bodies are edited).
@@ -341,25 +413,47 @@ module Opal::Types
       # Expansions and initializers may read anything the file declares, so
       # every summary that read this file as a whole is stale too.
       seeds << {fid, WHOLE_FILE} if @dependents.has_key?({fid, WHOLE_FILE})
+      clear_incomplete_memo
       queue = Deque(Read).new
       seeds.each { |r| queue << r }
       gone.each { |k| drop_key(k, queue) }
       drain(queue)
     end
 
-    # Runs one body inference and returns what summaries it read. A caller
-    # that caches the result passes the set to `#invalidate_file`'s answer
-    # later: a result that read a dropped summary is stale.
-    def open_scope(& : -> T) : {T, Set(Read)} forall T
-      @call_computed = 0 if @scopes.empty? && @stack.empty?
+    # Runs one body inference and returns `{result, reads, completion_status}`.
+    # A caller that caches the result keeps `reads` for invalidation and skips
+    # caching when `completion_status.incomplete?`.
+    def open_scope(& : -> T) : {T, Set(Read), CompletionStatus} forall T
+      outermost = @scopes.empty? && @stack.empty?
+      @call_computed = 0 if outermost
       scope = Set(Read).new
       @scopes << scope
+      @scope_statuses << CompletionStatus::COMPLETE
+      status = CompletionStatus::COMPLETE
       begin
         result = yield
       ensure
         @scopes.pop
+        status = @scope_statuses.pop
+        if status.incomplete? && !@scope_statuses.empty?
+          @scope_statuses[-1] = @scope_statuses[-1].merge(status)
+        end
       end
-      {result, scope}
+      {result, scope, status}
+    end
+
+    # Marks the innermost active summary frame or body scope as incomplete.
+    def note_incomplete_reason(reason : IncompleteReason) : Nil
+      note_incomplete(CompletionStatus.incomplete(reason))
+    end
+
+    private def note_incomplete(status : CompletionStatus) : Nil
+      return unless status.incomplete?
+      if !@status_frames.empty?
+        @status_frames[-1] = @status_frames[-1].merge(status)
+      elsif !@scope_statuses.empty?
+        @scope_statuses[-1] = @scope_statuses[-1].merge(status)
+      end
     end
 
     # Records that the active summary or body inference looked up calls named
@@ -369,6 +463,65 @@ module Opal::Types
       reader = @frames.last? || @scopes.last?
       return unless reader
       reader << {CALL_NAME_FILE, StableHash.hash(name)}
+    end
+
+    private def note_incomplete_dep(k : AnyKey) : Nil
+      @inc_dep_frames.last?.try { |s| s << k }
+    end
+
+    private def clear_incomplete_memo : Nil
+      @incomplete_memo.clear
+      @incomplete_rev.clear
+    end
+
+    private def unlink_incomplete_memo(k : AnyKey) : Nil
+      if old = @incomplete_memo.delete(k)
+        old.deps.each do |dep|
+          if set = @incomplete_rev[dep]?
+            set.delete(k)
+            @incomplete_rev.delete(dep) if set.empty?
+          end
+        end
+      end
+    end
+
+    private def record_incomplete_memo(
+      k : AnyKey,
+      depth : Int32,
+      remaining_total : Int32,
+      val : Summary,
+      status : CompletionStatus,
+      deps : Set(AnyKey),
+    ) : Nil
+      return if @cache.has_key?(k)
+      clear_incomplete_memo if @incomplete_memo.size >= MAX_INCOMPLETE_MEMO
+      reason = status.reason
+      min_depth = reason.try(&.depth_budget?) ? depth : 0
+      if prev = @incomplete_memo[k]?
+        if prev.status.reason == reason && prev.min_depth <= min_depth && prev.remaining_total >= remaining_total
+          return
+        end
+        unlink_incomplete_memo(k)
+      end
+      deps.delete(k)
+      @incomplete_memo[k] = IncompleteMemo.new(min_depth, remaining_total, val, status, deps)
+      deps.each do |dep|
+        (@incomplete_rev[dep] ||= Set(AnyKey).new) << k
+      end
+    end
+
+    private def evict_incomplete_dependents(seed : AnyKey) : Nil
+      return if @incomplete_memo.empty? && @incomplete_rev.empty?
+      queue = Deque(AnyKey).new
+      queue << seed
+      seen = Set(AnyKey).new
+      while k = queue.shift?
+        next unless seen.add?(k)
+        unlink_incomplete_memo(k)
+        if dependents = @incomplete_rev.delete(k)
+          dependents.each { |dep| queue << dep }
+        end
+      end
     end
 
     # Cached, Tarjan-SCC fixed-point, budgeted summary computation shared by
@@ -381,7 +534,8 @@ module Opal::Types
       &block : -> Summary?
     ) : Summary
       Cooperative.checkpoint
-      @call_computed = 0 if @stack.empty? && @scopes.empty?
+      outermost_compute = @stack.empty? && @scopes.empty?
+      @call_computed = 0 if outermost_compute
       if cached = @cache[k]?
         @completed_hits += 1
         @hits += 1
@@ -402,21 +556,45 @@ module Opal::Types
         @hits += 1
         return w.value
       end
+      if memo = @incomplete_memo[k]?
+        cur_rem = @max_total - @call_computed
+        can_reuse = if memo.status.reason.try(&.depth_budget?)
+                      @depth >= memo.min_depth
+                    else
+                      cur_rem <= memo.remaining_total
+                    end
+        if can_reuse
+          note_incomplete(memo.status)
+          note_incomplete_dep(k)
+          note_read(k)
+          return memo.value
+        end
+      end
       if @depth >= @max_depth
         @depth_cuts += 1
+        @uncached += 1
+        status = CompletionStatus.incomplete(IncompleteReason::DepthBudget)
+        note_incomplete(status)
+        note_incomplete_dep(k)
         note_read(k)
         return unknown_summary
       end
       if @call_computed >= @max_total
         @total_cuts += 1
+        @uncached += 1
+        status = CompletionStatus.incomplete(IncompleteReason::TotalBudget)
+        note_incomplete(status)
+        note_incomplete_dep(k)
         note_read(k)
         return unknown_summary
       end
 
       level = @stack.size
+      entry_depth = @depth
+      entry_rem = @max_total - @call_computed
       scc_base = @scc_members.size
       pending = Summary.new(@table.pending, [] of TyId)
-      node = SccNode.new(k, block, pending, 0, Set(Read).new, {} of AnyKey => Int32, item, shape_key, level)
+      node = SccNode.new(k, block, pending, 0, Set(Read).new, ({} of AnyKey => Int32), Set(AnyKey).new, item, shape_key, level, entry_depth, entry_rem)
       @working[k] = node
       if sk = shape_key
         (@shapes[sk] ||= Set(Key).new) << k if k.is_a?(Key)
@@ -430,8 +608,11 @@ module Opal::Types
       @call_computed += 1
       frame = Set(Read).new
       dep_frame = {} of AnyKey => Int32
+      inc_frame = Set(AnyKey).new
       @frames << frame
       @scc_dep_frames << dep_frame
+      @inc_dep_frames << inc_frame
+      @status_frames << CompletionStatus::COMPLETE
       pushed_frames = true
       aborted = false
 
@@ -439,6 +620,8 @@ module Opal::Types
         result = block.call || unknown_summary
         @frames.pop
         @scc_dep_frames.pop
+        @inc_dep_frames.pop
+        frame_status = @status_frames.pop
         pushed_frames = false
 
         if result != pending
@@ -447,12 +630,23 @@ module Opal::Types
         end
         node.reads = frame
         node.scc_deps = dep_frame
+        node.inc_deps = inc_frame
+        node.status = frame_status
         my_low = @lowlink[-1]
         node.lowlink = my_low
 
         if my_low == level
           if @scc_members.size == scc_base && dep_frame.empty?
-            commit_node(node)
+            if frame_status.complete?
+              commit_node(node)
+            else
+              node.value = sanitize_pending(node.value)
+              rollback_node(node)
+              @uncached += 1
+              record_incomplete_memo(node.key, node.eval_depth, node.entry_remaining_total, node.value, frame_status, node.inc_deps)
+              note_incomplete_dep(node.key)
+              note_incomplete(frame_status)
+            end
           else
             scc = @scc_members.pop(@scc_members.size - scc_base)
             scc << node
@@ -478,6 +672,8 @@ module Opal::Types
         if pushed_frames
           @frames.pop
           @scc_dep_frames.pop
+          @inc_dep_frames.pop
+          @status_frames.pop
         end
         @depth -= 1
         @stack.pop
@@ -493,79 +689,221 @@ module Opal::Types
       node.value
     end
 
-    # Runs dirty-version fixed-point sweeps over an identified SCC at
-    # *root_level*. Returns `false` if a sweep discovers a new back-edge above
-    # *root_level* (meaning the SCC must merge into that outer ancestor's SCC).
+    # Runs a monotone dirty-worklist fixed point over an identified SCC at
+    # *root_level* using intra-SCC reverse dependency edges. Returns `false`
+    # if a re-evaluation discovers a new back-edge above *root_level* (meaning
+    # the SCC must merge into that outer ancestor's SCC).
+    #
+    # Commits members to `@cache` ONLY when every member is clean (`!node_dirty?`)
+    # and complete while still in `@working`; otherwise rolls back all members
+    # without caching and propagates `Incomplete`.
     private def solve_scc(scc : Array(SccNode), root_level : Int32, scc_base : Int32) : Bool
       scc.each { |m| m.lowlink = root_level }
-      iters = 0
-      converged = false
-      while iters < @max_scc_iters && scc.size <= @max_scc_size && @call_computed < @max_total
-        any_dirty = false
-        i = 0
-        while i < scc.size
-          break if @call_computed >= @max_total
-          m = scc[i]
-          i += 1
-          next unless node_dirty?(m)
-          any_dirty = true
+      rev_deps = {} of AnyKey => Array(SccNode)
+      worklist = Deque(SccNode).new
+      in_queue = Set(AnyKey).new
 
-          frame = Set(Read).new
-          dep_frame = {} of AnyKey => Int32
-          @frames << frame
-          @scc_dep_frames << dep_frame
-          @computed += 1
-          @call_computed += 1
-          @scc_iterations += 1
-          new_val = begin
-            m.compute_fn.call || unknown_summary
-          rescue ex : Cooperative::Abort
-            while @scc_members.size > scc_base
-              rollback_node(@scc_members.pop)
-            end
-            rollback_nodes(scc)
-            raise ex
-          ensure
-            @frames.pop
-            @scc_dep_frames.pop
-          end
+      scc.each do |m|
+        register_scc_deps(m, rev_deps)
+        if node_dirty?(m)
+          worklist << m if in_queue.add?(m.key)
+        end
+      end
 
+      evals = 0
+      max_evals = Math.min(scc.size, @max_scc_size) * @max_scc_iters
+      while scc.size <= @max_scc_size && @call_computed < @max_total && evals < max_evals && (m = worklist.shift?)
+        in_queue.delete(m.key)
+        next unless node_dirty?(m)
+
+        evals += 1
+        frame = Set(Read).new
+        dep_frame = {} of AnyKey => Int32
+        inc_frame = Set(AnyKey).new
+        @frames << frame
+        @scc_dep_frames << dep_frame
+        @inc_dep_frames << inc_frame
+        @status_frames << CompletionStatus::COMPLETE
+        @computed += 1
+        @call_computed += 1
+        @scc_iterations += 1
+        iter_status = CompletionStatus::COMPLETE
+        new_val = begin
+          m.compute_fn.call || unknown_summary
+        rescue ex : Cooperative::Abort
           while @scc_members.size > scc_base
-            absorbed = @scc_members.pop
-            absorbed.lowlink = root_level
-            scc << absorbed
+            rollback_node(@scc_members.pop)
           end
+          rollback_nodes(scc)
+          raise ex
+        ensure
+          @frames.pop
+          @scc_dep_frames.pop
+          @inc_dep_frames.pop
+          iter_status = @status_frames.pop
+        end
 
-          if new_val != m.value
-            m.value = new_val
-            m.version += 1
+        while @scc_members.size > scc_base
+          absorbed = @scc_members.pop
+          absorbed.lowlink = root_level
+          scc << absorbed
+          register_scc_deps(absorbed, rev_deps)
+          if node_dirty?(absorbed) && in_queue.add?(absorbed.key)
+            worklist << absorbed
           end
-          m.reads = frame
-          m.scc_deps = dep_frame
-          if @lowlink[-1] < root_level
-            @scc_exits_merged += 1
-            return false
+          max_evals = Math.min(scc.size, @max_scc_size) * @max_scc_iters
+        end
+
+        joined = join_summary(m.value, new_val)
+        changed = joined != m.value
+        if changed
+          m.value = joined
+          m.version += 1
+        end
+        m.reads = frame
+        m.scc_deps = dep_frame
+        m.inc_deps = inc_frame
+        m.eval_depth = Math.min(m.eval_depth, root_level)
+        m.status = iter_status
+        register_scc_deps(m, rev_deps)
+
+        if @lowlink[-1] < root_level
+          @scc_exits_merged += 1
+          return false
+        end
+
+        if changed
+          if dependents = rev_deps[m.key]?
+            dependents.each do |dep_node|
+              if node_dirty?(dep_node) && in_queue.add?(dep_node.key)
+                worklist << dep_node
+              end
+            end
           end
         end
-        unless any_dirty
-          converged = true
-          break
-        end
-        iters += 1
       end
 
-      if converged || !scc.any? { |m| node_dirty?(m) }
+      still_dirty = scc.any? { |m| node_dirty?(m) }
+      incomplete_node = scc.find(&.status.incomplete?)
+      size_capped = scc.size > @max_scc_size
+      budget_capped = @call_computed >= @max_total
+
+      if !still_dirty && incomplete_node.nil? && !size_capped
         @scc_exits_converged += 1
-      elsif @call_computed >= @max_total
-        @scc_exits_budget_capped += 1
-      elsif scc.size > @max_scc_size
-        @scc_exits_size_capped += 1
-      else
-        @scc_exits_iter_capped += 1
+        scc.each { |m| commit_node(m) }
+        return true
       end
 
-      scc.each { |m| commit_node(m) }
+      reason = if budget_capped
+                 @scc_exits_budget_capped += 1
+                 IncompleteReason::SccBudgetCap
+               elsif size_capped
+                 @scc_exits_size_capped += 1
+                 IncompleteReason::SccSizeCap
+               elsif still_dirty
+                 @scc_exits_iter_capped += 1
+                 IncompleteReason::SccIterCap
+               else
+                 @scc_exits_converged += 1
+                 incomplete_node.not_nil!.status.reason.not_nil!
+               end
+
+      status = CompletionStatus.incomplete(reason)
+      root_node = scc.last
+      scc.each do |m|
+        m.value = sanitize_pending(m.value)
+        deps = Set(AnyKey).new
+        m.inc_deps.each { |d| deps << d }
+        m.scc_deps.each_key { |d| deps << d }
+        if m.same?(root_node)
+          scc.each { |other| deps << other.key unless other.same?(m) }
+        else
+          deps << root_node.key
+        end
+        record_incomplete_memo(m.key, m.eval_depth, m.entry_remaining_total, m.value, status, deps)
+      end
+      rollback_nodes(scc)
+      @uncached += scc.size
+      note_incomplete_dep(root_node.key)
+      note_incomplete(status)
       true
+    end
+
+    private def register_scc_deps(node : SccNode, rev_deps : Hash(AnyKey, Array(SccNode))) : Nil
+      node.scc_deps.each_key do |dep_k|
+        list = (rev_deps[dep_k] ||= [] of SccNode)
+        list << node unless list.any?(&.same?(node))
+      end
+    end
+
+    private def join_summary(prev : Summary, cur : Summary) : Summary
+      return cur if prev.returns == @table.pending && prev.yields.empty? && prev.with_self.nil?
+      ret = join_ty(prev.returns, cur.returns)
+      max_y = Math.max(prev.yields.size, cur.yields.size)
+      yields = if max_y == 0
+                 prev.yields
+               else
+                 Array(TyId).new(max_y) do |i|
+                   a = prev.yields[i]?
+                   b = cur.yields[i]?
+                   if a && b
+                     join_ty(a, b)
+                   else
+                     a || b.not_nil!
+                   end
+                 end
+               end
+      ws = if (pw = prev.with_self) && (cw = cur.with_self)
+             join_ty(pw, cw)
+           else
+             pw || cur.with_self
+           end
+      Summary.new(ret, yields, ws)
+    end
+
+    private def join_ty(a : TyId, b : TyId) : TyId
+      return a if a == b
+      u = @table.union(a, b)
+      @table.member_count(u) > Infer::MAX_UNION ? @table.unknown : u
+    end
+
+    private def sanitize_pending(s : Summary) : Summary
+      ret = replace_pending(s.returns)
+      ws = s.with_self.try { |w| w == @table.pending ? nil : replace_pending(w) }
+      has_pending_yield = s.yields.any? { |y| contains_pending?(y) }
+      return s if ret == s.returns && ws == s.with_self && !has_pending_yield
+      yields = has_pending_yield ? s.yields.map { |y| replace_pending(y) } : s.yields
+      Summary.new(ret, yields, ws)
+    end
+
+    private def contains_pending?(id : TyId) : Bool
+      t = @table[id]
+      return true if t.kind.pending?
+      t.args.any? { |a| contains_pending?(a) }
+    end
+
+    private def replace_pending(id : TyId) : TyId
+      return id unless contains_pending?(id)
+      t = @table[id]
+      case t.kind
+      when .pending?
+        @table.unknown
+      when .named?
+        @table.named(t.def_id.not_nil!, t.args.map { |a| replace_pending(a) })
+      when .union?
+        @table.union(t.args.map { |a| replace_pending(a) })
+      when .tuple?
+        @table.tuple(t.args.map { |a| replace_pending(a) })
+      when .named_tuple?
+        @table.named_tuple(t.names, t.args.map { |a| replace_pending(a) })
+      when .proc?
+        mapped = t.args.map { |a| replace_pending(a) }
+        @table.proc(mapped[0...-1], mapped.last)
+      when .metaclass?
+        @table.metaclass(replace_pending(t.args[0]))
+      else
+        id
+      end
     end
 
     private def node_dirty?(node : SccNode) : Bool
@@ -585,11 +923,13 @@ module Opal::Types
 
     private def commit_node(node : SccNode) : Nil
       @working.delete(node.key)
+      node.value = sanitize_pending(node.value)
       @cache[node.key] = node.value
       if (k = node.key).is_a?(Key) && (it = node.item)
         @items[k] = it
       end
       record(node.key, node.reads)
+      evict_incomplete_dependents(node.key)
     end
 
     private def rollback_node(node : SccNode) : Nil

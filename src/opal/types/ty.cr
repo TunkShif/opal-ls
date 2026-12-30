@@ -51,8 +51,15 @@ module Opal::Types
 
   # Interns types and formats them. One table per DefMap generation.
   class TypeTable
+    # Maximum structural nesting depth for generic/container type arguments
+    # (`Named`, `Tuple`, `NamedTuple`, `Proc`, nested `Metaclass`). Deeper
+    # arguments are widened to `Unknown` while preserving outer container
+    # shapes so polymorphic recursion turns into an immediate SCC cycle.
+    MAX_TYPE_DEPTH = 6
+
     getter def_map : Semantics::DefMap
     @types = [] of Ty
+    @depths = [] of Int32
     @ids = {} of Ty => TyId
     @bare_named = {} of Semantics::TypeId => TyId
     @top_level_named = {} of String => TyId?
@@ -81,18 +88,70 @@ module Opal::Types
       @types.size
     end
 
+    def depth_of(id : TyId) : Int32
+      @depths[id.value]
+    end
+
     def intern(ty : Ty) : TyId
       @ids[ty] ||= begin
         @types << ty
+        @depths << compute_depth(ty)
         TyId.new(@types.size - 1)
       end
+    end
+
+    private def compute_depth(ty : Ty) : Int32
+      case ty.kind
+      when .union?
+        ty.args.max_of? { |a| @depths[a.value] } || 0
+      when .metaclass?
+        inner = ty.args[0]
+        base = @depths[inner.value]
+        @types[inner.value].kind.metaclass? ? base + 1 : base
+      when .named?, .tuple?, .named_tuple?, .proc?
+        return 0 if ty.args.empty?
+        1 + (ty.args.max_of? { |a| @depths[a.value] } || 0)
+      else
+        0
+      end
+    end
+
+    private def truncate_depth(id : TyId, max_depth : Int32) : TyId
+      return id if @depths[id.value] <= max_depth
+      return @unknown if max_depth <= 0
+      t = self[id]
+      case t.kind
+      when .union?
+        union(t.args.map { |a| truncate_depth(a, max_depth) })
+      when .metaclass?
+        inner = t.args[0]
+        next_max = self[inner].kind.metaclass? ? max_depth - 1 : max_depth
+        metaclass(truncate_depth(inner, next_max))
+      when .named?
+        return id if t.args.empty?
+        named(t.def_id.not_nil!, t.args.map { |a| truncate_depth(a, max_depth - 1) })
+      when .tuple?
+        tuple(t.args.map { |a| truncate_depth(a, max_depth - 1) })
+      when .named_tuple?
+        named_tuple(t.names, t.args.map { |a| truncate_depth(a, max_depth - 1) })
+      when .proc?
+        mapped = t.args.map { |a| truncate_depth(a, max_depth - 1) }
+        proc(mapped[0...-1], mapped.last)
+      else
+        id
+      end
+    end
+
+    private def cap_args(args : Array(TyId)) : Array(TyId)
+      return args if args.empty? || args.all? { |a| @depths[a.value] < MAX_TYPE_DEPTH }
+      args.map { |a| truncate_depth(a, MAX_TYPE_DEPTH - 1) }
     end
 
     def named(def_id : Semantics::TypeId, args = EMPTY_ARGS) : TyId
       if args.empty?
         return @bare_named[def_id] ||= intern(Ty.new(TyKind::Named, def_id, EMPTY_ARGS))
       end
-      intern(Ty.new(TyKind::Named, def_id, args))
+      intern(Ty.new(TyKind::Named, def_id, cap_args(args)))
     end
 
     # Looks a stdlib/top-level type up by name (`String`, `Int32`, `Nil`).
@@ -124,6 +183,9 @@ module Opal::Types
     end
 
     def metaclass(instance : TyId) : TyId
+      if self[instance].kind.metaclass? && @depths[instance.value] >= MAX_TYPE_DEPTH
+        instance = truncate_depth(instance, MAX_TYPE_DEPTH - 1)
+      end
       intern(Ty.new(TyKind::Metaclass, args: [instance]))
     end
 
@@ -159,31 +221,33 @@ module Opal::Types
     end
 
     def tuple(elems : Array(TyId)) : TyId
-      intern(Ty.new(TyKind::Tuple, args: elems))
+      intern(Ty.new(TyKind::Tuple, args: cap_args(elems)))
     end
 
     def named_tuple(names : Array(String), elems : Array(TyId)) : TyId
-      intern(Ty.new(TyKind::NamedTuple, args: elems, names: names))
+      intern(Ty.new(TyKind::NamedTuple, args: cap_args(elems), names: names))
     end
 
     def proc(params : Array(TyId), ret : TyId) : TyId
-      intern(Ty.new(TyKind::Proc, args: params + [ret]))
+      intern(Ty.new(TyKind::Proc, args: cap_args(params + [ret])))
     end
 
     # Flattened, deduplicated union without ancestor or tuple merging, sorted
     # alphabetically with `Nil` last (used when rebinding macro-level unions).
     def raw_union(members : Enumerable(TyId)) : TyId
       flat = [] of TyId
+      saw_pending = false
       members.each do |m|
         t = self[m]
         case t.kind
-        when .union?                then t.args.each { |a| flat << a unless flat.includes?(a) }
-        when .no_return?, .pending? then next
-        when .unknown?              then return @unknown
-        else                             flat << m unless flat.includes?(m)
+        when .union?     then t.args.each { |a| flat << a unless flat.includes?(a) }
+        when .no_return? then next
+        when .pending?   then saw_pending = true; next
+        when .unknown?   then return @unknown
+        else                  flat << m unless flat.includes?(m)
         end
       end
-      return @no_return if flat.empty?
+      return saw_pending ? @pending : @no_return if flat.empty?
       return flat.first if flat.size == 1
       flat.sort_by! { |id| {nil_type?(id) ? 1 : 0, to_s(id)} }
       intern(Ty.new(TyKind::Union, args: flat))
@@ -195,26 +259,31 @@ module Opal::Types
       ka = self[a].kind
       kb = self[b].kind
       return @unknown if ka.unknown? || kb.unknown?
-      return b if ka.no_return? || ka.pending?
-      return a if kb.no_return? || kb.pending?
+      return b if ka.no_return?
+      return a if kb.no_return?
+      return b if ka.pending?
+      return a if kb.pending?
       union({a, b})
     end
 
     # Flattened, deduplicated, ordered union. Unknown absorbs everything
     # (an unknown member means we cannot list the alternatives), NoReturn
-    # disappears.
+    # disappears, and Pending disappears against concrete members while
+    # staying Pending when alone or combined only with NoReturn.
     def union(members : Enumerable(TyId)) : TyId
       flat = [] of TyId
+      saw_pending = false
       members.each do |m|
         t = self[m]
         case t.kind
-        when .union?                then t.args.each { |a| flat << a unless flat.includes?(a) }
-        when .no_return?, .pending? then next
-        when .unknown?              then return @unknown
-        else                             flat << m unless flat.includes?(m)
+        when .union?     then t.args.each { |a| flat << a unless flat.includes?(a) }
+        when .no_return? then next
+        when .pending?   then saw_pending = true; next
+        when .unknown?   then return @unknown
+        else                  flat << m unless flat.includes?(m)
         end
       end
-      return @no_return if flat.empty?
+      return saw_pending ? @pending : @no_return if flat.empty?
       return flat.first if flat.size == 1
       flat.sort_by! { |id| {nil_type?(id) ? 1 : 0, id.value} }
       flat = merge_tuples(flat)
