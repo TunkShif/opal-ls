@@ -11,6 +11,7 @@ require "./navigation"
 require "./references"
 require "./completion"
 require "./semantic_tokens"
+require "./macro_expand"
 
 module Opal::IDE
   # Result of a document lifecycle mutation (`open`, `change`, `close`,
@@ -612,6 +613,11 @@ module Opal::IDE
       stdlib = idx.project.stdlib_dir
       is_std = ->(f : FileId) { !!stdlib && (VFS.path_for(@vfs.uri(f)) || "").starts_with?(stdlib.not_nil!) }
       SemanticTokens.new(state, bodies(state), idx.def_map_for(state.id), is_std).tokens(range)
+    end
+
+    def expand_macro(state : FileState, offset : UInt32) : ExpandMacroResult
+      idx = index_for_query(state.id)
+      MacroExpand.new(state, idx, bodies(state), typing(state, idx), @vfs).expand(offset)
     end
 
     def completion(

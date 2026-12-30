@@ -289,7 +289,7 @@ module Opal::Semantics
 
     @def_map : DefMap
     @text_cache = {} of FileId => String?
-    private BUILTIN_NAMES = Set{
+    BUILTIN_NAMES = Set{
       "getter", "getter?", "getter!", "setter", "property", "property?", "property!",
       "class_getter", "class_getter?", "class_getter!", "class_setter",
       "class_property", "class_property?", "class_property!",
@@ -1584,6 +1584,84 @@ module Opal::Semantics
     # into *ns*. Receiverless calls evaluate and install in *ns*.
     private def lookup_macro(call : Items::MacroCall, ns : TypeId, call_file : FileId) : {Site, TypeId, TypeId}?
       lookup_macro_in(@def_map, call, ns, call_file)
+    end
+
+    # Evaluates a declaration-level macro call on demand against an already-built
+    # *def_map* without mutating *def_map* (for `opal/expandMacro` previews of
+    # statically optimized built-ins or failed/capped macros). Returns
+    # `{macro_site, result}`, or `nil` when *call* does not resolve to a macro
+    # (or resolves to an empty built-in stub).
+    def expand_call_preview(
+      def_map : DefMap,
+      call_node : Syntax::Node,
+      call : Items::MacroCall,
+      ns : TypeId,
+      call_file : FileId,
+    ) : {Site, Macros::Result}?
+      found = lookup_macro_in(def_map, call, ns, call_file) || return nil
+      macro_site, _, eval_scope = found
+      loader = ->(site : Site) { load_site_node(def_map, site) }
+      macro_def = loader.call(macro_site) || return nil
+      return nil unless macro_def.kind.macro_def?
+      body = macro_def.field(Syntax::Field::Body)
+      return nil if call.builtin && (body.nil? || body.text.strip.empty?)
+
+      decl_host = DeclHost.new(
+        def_map,
+        eval_scope,
+        call_file,
+        flags: @flags,
+        crystal_version: @crystal_version,
+        node_loader: loader,
+        file_path: @file_path,
+      )
+      caller_host = if eval_scope != ns && call_node.text.includes?("{{")
+                      DeclHost.new(
+                        def_map,
+                        ns,
+                        call_file,
+                        flags: @flags,
+                        crystal_version: @crystal_version,
+                        node_loader: loader,
+                        file_path: @file_path,
+                      )
+                    end
+      file_str = @file_path.call(call_file) || ""
+      res = Macros::Expander.new(decl_host, step_limit: STEP_LIMIT, max_output: max_output_for_call(macro_site.file, call_file))
+        .expand(macro_def, call_node, file_str, caller_host: caller_host)
+      {macro_site, res}
+    ensure
+      @node_cache.clear
+      @synth_def_nodes.clear
+      dispose_owned_trees
+    end
+
+    # Evaluates an inline declaration macro (`{% if %}`, `{% unless %}`,
+    # `{% for %}`, `{{ }}`, `{% begin %}`) on demand against an already-built
+    # *def_map* without mutating *def_map*.
+    def expand_inline_preview(
+      def_map : DefMap,
+      inline_node : Syntax::Node,
+      ns : TypeId,
+      call_file : FileId,
+    ) : Macros::SpanResult
+      loader = ->(site : Site) { load_site_node(def_map, site) }
+      decl_host = DeclHost.new(
+        def_map,
+        ns,
+        call_file,
+        flags: @flags,
+        crystal_version: @crystal_version,
+        node_loader: loader,
+        file_path: @file_path,
+      )
+      file_str = @file_path.call(call_file) || ""
+      Macros::Expander.new(decl_host, step_limit: STEP_LIMIT, max_output: @max_output)
+        .expand_inline_with_spans(inline_node, file_str, call_file)
+    ensure
+      @node_cache.clear
+      @synth_def_nodes.clear
+      dispose_owned_trees
     end
 
     private def lookup_macro_in(def_map : DefMap, call : Items::MacroCall, ns : TypeId, call_file : FileId) : {Site, TypeId, TypeId}?

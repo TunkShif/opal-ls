@@ -573,6 +573,13 @@ module Opal::Workspace
       roots
     end
 
+    # Returns a fresh `DefMapBuilder` configured with this index's flags,
+    # crystal version, file readers, and stdlib predicate for read-only
+    # on-demand macro expansion previews.
+    def preview_builder : Semantics::DefMapBuilder
+      make_builder
+    end
+
     private def make_builder(*, on_yield : Proc(Nil)? = nil) : Semantics::DefMapBuilder
       adapter = @cache_adapter
       persistent_lookup = if adapter
