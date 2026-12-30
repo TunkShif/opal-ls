@@ -248,8 +248,24 @@ module Opal
     end
 
     # textDocument/didOpen: start tracking the editor buffer.
+    # Reuses the existing revision (and parsed tree when loaded) if *text*
+    # matches the loaded state or unchanged disk file so opening an already
+    # analyzed file does not churn revision-keyed summary/call-fact caches.
     def open(uri : String, text : String, version : Int64) : FileState
       id = id_for(uri)
+      if (prev = @files[id]?) && prev.text == text
+        return store_with_revision(id, prev.tree, version, prev.revision)
+      end
+      if !@files[id]?.try(&.overlay?) &&
+         (path = VFS.path_for(self.uri(id))) &&
+         (disk_rev = matching_disk_revision(id, path, text))
+        tree = if (cached = @disk[id]?) && cached.text == text
+                 cached.tree
+               else
+                 @parser.parse(text)
+               end
+        return store_with_revision(id, tree, version, disk_rev)
+      end
       store(id, @parser.parse(text), version)
     end
 
@@ -449,8 +465,28 @@ module Opal
       end
     end
 
+    private def matching_disk_revision(id : FileId, path : String, text : String) : UInt64?
+      info = File.info?(path) || return nil
+      return nil unless info.file? && info.size.to_i64 == text.bytesize.to_i64
+      return nil unless File.read(path) == text
+      size = info.size.to_i64
+      mtime = info.modification_time.to_unix_ns.to_i64
+      if (prev = @disk_revisions[id]?) && prev[0] == size && prev[1] == mtime
+        return prev[2]
+      end
+      rev = next_revision(id)
+      @disk_revisions[id] = {size, mtime, rev}
+      rev
+    rescue File::Error | IO::Error
+      nil
+    end
+
     private def store(id : FileId, tree : Syntax::Tree, version : Int64) : FileState
-      state = FileState.new(id, uri(id), next_revision(id), version, tree)
+      store_with_revision(id, tree, version, next_revision(id))
+    end
+
+    private def store_with_revision(id : FileId, tree : Syntax::Tree, version : Int64, revision : UInt64) : FileState
+      state = FileState.new(id, uri(id), revision, version, tree)
       @files[id] = state
       bump
       state

@@ -108,4 +108,52 @@ describe "spec program views" do
       idx.view_stats["spec"].should eq 1
     end
   end
+
+  it "avoids summary churn on unchanged didOpen, nested monorepo didOpen, and isolated spec edits (#98, #108)" do
+    mono_files = {
+      "shard.yml"                 => "name: app\ntargets:\n  app:\n    main: src/app.cr\n",
+      "src/app.cr"                => "class App\n  def greet : Int32\n    1\n  end\nend\nApp.new.greet\n",
+      "spec/spec_helper.cr"       => "require \"../src/app\"\n",
+      "spec/app_spec.cr"          => "require \"./spec_helper\"\nclass SpecOnly\nend\nApp.new.greet\n",
+      "components/sub/shard.yml"  => "name: sub\n",
+      "components/sub/src/sub.cr" => "class Sub\n  def val : Int32\n    42\n  end\nend\n",
+    }
+    with_client(mono_files, PRELUDE_FILES) do |c|
+      # Warm a typing for the project view via a query before opening `src/app.cr`.
+      c.request("textDocument/hover", {textDocument: {uri: c.uri("src/app.cr")}, position: c.pos("src/app.cr", "greet", 1)})
+      c.request("opal/perfStats", {reset: true})
+      proj_map = c.server.index.def_map
+      rebuilds = c.server.index.rebuilds
+
+      # 1. Opening an unchanged already-indexed file triggers zero selective invalidations and zero rebuilds.
+      c.open("src/app.cr")
+      stats = c.request("opal/perfStats")
+      stats["typing"]["selective_invalidations"].as_i64.should eq 0
+      stats["typing"]["discarded"].as_i64.should eq 0
+      c.server.index.rebuilds.should eq rebuilds
+      c.server.index.def_map.should be(proj_map)
+
+      # 2. Opening a nested monorepo disk file triggers zero rebuilds and keeps project typing intact.
+      c.open("components/sub/src/sub.cr")
+      stats2 = c.request("opal/perfStats")
+      stats2["typing"]["selective_invalidations"].as_i64.should eq 0
+      stats2["typing"]["discarded"].as_i64.should eq 0
+      c.server.index.rebuilds.should eq rebuilds
+      c.server.index.def_map.should be(proj_map)
+      c.server.index.last_update_reason.should eq Workspace::Index::UpdateReason::NewEntryIsolated
+
+      # 3. Editing declarations inside a spec file discards only the spec view, preserving the project DefMap/Typing.
+      spec_u = c.open("spec/app_spec.cr")
+      c.request("textDocument/hover", {textDocument: {uri: spec_u}, position: c.pos("spec/app_spec.cr", "greet", 1)})
+      c.request("opal/perfStats", {reset: true})
+      c.notify("textDocument/didChange", {
+        textDocument:   {uri: spec_u, version: 2},
+        contentChanges: [{text: "require \"./spec_helper\"\nclass SpecOnly\nend\nclass SpecExtra\nend\nApp.new.greet\n"}],
+      })
+      stats3 = c.request("opal/perfStats")
+      stats3["typing"]["discarded"].as_i64.should eq 1
+      stats3["typing"]["selective_invalidations"].as_i64.should eq 0
+      c.server.index.def_map.should be(proj_map)
+    end
+  end
 end

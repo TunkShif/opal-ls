@@ -813,7 +813,7 @@ module Opal::LSP
                 end
       prune_dead_typings if decls_changed
       @typings.each_value do |(m, t)|
-        next unless @indexes.any?(&.live_map?(m))
+        next unless @indexes.any?(&.map_contains_file?(m, state.id))
         @typing_selective_invalidations += 1
         @typing_summaries_invalidated += t.invalidate_summaries(
           state.id,
@@ -826,8 +826,15 @@ module Opal::LSP
 
     private def did_open(params : JSON::Any) : Nil
       doc = params["textDocument"]
-      state = @vfs.open(doc["uri"].as_s, doc["text"].as_s, doc["version"].as_i64)
-      apply_index_update(state)
+      uri = doc["uri"].as_s
+      was_open = @vfs.open?(uri)
+      state = @vfs.open(uri, doc["text"].as_s, doc["version"].as_i64)
+      touching = indexes_touching(state.id)
+      if !was_open && !touching.empty? && touching.all?(&.unchanged_for_open?(state))
+        touching.each(&.record_unchanged_open(state))
+      else
+        apply_index_update(state)
+      end
       compiler_opened(state.uri)
       Log.debug { "didOpen #{state.uri} v#{state.version} (#{state.text.bytesize} bytes)" }
     end

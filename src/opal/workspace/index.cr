@@ -39,6 +39,7 @@ module Opal::Workspace
       DanglingCutoff
       EarlyCutoffInPlace
       EarlyCutoffPlainDef
+      NewEntryIsolated
       RebuildNewEntry
       RebuildUnsavedChanged
       RebuildRequiresChanged
@@ -79,7 +80,9 @@ module Opal::Workspace
       fingerprint : UInt64,
       structural_fingerprint : UInt64,
       requires : Array(String),
-      resolved_requires : Hash(String, Array(String)) = {} of String => Array(String)
+      resolved_requires : Hash(String, Array(String)) = {} of String => Array(String),
+      text_hash : UInt64? = nil,
+      disk_stamp : {Int64, Int64}? = nil
 
     # Identifier-like words of each workspace file (not the stdlib or
     # shards), for narrowing reference searches: a file can only refer to
@@ -128,7 +131,9 @@ module Opal::Workspace
     # LRU of non-project views with a built DefMap; idle views past
     # `max_non_project_views` have their `def_map` dropped and rebuilt on demand.
     @non_project_lru = [] of View
-    property max_non_project_views : Int32 = 4
+    # Reverse dependency index: files → views whose `files` set includes them.
+    @view_deps = {} of FileId => Set(View)
+    property max_non_project_views : Int32 = 12
     # Session-level cache of declaration-level macro expansions across DefMap rebuilds.
     getter expansion_cache = Semantics::ExpansionCache.new
     property max_expansions : Int32 = Semantics::DefMapBuilder::MAX_EXPANSIONS
@@ -365,7 +370,7 @@ module Opal::Workspace
     private def library_view : View
       @library_view ||= begin
         v = View.new([] of FileId)
-        v.files = @entries.keys.to_set
+        set_view_files(v, @entries.keys.to_set)
         v
       end
     end
@@ -487,7 +492,7 @@ module Opal::Workspace
             unless builder.visited.subset_of?(visible)
               updated = visible.dup
               builder.visited.each { |id| updated << id }
-              view.files = updated
+              set_view_files(view, updated)
               visible = updated
             end
           elsif builder.visited != visible
@@ -495,8 +500,9 @@ module Opal::Workspace
             # exists only in a false reflection branch stays in the static
             # closure and drops out here. A require emitted by a macro is in
             # `visited` and was missing from that closure. Roots are visited.
-            view.files = builder.visited.dup
-            visible = view.files.not_nil!
+            updated = builder.visited.dup
+            set_view_files(view, updated)
+            visible = updated
           end
           @post_build_hooks.each &.call(candidate, visible)
           raise StaleBuild.new if @tree_generation != build_gen
@@ -521,15 +527,21 @@ module Opal::Workspace
     end
 
     # Drops DefMaps of idle (no open editor buffer) non-project views past
-    # `max_non_project_views`, oldest first.
+    # `max_non_project_views`, oldest first. Prefers evicting loose/nested/
+    # library views before grouped spec views.
     def evict_idle_views : Nil
       return if @max_non_project_views <= 0
       while @non_project_lru.size > @max_non_project_views
-        idx = @non_project_lru.index { |v| !view_has_open_file?(v) }
+        idx = @non_project_lru.index { |v| !spec_view_instance?(v) && !view_has_open_file?(v) } ||
+              @non_project_lru.index { |v| !view_has_open_file?(v) }
         break unless idx
         evicted = @non_project_lru.delete_at(idx)
         evicted.def_map = nil
       end
+    end
+
+    private def spec_view_instance?(view : View) : Bool
+      @spec_views.each_value.any?(&.same?(view))
     end
 
     private def view_has_open_file?(view : View) : Bool
@@ -617,11 +629,133 @@ module Opal::Workspace
 
     # Prelude closure plus the view's roots' closure.
     private def files_of(view : View) : Set(FileId)
-      view.files ||= begin
-        roots = view.roots.empty? ? project_roots : view.roots
-        @project.prelude.try { |p| roots = [id_of(p)] + roots }
-        closure(roots)
+      if existing = view.files
+        return existing
       end
+      roots = view.roots.empty? ? project_roots : view.roots
+      @project.prelude.try { |p| roots = [id_of(p)] + roots }
+      files = closure(roots)
+      set_view_files(view, files)
+      files
+    end
+
+    private def set_view_files(view : View, files : Set(FileId)) : Nil
+      if old = view.files
+        return if old.same?(files)
+        old.each do |id|
+          if set = @view_deps[id]?
+            set.delete(view)
+            @view_deps.delete(id) if set.empty?
+          end
+        end
+      end
+      view.files = files
+      files.each do |id|
+        (@view_deps[id] ||= Set(View).new) << view
+      end
+    end
+
+    private def clear_view_files(view : View) : Nil
+      if old = view.files
+        old.each do |id|
+          if set = @view_deps[id]?
+            set.delete(view)
+            @view_deps.delete(id) if set.empty?
+          end
+        end
+      end
+      view.files = nil
+    end
+
+    private def invalidate_view(view : View) : Bool
+      had_map = !view.def_map.nil?
+      view.def_map = nil
+      clear_view_files(view)
+      @non_project_lru.delete(view)
+      had_map
+    end
+
+    private def spec_path?(path : String?) : Bool
+      return false unless path
+      root = Project.find_root(path) || @project.root
+      path.starts_with?(File.join(root, "spec") + "/")
+    end
+
+    # Invalidates only views that depend on *file* (plus `@library_view` if
+    # present, affected spec groups, and any project/nested root view that
+    # newly owns *file*). Returns true if at least one view with a built
+    # `DefMap` was invalidated.
+    private def invalidate_views_for(file : FileId, old_entry : Entry?, new_entry : Entry?) : Bool
+      invalidated_live = false
+
+      if deps = @view_deps[file]?
+        deps.to_a.each do |v|
+          invalidated_live = true if invalidate_view(v)
+        end
+      end
+
+      each_view do |v|
+        if v.def_map && v.files.nil?
+          invalidated_live = true if invalidate_view(v)
+        end
+      end
+
+      if lv = @library_view
+        invalidated_live = true if invalidate_view(lv)
+        @library_view = nil
+      end
+
+      reqs_changed = old_entry.nil? || new_entry.nil? || old_entry.requires != new_entry.requires
+      old_path = old_entry.try(&.path)
+      new_path = new_entry.try(&.path)
+      if reqs_changed && (spec_path?(old_path) || spec_path?(new_path))
+        path_for_root = new_path || old_path.not_nil!
+        root = Project.find_root(path_for_root) || @project.root
+        @helper_groups.delete(root)
+        @support_views.clear
+
+        old_group = old_entry.try { |e| spec_group(e) }
+        new_group = new_entry.try { |e| spec_group(e) }
+        if !path_for_root.ends_with?("_spec.cr")
+          @spec_views.keys.each do |g|
+            next unless g[0] == root
+            if sv = @spec_views.delete(g)
+              invalidated_live = true if invalidate_view(sv)
+            end
+          end
+        else
+          {old_group, new_group}.each do |g|
+            next unless g
+            if sv = @spec_views.delete(g)
+              invalidated_live = true if invalidate_view(sv)
+            end
+          end
+        end
+      end
+
+      if old_entry.nil? && new_entry
+        sub = Project.find_root(new_entry.path)
+        if sub && sub != @project.root
+          if nv = @nested_views[sub]?
+            nested = Project.new(sub, [] of String, nil, nil, @project.target_triple)
+            if nested.program_roots.includes?(new_entry.path)
+              invalidated_live = true if invalidate_view(nv)
+            end
+          end
+        elsif new_entry.path.starts_with?(@project.root.rchop('/') + "/")
+          if project_roots.includes?(file)
+            invalidated_live = true if invalidate_view(@project_view)
+          end
+        end
+      end
+
+      if reqs_changed
+        if fv = @file_views.delete(file)
+          invalidated_live = true if invalidate_view(fv)
+        end
+      end
+
+      invalidated_live
     end
 
     private def project_roots : Array(FileId)
@@ -656,6 +790,7 @@ module Opal::Workspace
       @helper_groups.clear
       @support_views.clear
       @non_project_lru.clear
+      @view_deps.clear
       record_update_outcome(reason, file_path, nil, false) if reason
     end
 
@@ -856,23 +991,30 @@ module Opal::Workspace
         if info.size == s[0] && Index.mtime(info) == s[1]
           @seed_hits.add(1)
           token = @cache_adapter.try(&.on_seed_hit(path, s[0], s[1], s[2]))
-          return Loaded.new(path, make_entry(path, s[2]), nil, token)
+          return Loaded.new(path, make_entry(path, s[2], disk_stamp: {s[0], s[1]}), nil, token)
         end
       end
       if adapter = @cache_adapter
+        parsed_hash = nil.as(UInt64?)
         items, words, did_parse, token = adapter.load_file(
           path,
           library_path?(path),
-          ->(text : String) { parse_and_lower(parser, text) },
+          ->(text : String) {
+            parsed_hash = StableHash.hash(text)
+            parse_and_lower(parser, text)
+          },
           ->(text : String) { Index.words(text) },
         )
         @parsed.add(1) if did_parse
-        return Loaded.new(path, make_entry(path, items), words, token)
+        stamp = File.info?(path).try { |i| {i.size.to_i64, Index.mtime(i)} }
+        return Loaded.new(path, make_entry(path, items, text_hash: parsed_hash, disk_stamp: stamp), words, token)
       end
       @parsed.add(1)
+      info = File.info?(path)
+      stamp = info.try { |i| {i.size.to_i64, Index.mtime(i)} }
       text = File.read(path)
       words = library_path?(path) ? nil : Index.words(text)
-      Loaded.new(path, make_entry(path, parse_and_lower(parser, text)), words)
+      Loaded.new(path, make_entry(path, parse_and_lower(parser, text), text_hash: StableHash.hash(text), disk_stamp: stamp), words)
     rescue ex : IO::Error | File::Error
       Log.warn { "cannot read #{path}: #{ex.message}" }
       Loaded.new(path, nil, nil)
@@ -913,6 +1055,34 @@ module Opal::Workspace
       @cache_adapter.try(&.flush_expansions)
     end
 
+    # True when *state* is already indexed with identical content and no
+    # unsaved-buffer membership change, so an initial `didOpen` needs neither
+    # re-lowering nor summary invalidation.
+    def unchanged_for_open?(state : FileState) : Bool
+      entry = @entries[state.id]? || return false
+      return false if @project.resolver.unsaved.includes?(entry.path)
+      path = VFS.path_for(state.uri)
+      return false unless path && path == entry.path && File.file?(path)
+      h = StableHash.hash(state.text)
+      if eh = entry.text_hash
+        return eh == h
+      end
+      stamp = entry.disk_stamp || return false
+      info = File.info?(path) || return false
+      return false unless info.file? && info.size.to_i64 == stamp[0] && Index.mtime(info) == stamp[1]
+      return false unless info.size.to_i64 == state.text.bytesize.to_i64
+      return false unless File.read(path) == state.text
+      @entries[state.id] = entry.copy_with(text_hash: h)
+      true
+    rescue File::Error | IO::Error
+      false
+    end
+
+    def record_unchanged_open(state : FileState) : Nil
+      path = VFS.path_for(state.uri) || state.uri
+      record_update_outcome(UpdateReason::Unchanged, path, nil, state.tree.has_error?)
+    end
+
     # Re-lowers an open/changed file from its current VFS state. Returns true
     # when declarations changed (DefMap invalidated).
     def update(state : FileState) : Bool
@@ -931,8 +1101,9 @@ module Opal::Workspace
       unsaved_changed = sync_unsaved(state)
       path = VFS.path_for(state.uri) || state.uri
       @words[state.id] = Index.words(state.text) unless library_path?(path)
+      text_hash = StableHash.hash(state.text)
       items = Items::Lower.lower(state.tree)
-      entry = make_entry(path, items)
+      entry = make_entry(path, items, text_hash: text_hash)
       old = @entries[state.id]?
       has_error = state.tree.has_error?
       fp_changed = old.nil? || old.fingerprint != entry.fingerprint
@@ -964,14 +1135,24 @@ module Opal::Workspace
             reason = ec_reason
             detail = ec_detail
           end
+          @entries[state.id] = entry
+          invalidate_views_for(state.id, old, entry)
+          load_missing(entry.requires)
         elsif old.nil?
+          @entries[state.id] = entry
+          load_missing(entry.requires)
+          invalidated_live = invalidate_views_for(state.id, nil, entry)
+          if !unsaved_changed && !invalidated_live
+            record_update_outcome(UpdateReason::NewEntryIsolated, path, nil, has_error)
+            return {false, nil}
+          end
           reason = UpdateReason::RebuildNewEntry
         else
           reason = UpdateReason::RebuildUnsavedChanged
+          @entries[state.id] = entry
+          invalidate_views_for(state.id, old, entry)
+          load_missing(entry.requires)
         end
-        @entries[state.id] = entry
-        invalidate_maps
-        load_missing(entry.requires)
       else
         # Same declarations, possibly moved by a body edit: the DefMap's
         # sites share the old items, so move those (no rebuild).
@@ -982,12 +1163,12 @@ module Opal::Workspace
           Semantics::DefMapBuilder.shift_expansions(m, state.id, old.items, items)
         end
         old.items.move_to(items)
-        @entries[state.id] = Entry.new(path, old.items, old.fingerprint, old.structural_fingerprint, entry.requires, entry.resolved_requires)
+        @entries[state.id] = Entry.new(path, old.items, old.fingerprint, old.structural_fingerprint, entry.requires, entry.resolved_requires, text_hash: text_hash)
         # The fingerprint covers the require strings, not what they
         # resolve to: new targets (an appeared file, an opened buffer)
         # still invalidate the maps.
         if entry.requires != old.requires
-          invalidate_maps
+          invalidate_views_for(state.id, old, entry)
           load_missing(entry.requires)
           changed = true
           reason = UpdateReason::RebuildRequiresChanged
@@ -1043,7 +1224,7 @@ module Opal::Workspace
           Semantics::DefMapBuilder.apply_def_map_plan(plan, def_changes)
           remap_reflected_def_bodies_with_pairs(plan.def_map, state.id, plan.statement_pairs)
         end
-        @entries[state.id] = Entry.new(path, old.items, new_entry.fingerprint, new_entry.structural_fingerprint, new_entry.requires, new_entry.resolved_requires)
+        @entries[state.id] = Entry.new(path, old.items, new_entry.fingerprint, new_entry.structural_fingerprint, new_entry.requires, new_entry.resolved_requires, text_hash: new_entry.text_hash)
         return {true, UpdateReason::EarlyCutoffPlainDef, nil}
       end
 
@@ -1057,7 +1238,7 @@ module Opal::Workspace
       live_maps.each { |map| remap_reflected_def_bodies(map, state.id, old.items, new_items) }
       old.items.move_to(new_items)
       live_maps.each(&.positions_changed)
-      @entries[state.id] = Entry.new(path, old.items, new_entry.fingerprint, new_entry.structural_fingerprint, new_entry.requires, new_entry.resolved_requires)
+      @entries[state.id] = Entry.new(path, old.items, new_entry.fingerprint, new_entry.structural_fingerprint, new_entry.requires, new_entry.resolved_requires, text_hash: new_entry.text_hash)
       {true, UpdateReason::EarlyCutoffInPlace, nil}
     end
 
@@ -1193,7 +1374,7 @@ module Opal::Workspace
           reqs.concat(targets)
         end
         next if reqs == e.requires && resolved == e.resolved_requires
-        @entries[id] = Entry.new(e.path, e.items, e.fingerprint, e.structural_fingerprint, reqs, resolved)
+        @entries[id] = Entry.new(e.path, e.items, e.fingerprint, e.structural_fingerprint, reqs, resolved, text_hash: e.text_hash, disk_stamp: e.disk_stamp)
         changed.concat(reqs)
         found = true
       end
@@ -1335,6 +1516,17 @@ module Opal::Workspace
       false
     end
 
+    # True when *map* is the live DefMap of a view whose file closure includes *file*.
+    def map_contains_file?(map : Semantics::DefMap, file : FileId) : Bool
+      each_view do |v|
+        if v.def_map.try(&.same?(map))
+          files = v.files
+          return files.nil? || files.includes?(file)
+        end
+      end
+      false
+    end
+
     # True when a live DefMap reflected a `def` in *file* and that def's
     # source text (at the range it moved to) no longer matches.
     private def reflected_def_bodies_changed?(file : FileId, text : String, old_items : Items::ItemTree, new_items : Items::ItemTree) : Bool
@@ -1435,7 +1627,13 @@ module Opal::Workspace
       index_files(missing, 1, keep_open: false) { } unless missing.empty?
     end
 
-    private def make_entry(path : String, items : Items::ItemTree) : Entry
+    private def make_entry(
+      path : String,
+      items : Items::ItemTree,
+      *,
+      text_hash : UInt64? = nil,
+      disk_stamp : {Int64, Int64}? = nil,
+    ) : Entry
       reqs = [] of String
       resolved = {} of String => Array(String)
       items.requires.each do |r|
@@ -1444,7 +1642,7 @@ module Opal::Workspace
         resolved[r.path] = targets
         reqs.concat(targets)
       end
-      Entry.new(path, items, items.fingerprint, items.structural_fingerprint, reqs, resolved)
+      Entry.new(path, items, items.fingerprint, items.structural_fingerprint, reqs, resolved, text_hash: text_hash, disk_stamp: disk_stamp)
     end
 
     private def default_workers : Int32

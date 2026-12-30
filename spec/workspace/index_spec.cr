@@ -100,7 +100,10 @@ describe Index do
   end
 
   it "does not rebuild the DefMap for body-only edits" do
-    with_project({"src/a.cr" => "class A\n  def foo\n    1\n  end\nend\n"}) do |root|
+    with_project({
+      "shard.yml" => "name: demo\n",
+      "src/a.cr"  => "class A\n  def foo\n    1\n  end\nend\n",
+    }) do |root|
       vfs = VFS.new
       idx = Index.new(project(root), vfs)
       idx.load(workers: 1)
@@ -115,7 +118,7 @@ describe Index do
       idx.def_map
       idx.rebuilds.should eq rebuilds
 
-      decl_edit = vfs.change(uri, 3, [{LineCol.new(1, 9), LineCol.new(1, 9), "(y)"}], PositionEncoding::UTF16)
+      decl_edit = vfs.change(uri, 3, [{LineCol.new(0, 6), LineCol.new(0, 7), "B"}], PositionEncoding::UTF16)
       idx.update(decl_edit).should be_true
       idx.def_map
       idx.rebuilds.should eq rebuilds + 1
@@ -851,6 +854,134 @@ describe "DefIds and the word index" do
       idx.last_update_reason.should eq Index::UpdateReason::EarlyCutoffInPlace
       idx.rebuilds.should eq rebuilds
       idx.def_map_for(spec_id).should be spec_map
+    end
+  end
+
+  it "invalidates only affected views via reverse dependencies (#108, #98)" do
+    with_project({
+      "shard.yml"           => "name: iso\ntargets:\n  iso:\n    main: src/app.cr\n",
+      "src/app.cr"          => "class App\nend\n",
+      "spec/spec_helper.cr" => "require \"../src/app\"\n",
+      "spec/app_spec.cr"    => "require \"./spec_helper\"\nclass SpecOne\nend\n",
+      "scripts/tool.cr"     => "class ToolOnly\nend\n",
+    }) do |root|
+      vfs = VFS.new
+      idx = Index.new(project(root), vfs).tap(&.load(workers: 1))
+
+      app_uri = VFS.uri_for(File.join(root, "src/app.cr"))
+      spec_uri = VFS.uri_for(File.join(root, "spec/app_spec.cr"))
+      tool_uri = VFS.uri_for(File.join(root, "scripts/tool.cr"))
+      spec_id = vfs.id_for(spec_uri)
+      tool_id = vfs.id_for(tool_uri)
+
+      proj_map = idx.def_map
+      spec_map = idx.def_map_for(spec_id)
+      tool_map = idx.def_map_for(tool_id)
+
+      # Declaration edit in `spec/app_spec.cr` invalidates ONLY the spec view.
+      vfs.open(spec_uri, File.read(File.join(root, "spec/app_spec.cr")), 1)
+      idx.update(vfs.change(spec_uri, 2, [{nil, nil, "require \"./spec_helper\"\nclass SpecOne; end\nclass SpecTwo; end\n"}], PositionEncoding::UTF16)).should be_true
+      idx.live_map?(spec_map).should be_false
+      idx.live_map?(proj_map).should be_true
+      idx.live_map?(tool_map).should be_true
+      spec_map2 = idx.def_map_for(spec_id)
+      spec_map2.lookup_path("SpecTwo").should_not be_nil
+
+      # Declaration edit in `src/app.cr` invalidates project + spec views, keeping `tool.cr` live.
+      vfs.open(app_uri, File.read(File.join(root, "src/app.cr")), 1)
+      idx.update(vfs.change(app_uri, 2, [{nil, nil, "class App; end\nclass AppTwo; end\n"}], PositionEncoding::UTF16)).should be_true
+      idx.live_map?(proj_map).should be_false
+      idx.live_map?(spec_map2).should be_false
+      idx.live_map?(tool_map).should be_true
+      idx.def_map.lookup_path("AppTwo").should_not be_nil
+      idx.def_map_for(tool_id).should be(tool_map)
+    end
+  end
+
+  it "isolates newly opened nested monorepo disk files without rebuilding the project view (#98)" do
+    with_project({
+      "shard.yml"                 => "name: mono\ntargets:\n  mono:\n    main: src/mono.cr\n",
+      "src/mono.cr"               => "class Mono; end\n",
+      "components/sub/shard.yml"  => "name: sub\n",
+      "components/sub/src/sub.cr" => "class Sub; end\n",
+      "spec/spec_helper.cr"       => "require \"../src/mono\"\n",
+      "spec/one_spec.cr"          => "require \"./spec_helper\"\nclass One; end\n",
+    }) do |root|
+      vfs = VFS.new
+      idx = Index.new(project(root), vfs).tap(&.load(workers: 1))
+      proj_map = idx.def_map
+      spec_one_id = vfs.id_for(VFS.uri_for(File.join(root, "spec/one_spec.cr")))
+      spec_map = idx.def_map_for(spec_one_id)
+      rebuilds = idx.rebuilds
+
+      # Nested component file was not indexed at root load; opening it from disk is isolated.
+      sub_path = File.join(root, "components/sub/src/sub.cr")
+      sub_uri = VFS.uri_for(sub_path)
+      idx.entry_for_path?(sub_path).should be_nil
+      sub_state = vfs.open(sub_uri, File.read(sub_path), 1)
+      idx.update(sub_state).should be_false
+      idx.last_update_reason.should eq Index::UpdateReason::NewEntryIsolated
+      idx.live_map?(proj_map).should be_true
+      idx.live_map?(spec_map).should be_true
+      idx.rebuilds.should eq rebuilds
+
+      # A newly created disk spec joining an already-built spec group invalidates only that spec view.
+      new_spec_path = File.join(root, "spec/two_spec.cr")
+      File.write(new_spec_path, "require \"./spec_helper\"\nclass Two; end\n")
+      new_spec_state = vfs.open(VFS.uri_for(new_spec_path), File.read(new_spec_path), 1)
+      idx.update(new_spec_state).should be_true
+      idx.last_update_reason.should eq Index::UpdateReason::RebuildNewEntry
+      idx.live_map?(spec_map).should be_false
+      idx.live_map?(proj_map).should be_true
+      idx.def_map_for(spec_one_id).lookup_path("Two").should_not be_nil
+    end
+  end
+
+  it "detects unchanged files on initial didOpen and evicts non-spec views before spec views (#98)" do
+    with_project({
+      "shard.yml"           => "name: open_demo\ntargets:\n  open_demo:\n    main: src/app.cr\n",
+      "src/app.cr"          => "class App; end\n",
+      "spec/spec_helper.cr" => "require \"../src/app\"\n",
+      "spec/app_spec.cr"    => "require \"./spec_helper\"\nclass SpecA; end\n",
+      "tool1.cr"            => "class T1; end\n",
+      "tool2.cr"            => "class T2; end\n",
+    }) do |root|
+      vfs = VFS.new
+      adapter = MemoryCacheAdapter.new
+      idx = Index.new(project(root), vfs)
+      idx.cache_adapter = adapter
+      idx.load(workers: 1)
+
+      app_path = File.join(root, "src/app.cr")
+      app_uri = VFS.uri_for(app_path)
+      same_state = vfs.open(app_uri, File.read(app_path), 1)
+      idx.unchanged_for_open?(same_state).should be_true
+
+      # Cache-hit index also recognizes unchanged disk text on initial open.
+      vfs2 = VFS.new
+      idx2 = Index.new(project(root), vfs2)
+      idx2.cache_adapter = adapter
+      idx2.load(workers: 1)
+      idx2.parsed.should eq 0
+      same_state2 = vfs2.open(app_uri, File.read(app_path), 1)
+      idx2.unchanged_for_open?(same_state2).should be_true
+
+      # Modified buffer text is not unchanged.
+      vfs2.close(app_uri, reload: false)
+      dirty_state = vfs2.open(app_uri, "class AppChanged; end\n", 2)
+      idx2.unchanged_for_open?(dirty_state).should be_false
+
+      # Eviction prefers loose file views over grouped spec views even when spec is older.
+      idx.max_non_project_views = 2
+      spec_id = vfs.id_for(VFS.uri_for(File.join(root, "spec/app_spec.cr")))
+      t1_id = vfs.id_for(VFS.uri_for(File.join(root, "tool1.cr")))
+      t2_id = vfs.id_for(VFS.uri_for(File.join(root, "tool2.cr")))
+      spec_map = idx.def_map_for(spec_id)
+      t1_map = idx.def_map_for(t1_id)
+      t2_map = idx.def_map_for(t2_id)
+      idx.live_map?(spec_map).should be_true
+      idx.live_map?(t1_map).should be_false
+      idx.live_map?(t2_map).should be_true
     end
   end
 end

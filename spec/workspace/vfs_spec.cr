@@ -162,4 +162,42 @@ describe VFS do
       vfs.load(u2).not_nil!.revision.should be > s2.revision
     end
   end
+
+  it "reuses revision and tree when opening unchanged disk files" do
+    with_tmp do |dir|
+      p1 = File.join(dir, "a.cr")
+      p2 = File.join(dir, "b.cr")
+      File.write(p1, "class A; end\n")
+      File.write(p2, "class B; end\n")
+      u1, u2 = VFS.uri_for(p1), VFS.uri_for(p2)
+
+      vfs = VFS.new(max_disk: 1)
+      loaded = vfs.load(u1).not_nil!
+      opened = vfs.open(u1, "class A; end\n", 1)
+      opened.revision.should eq loaded.revision
+      opened.tree.should be(loaded.tree)
+      opened.overlay?.should be_true
+
+      # Opening a file evicted from @disk still reuses its stable disk revision.
+      loaded2 = vfs.load(u2).not_nil!
+      vfs.close(u1, reload: false)
+      vfs.load(u1) # evicts u2 from @disk
+      vfs.file?(u2).should be_nil
+      opened2 = vfs.open(u2, "class B; end\n", 1)
+      opened2.revision.should eq loaded2.revision
+
+      # Opening a fresh disk file seeds @disk_revisions so close/reopen keeps its revision.
+      p3 = File.join(dir, "c.cr")
+      File.write(p3, "class C; end\n")
+      u3 = VFS.uri_for(p3)
+      opened3 = vfs.open(u3, "class C; end\n", 1)
+      vfs.close(u3, reload: false)
+      vfs.current_revision_of(opened3.id).should eq opened3.revision
+      vfs.open(u3, "class C; end\n", 2).revision.should eq opened3.revision
+
+      # Opening with text differing from disk bumps revision.
+      vfs.close(u3, reload: false)
+      vfs.open(u3, "class C2; end\n", 3).revision.should be > opened3.revision
+    end
+  end
 end
