@@ -33,7 +33,7 @@ Dependencies point downward (a layer only uses the ones above it in this table):
 | types | `types/ty.cr`, `type_expr.cr`, `infer.cr`, `call_resolver.cr`, `summaries.cr`, `constructors.cr`, `bodies.cr`, `macro_host.cr`, `engine.cr` | interned `Ty`, restriction parser, capture-free `Subst`, dataflow `Infer`, overload resolution, per-call-shape return summaries, `Bodies` / `BodyCache`, `MacroHost` / `MacroTypeRef`, and core solver driver `Types::Engine` (aliased as `IDE::Typing`) |
 | ide | `ide/session.cr`, `ide/syntax_features.cr`, `ide/*.cr` | protocol-free `Opal::IDE::Session` (multi-root/single-root lifecycle, `VFS`/`BodyCache`/`Typing` ownership, unified byte-offset/TextRange query chains), DefMap-free `SyntaxFeatures`, analysis, locals, completion, type info, range-pruned tokens, signature help, navigation, references/rename |
 | cache (native) | `cache.cr`, `cache/pack.cr`, `store.cr`, `local.cr`, `facts.cr`, `index_adapter.cr` | binary packs (`SCHEMA = 8`: string table, checksum, atomic write); global stdlib/shard item packs, stdlib facts pack, `PackKind::Expansions` sibling packs, project-local packs, and `Cache::IndexAdapter` attaching `Index#store` / `#local` |
-| compiler (native) | `compiler.cr`, `compiler/job.cr`, `output.cr`, `toolchain.cr`, `project_detect.cr`, `checker.cr`, `exporter.cr`, `stdlib_export.cr`, `workspace/compiler_facts.cr` | `crystal` subprocesses (`ProjectDetect.detect`, check/format/expand), residual `CompilerFacts` attached via `Index#on_def_map_built` |
+| compiler (native) | `compiler.cr`, `compiler/job.cr`, `output.cr`, `toolchain.cr`, `project_detect.cr`, `checker.cr`, `exporter.cr`, `stdlib_export.cr`, `workspace/compiler_facts.cr` | `crystal` subprocesses (`ProjectDetect.detect`, check/format), residual `CompilerFacts` attached via `Index#on_def_map_built` |
 | lsp (native) | `lsp.cr`, `lsp/transport.cr`, `json_rpc.cr`, `server.cr`, `features.cr`, `settings.cr`, `diagnostics.cr`, `formatting.cr`, `expand.cr`, `code_actions.cr`, `job.cr`, `warmup.cr`, `memory_stats.cr`, `perf_stats.cr` | thin JSON-RPC / LSP protocol shell over `Opal::IDE::Session` (transport, UTF-8/16/32 encoding, `Job` fibers/cancellation, progress, settings, warmup, native cache/compiler/formatting commands, LSP serialization) |
 
 `cache/`, `compiler/`, `workspace/compiler_facts.cr`, and `lsp/` are loaded only
@@ -53,7 +53,7 @@ VFS (disk + overlays) → snapshot → Tree-sitter CST
    ├── item lowering → ItemTree → DefMapBuilder (program-order macro expansion) → DefMap (+ residual compiler facts) / Index
    └── body lowering (on demand) → HIR → CFG → Infer → CallResolver
                                                 ↑ Summaries (other defs' bodies) & lazy value-macro evaluation
-crystal build/tool (background fibers) → diagnostics, residual compiler facts, expandMacro
+crystal build/tool (background fibers) → diagnostics, residual compiler facts, formatting
 ```
 
 ## Design decisions

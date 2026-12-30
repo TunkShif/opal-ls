@@ -5,7 +5,7 @@ VFS (disk + unsaved buffers) → snapshot → Tree-sitter CST (incremental)
    ├── declarations → ItemTree → DefMapBuilder (program-order macro expansion) → DefMap (+ residual compiler facts) → Index
    └── bodies (on demand) → HIR → CFG → flow-sensitive inference → overload resolution
                                               ↑ per-call return summaries & value-macro evaluation
-crystal build / tool (background) → diagnostics, residual compiler facts, expandMacro, formatting
+crystal build / tool (background) → diagnostics, residual compiler facts, formatting
 ```
 
 - **Two trees.** Declarations (classes, methods, constants) and method bodies

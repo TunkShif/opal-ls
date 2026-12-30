@@ -211,8 +211,8 @@ class FeatureClient
   end
 end
 
-def with_client(files, stdlib = nil, compiler = {enabled: false}, workspace_caps = {} of String => String, references = {includePossible: false}, budgets = {} of String => Float64, &)
-  c = FeatureClient.new(files, stdlib, compiler, workspace_caps, references, budgets)
+def with_client(files, stdlib = nil, compiler = {enabled: false}, workspace_caps = {} of String => String, references = {includePossible: false}, budgets = {} of String => Float64, *, real_stdlib = false, &)
+  c = FeatureClient.new(files, stdlib, compiler, workspace_caps, references, budgets, real_stdlib: real_stdlib)
   yield c
 ensure
   c.try(&.cleanup)

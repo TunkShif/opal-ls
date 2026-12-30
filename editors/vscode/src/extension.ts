@@ -233,20 +233,6 @@ async function runExpandMacro(): Promise<void> {
     vscode.window.showInformationMessage("Open a Crystal (.cr) file to expand a macro.");
     return;
   }
-  if (editor.document.isDirty) {
-    const saveChoice = await vscode.window.showInformationMessage(
-      "Save the file before expanding? `opal/expandMacro` expands the saved file on disk.",
-      "Save & Expand",
-      "Cancel",
-    );
-    if (saveChoice !== "Save & Expand") {
-      return;
-    }
-    const saved = await editor.document.save();
-    if (!saved) {
-      return;
-    }
-  }
 
   const pos = editor.selection.active;
   try {

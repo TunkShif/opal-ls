@@ -56,7 +56,7 @@ local sh = req("textDocument/hover", { textDocument = { uri = vim.uri_from_bufnr
 H.check_contains("hover @label compiler-backed", sh and sh.contents.value or "nil", "@label : String", "textDocument/hover")
 vim.cmd("buffer " .. H.work .. "/src/app.cr")
 
--- 5. macro expansion of `getter` and `define_fsm` in shapes.cr
+-- 5. macro expansion of `getter`, `define_fsm`, `included` hook, and unsaved edits in shapes.cr
 local su = vim.uri_from_fname(H.work .. "/src/shapes.cr")
 local ex = req("opal/expandMacro", { textDocument = { uri = su }, position = { line = 11, character = 3 } })
 H.check("opal/expandMacro getter", ex and ex.status == "ok",
@@ -68,6 +68,23 @@ H.check("opal/expandMacro define_fsm",
   ex_fsm and ex_fsm.status == "ok" and fsm_code:find("enum State", 1, true) ~= nil and fsm_code:find("def run!", 1, true) ~= nil,
   ex_fsm and (ex_fsm.status .. " / " .. fsm_code:gsub("\n", " "):sub(1, 100)) or "nil",
   "opal/expandMacro")
+local ex_hook = req("opal/expandMacro", { textDocument = { uri = su }, position = { line = 7, character = 3 } })
+local hook_code = ex_hook and ex_hook.expansions and ex_hook.expansions[1] and ex_hook.expansions[1].steps and ex_hook.expansions[1].steps[1] and ex_hook.expansions[1].steps[1].source or ""
+H.check("opal/expandMacro included hook",
+  ex_hook and ex_hook.status == "ok" and hook_code:find("def plugged", 1, true) ~= nil,
+  ex_hook and (ex_hook.status .. " / " .. hook_code:gsub("\n", " "):sub(1, 100)) or "nil",
+  "opal/expandMacro")
+vim.cmd("buffer " .. H.work .. "/src/shapes.cr")
+vim.api.nvim_buf_set_lines(0, 39, 40, false, { "define_fsm(StepJob, [{:idle, :launch, :done}])" })
+vim.wait(300)
+local ex_unsaved = req("opal/expandMacro", { textDocument = { uri = su }, position = { line = 39, character = 3 } })
+local unsaved_code = ex_unsaved and ex_unsaved.expansions and ex_unsaved.expansions[1] and ex_unsaved.expansions[1].steps and ex_unsaved.expansions[1].steps[1] and ex_unsaved.expansions[1].steps[1].source or ""
+H.check("opal/expandMacro unsaved buffer",
+  ex_unsaved and ex_unsaved.status == "ok" and unsaved_code:find("def launch!", 1, true) ~= nil,
+  ex_unsaved and (ex_unsaved.status .. " / " .. unsaved_code:gsub("\n", " "):sub(1, 100)) or "nil",
+  "opal/expandMacro")
+vim.cmd("undo")
+vim.cmd("buffer " .. H.work .. "/src/app.cr")
 
 -- 6. formatting of unsaved buffer text applied via vim.lsp.util.apply_text_edits
 vim.api.nvim_buf_set_lines(0, 2, 3, false, { "def twice( x )" })

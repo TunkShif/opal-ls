@@ -200,34 +200,42 @@ describe "opal/expandMacro" do
     "src/model.cr" => "macro twice(name)\n  def {{name.id}}; 2; end\nend\n\nclass Model\n  x = \"😀\"; getter size : Int32 = 1\n  twice width\nend\n",
   }
 
-  it "expands a macro call in a required file", tags: "slow" do
-    with_client(files) do |c|
+  it "expands stdlib built-ins and user macros natively in a required file", tags: "slow" do
+    with_client(files, real_stdlib: true) do |c|
       u = c.open("src/model.cr")
       # On `getter`, after the emoji (utf-16 column 12).
       r = c.request("opal/expandMacro", {textDocument: {uri: u}, position: c.pos("src/model.cr", "getter", 2)})
       r["status"].should eq "ok"
       e = r["expansions"][0]
-      e["original"].should eq "getter(size : Int32 = 1)"
-      e["steps"][0]["source"].as_s.should contain "def size : Int32"
+      e["original"].should eq "getter size : Int32 = 1"
+      src = e["steps"][0]["source"].as_s
+      src.should contain "@size : Int32 = 1"
+      src.should contain "def size"
+      src.should contain ": Int32"
       m = e["steps"][0]["macros"][0]
       m["name"].should eq "getter"
       m["location"]["uri"].as_s.should end_with "object/properties.cr"
 
       r = c.request("opal/expandMacro", {textDocument: {uri: u}, position: c.pos("src/model.cr", "twice width")})
+      r["status"].should eq "ok"
       r["expansions"][0]["steps"][0]["source"].as_s.should contain "def width"
       r["expansions"][0]["steps"][0]["macros"][0]["location"]["uri"].should eq u
     end
   end
 
-  it "fails softly outside macros and refuses unsaved buffers", tags: "slow" do
+  it "fails softly outside macros and expands unsaved buffers natively" do
     with_client(files) do |c|
       u = c.open("src/model.cr")
       r = c.request("opal/expandMacro", {textDocument: {uri: u}, position: {line: 0, character: 1}})
       r["status"].should eq "failed"
-      c.notify("textDocument/didChange", {textDocument: {uri: u, version: 2}, contentChanges: [{text: "# changed\n"}]})
-      expect_raises(Exception, /save the file first/) do
-        c.request("opal/expandMacro", {textDocument: {uri: u}, position: {line: 0, character: 1}})
-      end
+
+      edited = files["src/model.cr"].sub("twice width", "twice unsaved_width")
+      c.notify("textDocument/didChange", {textDocument: {uri: u, version: 2}, contentChanges: [{text: edited}]})
+      pos = {line: 6, character: 4}
+      r2 = c.request("opal/expandMacro", {textDocument: {uri: u}, position: pos})
+      r2["status"].should eq "ok"
+      r2["expansions"][0]["original"].should eq "twice unsaved_width"
+      r2["expansions"][0]["steps"][0]["source"].as_s.should contain "def unsaved_width"
     end
   end
 end

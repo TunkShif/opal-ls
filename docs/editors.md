@@ -46,10 +46,11 @@ If you use nvim-cmp with nvim-autopairs, exclude Crystal there instead:
 folder then attach to the same client. References and rename stay within one
 project. Workspace symbols cover all of them.
 
-**Macro expansion.** `opal/expandMacro` expands the macro call under the
-cursor in the saved file. Hook macros such as `inherited` and `included`
-can't be expanded this way. This command shows the expansion in a floating
-window:
+**Macro expansion.** `opal/expandMacro` expands declaration macros, hook macros
+(`inherited`, `included`, `extended`, `method_added`, `finished`), inline
+macros, built-in accessors, and value-position macros directly from Opal's
+native evaluator — including on unsaved buffers and uncompilable files. This
+command shows the expansion in a floating window:
 
 ```lua
 vim.api.nvim_create_user_command("CrystalExpand", function()
