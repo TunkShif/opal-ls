@@ -9,9 +9,8 @@ module Opal::Types
   # defs is lowered as one synthetic "file body" per namespace body, so
   # locals in scripts (`x = 1; puts x`) work too.
   class Bodies
-    record Entry, node_range : TextRange, body : HIR::Body
-
-    @cache = [] of Entry
+    @file_body : HIR::Body? = nil
+    @by_range = {} of TextRange => HIR::Body
 
     def initialize(@state : FileState)
     end
@@ -19,32 +18,35 @@ module Opal::Types
     # Body of the innermost def containing *offset*, else the file body.
     def at(offset : UInt32) : HIR::Body?
       node = owner_node(offset) || return nil
-      of_node(node)
+      node.kind.method_def? ? of_def(node) : file_body
+    end
+
+    # Body of a specific `method_def` node (O(1) cached by range).
+    def of_def(node : Syntax::Node) : HIR::Body
+      @by_range[node.range] ||= PhaseTimer.measure_lower { HIR::LowerBody.lower(node) }
     end
 
     # The file body (top-level code). Not `at(0)`: offset 0 is inside a
     # def that opens the file.
     def file_body : HIR::Body
-      of_node(@state.tree.root)
+      @file_body ||= PhaseTimer.measure_lower { HIR::LowerBody.lower(@state.tree.root) }
     end
 
     def memory_stats
       exprs = 0
       bindings = 0
-      @cache.each do |e|
-        exprs += e.body.exprs.size
-        bindings += e.body.bindings.size
+      count = 0
+      if fb = @file_body
+        count += 1
+        exprs += fb.exprs.size
+        bindings += fb.bindings.size
       end
-      {bodies: @cache.size, exprs: exprs, bindings: bindings}
-    end
-
-    private def of_node(node : Syntax::Node) : HIR::Body
-      if cached = @cache.find { |e| e.node_range == node.range }
-        return cached.body
+      @by_range.each_value do |body|
+        count += 1
+        exprs += body.exprs.size
+        bindings += body.bindings.size
       end
-      body = PhaseTimer.measure_lower { HIR::LowerBody.lower(node) }
-      @cache << Entry.new(node.range, body)
-      body
+      {bodies: count, exprs: exprs, bindings: bindings}
     end
 
     private def owner_node(offset : UInt32) : Syntax::Node?

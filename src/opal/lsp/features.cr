@@ -5,6 +5,7 @@ require "./expand"
 require "./warmup"
 require "./memory_stats"
 require "./perf_stats"
+require "../ide/syntax_features"
 require "../ide/analysis"
 require "../ide/semantic_tokens"
 require "../ide/completion"
@@ -135,16 +136,16 @@ module Opal::LSP
     end
 
     private def folding_range(params : JSON::Any) : Array(FoldingRange)
-      analysis(document(params)).folding_ranges.map do |f|
+      IDE::SyntaxFeatures.new(document(params)).folding_ranges.map do |f|
         FoldingRange.new(f.start_line, f.end_line, f.comment ? "comment" : nil)
       end
     end
 
     private def selection_range(params : JSON::Any) : Array(SelectionRange)
       state = document(params)
-      a = analysis(state)
+      sf = IDE::SyntaxFeatures.new(state)
       params["positions"].as_a.map do |pos|
-        ranges = a.selection_ranges(offset(state, pos))
+        ranges = sf.selection_ranges(offset(state, pos))
         # Build the linked list outermost-first.
         result = nil.as(SelectionRange?)
         ranges.reverse_each do |r|

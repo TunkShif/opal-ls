@@ -51,7 +51,7 @@ module Opal::IDE
       end
 
       # Locals and params from body HIR.
-      each_body(tree) do |body|
+      each_body(tree, range) do |body|
         body.bindings.each do |b|
           type = b.kind.param? || b.kind.block_param? || b.kind.block_arg? ? TokenType::Parameter : TokenType::Variable
           b.references.each do |r|
@@ -219,16 +219,36 @@ module Opal::IDE
       true
     end
 
-    # Every def body plus the file body.
-    private def each_body(tree : Syntax::Tree, & : HIR::Body ->) : Nil
+    # Def bodies (plus the file body when *range* is not completely covered by
+    # a separate declaration body) overlapping *range*.
+    private def each_body(tree : Syntax::Tree, range : TextRange?, & : HIR::Body ->) : Nil
       # Not `at(0)`: offset 0 may be inside a def that opens the file.
-      yield @bodies.file_body
+      if range.nil? || !enclosing_non_file_body_covering?(tree, range)
+        yield @bodies.file_body
+      end
       tree.walk_code do |n|
+        if range && (n.end_byte <= range.start || n.start_byte >= range.end)
+          next false
+        end
         if n.kind.method_def?
-          @bodies.at(n.start_byte + 1).try { |b| yield b }
+          yield @bodies.of_def(n)
         end
         true
       end
+    end
+
+    # Matches `HIR::LowerBody#lower` which treats these declarations as opaque
+    # `Other` nodes in `file_body`, so no file-body binding can overlap *range*.
+    private def enclosing_non_file_body_covering?(tree : Syntax::Tree, range : TextRange) : Bool
+      node = tree.node_at(range.start, range.end)
+      while n = node
+        case n.kind
+        when .method_def?, .abstract_method_def?, .macro_def?, .fun_def?, .lib_def?
+          return true if n.range.covers?(range)
+        end
+        node = n.parent
+      end
+      false
     end
 
     # LSP relative encoding: [deltaLine, deltaStart, length, type, modifiers]*.

@@ -38,9 +38,10 @@ describe "document and workspace symbols" do
 end
 
 describe "folding and selection ranges" do
-  it "folds blocks and comment runs and nests selection ranges" do
-    with_client(APP) do |c|
+  it "folds blocks and comment runs and nests selection ranges without building a DefMap" do
+    with_client(APP.merge({"tool.cr" => "class Tool\n  def run\n    1\n  end\nend\n"})) do |c|
       u = c.open("src/app.cr")
+      rebuilds = c.server.index.rebuilds
       folds = c.request("textDocument/foldingRange", {textDocument: {uri: u}}).as_a
       folds.map { |f| {f["startLine"].as_i, f["endLine"].as_i} }.should contain({4, 13})
       sel = c.request("textDocument/selectionRange", {textDocument: {uri: u}, positions: [c.pos("src/app.cr", "ROLE")]})
@@ -51,6 +52,14 @@ describe "folding and selection ranges" do
         node = node["parent"]?
       end
       depth.should be > 4
+
+      # A standalone file outside the project view stays DefMap-free on syntax-tier queries.
+      tool = c.open("tool.cr")
+      tool_id = c.server.vfs.id_for(tool)
+      c.request("textDocument/foldingRange", {textDocument: {uri: tool}}).as_a.should_not be_empty
+      c.request("textDocument/selectionRange", {textDocument: {uri: tool}, positions: [c.pos("tool.cr", "run")]}).as_a.should_not be_empty
+      c.server.index.built_def_map_for?(tool_id).should be_nil
+      c.server.index.rebuilds.should eq rebuilds
     end
   end
 end
