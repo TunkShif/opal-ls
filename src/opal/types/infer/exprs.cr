@@ -198,7 +198,9 @@ module Opal::Types
     private def with_self_of(call : HIR::Expr) : TyId?
       return nil if summary_depth <= 0
       # Cheap textual pre-check: only defs whose source has `with ... yield`.
-      res = @resolutions[call.id]? || resolve_call(call)
+      static_res = @resolutions[call.id]? || resolve_call(call)
+      recv_t = call.receiver.try { |r| operand(r) } || implicit_receiver(call)
+      res = (name = call.name) ? runtime_dispatch_resolution(call, recv_t || implicit_self(call), name, static_res) : static_res
       cands = res.candidates.select { |c| with_yield_def?(c.match.site) }
       return nil if cands.empty?
       ts = cands.compact_map do |c|
@@ -1369,7 +1371,9 @@ module Opal::Types
       # The block's value from the previous closure iteration feeds yield
       # summaries whose arguments depend on it (`reduce(memo) { |acc, x| }`).
       block_ret = call.block.try { |b| block_value(b) }
-      res = resolve_call(call)
+      static_res = resolve_call(call)
+      full_recv = recv_t || implicit_receiver(call) || implicit_self(call)
+      res = runtime_dispatch_resolution(call, full_recv, name, static_res)
       # Multiple viable targets (union dispatch, ambiguous overloads, or
       # truncated union combinations): conservatively join every defensible
       # candidate's block param row rather than silently taking the first

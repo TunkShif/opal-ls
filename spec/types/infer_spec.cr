@@ -543,6 +543,35 @@ describe Types::Infer do
     end
   end
 
+  it "keeps static resolution on the base contract and never leaks subclass-only methods onto a base receiver" do
+    r = infer(<<-CR, -1)
+      class Base
+        def value : Number
+          1
+        end
+      end
+      class Sub < Base
+        def value : Number
+          1.0
+        end
+        def sub_only : String
+          "s"
+        end
+      end
+      def test(b : Base)
+        v = b.value
+        bad = b.sub_only
+      end
+      CR
+    inf, body, src, _ = r
+    type_of_local(r, "v").split(" | ").sort.should eq %w(Float64 Int32)
+    type_of_local(r, "bad").should eq "?"
+    val_call = body.exprs.find! { |e| e.kind.call? && e.name == "value" }
+    bad_call = body.exprs.find! { |e| e.kind.call? && e.name == "sub_only" }
+    inf.resolutions[val_call.id].matches.map { |m| inf.map[m.owner].full_name }.should eq ["Base"]
+    inf.resolutions[bad_call.id].candidates.should be_empty
+  end
+
   it "keeps an exact result when virtual dispatch exceeds the descendant budget" do
     children = (1..10).map { |i| "class Child#{i} < Parent; def value; 1.0; end; end" }.join("\n")
     r = infer(<<-CR, 11)

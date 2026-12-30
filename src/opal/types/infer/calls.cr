@@ -214,7 +214,7 @@ module Opal::Types
       if stdlib_candidates?(res) && (ti = structural_literal_index(e, receiver_type, name))
         return ti
       end
-      declared = return_type_of(res, block_ret)
+      declared = return_type_of(runtime_dispatch_resolution(e, receiver_type, name, res), block_ret)
       if @table.unknown?(declared)
         # Number operators whose resolved stdlib bodies don't summarise
         # (`Float#//`, macro-generated `Int#/`), then comparisons: `==`,
@@ -860,10 +860,18 @@ module Opal::Types
     # of receiver union members that had zero candidate methods and whether any
     # receiver member (or its ancestors/extends) had incomplete declaration
     # expansion in `DefMap`.
+    #
+    # Static call resolution keeps virtual receivers (`Parent+`, `Shape+`) on
+    # their declared contract so navigation, references, and call hierarchy
+    # target `Parent#m` / `Shape#m` and never leak subclass-only methods onto a
+    # base receiver. Runtime return and block specialization passes
+    # `expand_virtual: true` via `#runtime_dispatch_resolution`.
     private def receiver_dispatch_info(
       receiver_type : TyId,
       name : String,
       allow_private_macro : Bool = true,
+      *,
+      expand_virtual : Bool = false,
     ) : {Array({TyId, Array(MethodMatch)}), Int32, Bool}
       if s = @summaries
         s.note_call_name(name)
@@ -875,7 +883,7 @@ module Opal::Types
       @table.each_member(receiver_type) do |member|
         t = @table[member]
         next if t.kind.unknown? || t.kind.pending? || t.kind.no_return?
-        targets = runtime_receivers(member, name)
+        targets = expand_virtual ? runtime_receivers(member, name) : [member]
         decl_incomplete = true unless targets
         (targets || [member]).each do |target|
           tt = @table[target]
@@ -887,6 +895,36 @@ module Opal::Types
         end
       end
       {without_redefined(groups), uncovered, decl_incomplete}
+    end
+
+    private def virtual_dispatch_needed?(res : CallResolution) : Bool
+      res.candidates.any? do |c|
+        @table[c.self_type].virtual &&
+          (c.match.site.item.signature.try(&.is_abstract) || overridden_below?(c))
+      end
+    end
+
+    private def runtime_dispatch_resolution(
+      call : HIR::Expr,
+      receiver_type : TyId,
+      name : String,
+      static_res : CallResolution,
+    ) : CallResolution
+      return static_res if call.global? || !virtual_dispatch_needed?(static_res)
+      groups, uncovered, decl_inc = receiver_dispatch_info(
+        receiver_type,
+        name,
+        allow_private_macro: call.receiver.nil?,
+        expand_virtual: true,
+      )
+      return static_res if groups.empty?
+      resolver.resolve(
+        groups,
+        call_site(call),
+        receiver_unknown: @table.unknown?(receiver_type),
+        uncovered_receivers: uncovered,
+        declarations_incomplete: decl_inc,
+      )
     end
 
     # Bound traversal itself, including abstract nodes. Never dispatch
