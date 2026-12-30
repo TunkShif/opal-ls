@@ -1,6 +1,7 @@
 require "../runtime/cooperative"
 require "../text/stable_hash"
 require "./ty"
+require "./prepared_body"
 
 module Opal::Types
   # Reason a summary or body inference did not run to full completion.
@@ -174,6 +175,7 @@ module Opal::Types
       end
     end
 
+    getter prepared_bodies : PreparedBody::Cache
     getter computed = 0
     getter hits = 0
     # Completed cache hits served from `@cache`.
@@ -309,6 +311,7 @@ module Opal::Types
       @max_shapes : Int32 = MAX_SHAPES,
       @max_scc_iters : Int32 = MAX_SCC_ITERS,
       @max_scc_size : Int32 = MAX_SCC_SIZE,
+      @prepared_bodies : PreparedBody::Cache = PreparedBody::Cache.new,
     )
     end
 

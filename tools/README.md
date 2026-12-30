@@ -26,7 +26,7 @@ usage comment.
 
 | Probe | Use |
 |---|---|
-| `coverage ROOT PREFIX` | inference coverage of locals/block args in indexed files under PREFIX; slow defs. `SHOW=1`, `N=` |
+| `coverage ROOT PREFIX` | inference coverage, slow defs, prepared body hits, elapsed inference time and post-GC process memory. Use `PREPARED_BODIES=0` to disable retention or a positive capacity for comparisons. Also accepts `SHOW=1`, `N=` |
 | `completion_bench ROOT FILE [RUNS]` | per-keystroke `IDE::Completion#complete` latency across in-def `.` positions of `FILE` |
 | `summary_blowup ROOT FILE LINE [REPEATS]` | summary computation count, hits, and time for the def at `FILE:LINE` (`REPEATS=2` measures warm cache) |
 | `decl_diff ROOT [--entry FILE] [--flag FLAG]...` | declaration-level `DefMap` dump and rebuild timings for `macros/diff/decl_diff.py` |

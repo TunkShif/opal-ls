@@ -23,12 +23,19 @@ module Opal::Types
       @trees = {} of {FileId, UInt64, TextRange} => Syntax::Tree
       @full_trees = {} of FileId => Syntax::Tree
       @texts = {} of FileId => String
+      getter prepared_bodies : PreparedBody::Cache
       @parser = Syntax::Parser.new
       @max_trees : Int32
       @max_full_trees : Int32
       @max_texts : Int32
 
-      def initialize(@max_trees : Int32 = MAX_TREES, @max_full_trees : Int32 = MAX_FULL_TREES, @max_texts : Int32 = MAX_TEXTS)
+      def initialize(
+        @max_trees : Int32 = MAX_TREES,
+        @max_full_trees : Int32 = MAX_FULL_TREES,
+        @max_texts : Int32 = MAX_TEXTS,
+        max_prepared : Int32 = PreparedBody::Cache::MAX_BODIES,
+      )
+        @prepared_bodies = PreparedBody::Cache.new(max_prepared)
       end
 
       def parse(src : String) : Syntax::Tree
@@ -104,6 +111,7 @@ module Opal::Types
       end
 
       def evict_file(file : FileId) : Nil
+        @prepared_bodies.evict_file(file)
         @trees.reject! { |(fid, _, _), _| fid == file }
         @full_trees.delete(file)
         @texts.delete(file)
@@ -113,10 +121,11 @@ module Opal::Types
         texts_bytes = 0_i64
         @texts.each_value { |t| texts_bytes += t.bytesize }
         {
-          trees:       @trees.size,
-          full_trees:  @full_trees.size,
-          texts_count: @texts.size,
-          texts_bytes: texts_bytes,
+          prepared_bodies: @prepared_bodies.memory_stats,
+          trees:           @trees.size,
+          full_trees:      @full_trees.size,
+          texts_count:     @texts.size,
+          texts_bytes:     texts_bytes,
         }
       end
 
@@ -169,7 +178,7 @@ module Opal::Types
       @sources : SourceCache = SourceCache.new,
     )
       @table = Types::TypeTable.new(@def_map)
-      @summaries = Types::Summaries.new(@table)
+      @summaries = Types::Summaries.new(@table, prepared_bodies: @sources.prepared_bodies)
       vfs = @vfs
       @summaries.revision_of = ->(id : FileId) { vfs.revision_of(id) }
       @summaries.fingerprint_of = ->(id : FileId, rev : UInt64, r : TextRange) { range_fingerprint(id, rev, r) }

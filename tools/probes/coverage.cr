@@ -4,7 +4,8 @@
 #   bin/probes/coverage ROOT PREFIX     e.g. bin/probes/coverage $PWD $PWD/src
 #
 # ENV: N=files limit, SHOW=1 samples unknown locals. Also lists defs slower
-# than 5 ms.
+# than 5 ms. Set PREPARED_BODIES=0 to measure without prepared body
+# retention, or a positive capacity to compare latency and memory.
 require "../../src/opal"
 root = ARGV[0]
 proj = Opal::Workspace::Project.detect(root)
@@ -14,7 +15,9 @@ idx.load
 # One Typing per program view (a stdlib file outside the project's
 # require closure is a program of its own).
 typings = {} of UInt64 => Opal::IDE::Typing
-typing_for = ->(f : Opal::FileId) { m = idx.def_map_for(f); typings[m.object_id] ||= Opal::IDE::Typing.new(m, vfs) }
+limit = ENV["PREPARED_BODIES"]?.try(&.to_i) || Opal::Types::PreparedBody::Cache::MAX_BODIES
+sources = Opal::IDE::Typing::SourceCache.new(max_prepared: limit)
+typing_for = ->(f : Opal::FileId) { m = idx.def_map_for(f); typings[m.object_id] ||= Opal::IDE::Typing.new(m, vfs, sources: sources) }
 SLOW = [] of {Float64, String}
 reasons = Hash(String, Int32).new(0)
 known = 0; total = 0; defs = 0
@@ -82,3 +85,13 @@ puts "solver: computed=#{computed} hits=#{hits} (completed=#{completed_hits} pro
 
 SLOW.sort_by(&.[0]).reverse.first(10).each { |x| puts x }
 puts "slow defs: #{SLOW.size}, total ms: #{SLOW.sum(&.[0]).round}"
+
+GC.collect
+memory = Opal::Platform::Memory.os_stats
+bytes = 0_i64
+{% if flag?(:darwin) %}
+  bytes = memory[:phys_footprint_bytes]
+{% else %}
+  bytes = memory[:rss_bytes]
+{% end %}
+puts "prepared: limit=#{limit} #{sources.prepared_bodies.memory_stats} memory_mib=#{(bytes / 1048576.0).round(2)} infer_ms=#{t.total_milliseconds.round(2)}"

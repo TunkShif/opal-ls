@@ -166,7 +166,7 @@ module Opal::Types
     @env = {} of HIR::BindingId => TyId
     @responds = {} of HIR::BindingId => Set(String)
 
-    getter! cfg : Flow::CFG
+    getter cfg : Flow::CFG
     # Block entry states: reachable blocks, then unreachable ones (second pass).
     @in = {} of Int32 => Env
     @in_responds = {} of Int32 => RespondsEnv
@@ -178,16 +178,24 @@ module Opal::Types
     @live_out = Set(Int32).new
     @visits = Hash(Int32, Int32).new(0)
     @pending = [] of Bool
-    @rank = [] of Int32
-    @by_rank = [] of Int32
+    @rank : Array(Int32)
+    @by_rank : Array(Int32)
     @main_pass = true
     # Consumer of each expression's value (`HIR` parent).
-    @parent = {} of HIR::ExprId => HIR::ExprId
+    @parent : Hash(HIR::ExprId, HIR::ExprId)
     # Calls typed by a built-in rule with no declaration to show (number
     # operators from macros, `Proc#call`).
     @builtin_calls = Set(HIR::ExprId).new
 
-    def initialize(@body : HIR::Body, @ctx : DefContext, @table : TypeTable)
+    @body : HIR::Body
+
+    def initialize(body : HIR::Body | PreparedBody, @ctx : DefContext, @table : TypeTable)
+      prepared = body.is_a?(PreparedBody) ? body : PreparedBody.new(body, @table.def_map.flags)
+      @body = prepared.body
+      @cfg = prepared.cfg
+      @parent = prepared.parent
+      @rank = prepared.rank
+      @by_rank = prepared.by_rank
       @types = {} of HIR::ExprId => TyId
       @binding_types = {} of HIR::BindingId => TyId
     end
@@ -210,14 +218,6 @@ module Opal::Types
     end
 
     def run : self
-      @cfg = Flow::Builder.build(@body, map.flags)
-      @body.exprs.each do |e|
-        e.receiver.try { |r| @parent[r] = e.id }
-        e.children.each { |c| @parent[c] = e.id }
-        e.named_args.each { |(_, v)| @parent[v] = e.id }
-        e.block.try { |b| @parent[b] = e.id }
-        e.type_ofs.each { |t| @parent[t] = e.id }
-      end
       seed_params
       find_captured
       start = @env.dup
@@ -536,7 +536,6 @@ module Opal::Types
       @reached.includes?(b.value)
     end
 
-    @reachable_count = 0
     @reached = Set(Int32).new
 
     def type_of(id : HIR::ExprId) : TyId
@@ -806,42 +805,8 @@ module Opal::Types
 
     # -- dataflow -----------------------------------------------------------------
 
-    # Reverse postorder over normal and exception edges; unreachable blocks
-    # follow in id order (roughly lexical).
-    private def compute_order : Nil
-      n = cfg.blocks.size
-      @rank = Array(Int32).new(n, -1)
-      post = [] of Int32
-      seen = Array(Bool).new(n, false)
-      # Iterative DFS: {block, next successor index}.
-      stack = [{0, 0}]
-      seen[0] = true
-      while top = stack.last?
-        b, i = top
-        blk = cfg.blocks[b]
-        succs = blk.succs
-        total = succs.size + (blk.handler ? 1 : 0)
-        if i < total
-          stack[-1] = {b, i + 1}
-          s = (i < succs.size ? succs[i] : blk.handler.not_nil!).value
-          unless seen[s]
-            seen[s] = true
-            stack << {s, 0}
-          end
-        else
-          post << b
-          stack.pop
-        end
-      end
-      @by_rank = post.reverse
-      @reachable_count = @by_rank.size
-      n.times { |b| @by_rank << b unless seen[b] }
-      @by_rank.each_with_index { |b, r| @rank[b] = r }
-      @pending = Array(Bool).new(n, false)
-    end
-
     private def solve(entry : Env) : Nil
-      compute_order
+      @pending = Array(Bool).new(cfg.blocks.size, false)
       @in[0] = entry
       @in_responds[0] = EMPTY_RESPONDS
       @pending[0] = true
@@ -4781,7 +4746,8 @@ module Opal::Types
       pomitted : Set(Int32)?,
       yval : TyId?,
     ) : Summaries::Summary
-      inner = Infer.new(HIR::LowerBody.lower(node), ctx, @table)
+      prepared = cache.prepared_bodies.fetch(site.file, node, map.flags)
+      inner = Infer.new(prepared, ctx, @table)
       inner.source_loader = loader
       inner.summaries = cache
       inner.summary_depth = summary_depth
