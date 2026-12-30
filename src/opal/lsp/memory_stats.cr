@@ -32,23 +32,19 @@ module Opal::LSP
                  nil
                end
 
-      typing_entries = @typings.values.map { |(_, t)| t.memory_stats }
+      session_stats = @session.memory_stats
 
       {
         os:             Opal::Memory.os_stats,
         gc:             Opal::Memory.gc_stats,
         libc:           Opal::Memory.libc_stats,
         trees_live:     Syntax::Tree.live_count,
-        vfs:            @vfs.memory_stats,
-        body_cache:     @body_cache.memory_stats,
-        typing_sources: @typing_sources.memory_stats,
-        indexes:        @indexes.map(&.memory_stats),
-        typings:        {
-          count:   typing_entries.size,
-          entries: typing_entries,
-          churn:   typing_churn_stats,
-        },
-        warmup: {
+        vfs:            session_stats[:vfs],
+        body_cache:     session_stats[:body_cache],
+        typing_sources: session_stats[:typing_sources],
+        indexes:        session_stats[:indexes],
+        typings:        session_stats[:typings],
+        warmup:         {
           done:              @warmup_done,
           bodies:            @warmup_bodies,
           restarts:          @warmup_restarts,

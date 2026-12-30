@@ -35,7 +35,7 @@ module Opal::LSP
     # The `crystal` executable, run in the current request's root (for
     # `tool format`, which reads no other file).
     def toolchain : Compiler::Toolchain
-      toolchain_in(@indexes.empty? ? (@roots.first? || Dir.current) : index.project.root)
+      toolchain_in(indexes.empty? ? (@roots.first? || Dir.current) : index.project.root)
     end
 
     # The toolchain running in *dir*.
@@ -56,7 +56,7 @@ module Opal::LSP
         dir = outer
       end
       dir || owner_index(path).try(&.project.root) ||
-        @indexes.first?.try(&.project.root) || @roots.first? || Dir.current
+        indexes.first?.try(&.project.root) || @roots.first? || Dir.current
     end
 
     # Explicit `compiler.entries` paths for *dir*, if the setting applies to
@@ -86,7 +86,7 @@ module Opal::LSP
         checker.on_result = ->(entry : String, result : Compiler::Job::Result) { import_facts(entry, result) }
       end
       @checker = checker
-      @indexes.each { |idx| check_root(idx) }
+      indexes.each { |idx| check_root(idx) }
     end
 
     @checking_entries = Hash(String, Int32).new(0)
@@ -204,7 +204,7 @@ module Opal::LSP
     # yet (once per key and session: a failed export is retried on the
     # next start). Called after a check completes.
     private def export_stdlib_facts : Nil
-      @indexes.each do |idx|
+      indexes.each do |idx|
         key = stdlib_facts_key(idx) || next
         next if @stdlib_facts.has_key?(key) || @stdlib_exports.has_key?(key) || @stdlib_restoring.includes?(key)
         export = @stdlib_exports[key] = Compiler::StdlibExport.new(toolchain_in(idx.project.root).crystal, idx.project.stdlib_dir.not_nil!)
@@ -215,7 +215,7 @@ module Opal::LSP
             facts = export.run || next
             @stdlib_facts[key] = facts
             written = false
-            @indexes.each do |i|
+            indexes.each do |i|
               next unless stdlib_facts_key(i) == key
               if !written && (store = i.store)
                 store.write_stdlib_facts(target, facts)
@@ -250,7 +250,7 @@ module Opal::LSP
         done.receive
         @stdlib_restoring.delete(key)
         @stdlib_facts[key] = facts
-        @indexes.each { |i| i.stdlib_facts = facts if stdlib_facts_key(i) == key }
+        indexes.each { |i| i.stdlib_facts = facts if stdlib_facts_key(i) == key }
       end
     end
 
@@ -296,7 +296,7 @@ module Opal::LSP
       return nil if entry.items.recovered
       return nil unless File.file?(path)
       text = File.read(path)
-      if (state = @vfs.file?(VFS.uri_for(path))) && state.overlay? && state.text != text
+      if (state = vfs.file?(VFS.uri_for(path))) && state.overlay? && state.text != text
         return nil
       end
       if digests && (expected = digests[path]?) && StableHash.hash(text) != expected
@@ -309,7 +309,7 @@ module Opal::LSP
 
     # The index an entry point's facts belong to.
     private def facts_index(entry : String) : Workspace::Index?
-      owner_index(entry) || @indexes.first?
+      owner_index(entry) || indexes.first?
     end
 
     private def entry_facts_of(idx : Workspace::Index?) : Hash(String, Workspace::CompilerFacts)
@@ -318,7 +318,7 @@ module Opal::LSP
 
     # Writes every index's facts to its local cache (after a cache clear).
     private def write_all_facts : Nil
-      @indexes.each { |idx| idx.local.try(&.write_facts(entry_facts_of(idx))) }
+      indexes.each { |idx| idx.local.try(&.write_facts(entry_facts_of(idx))) }
     end
 
     # Facts of the previous session (local cache), applied before the
@@ -327,7 +327,7 @@ module Opal::LSP
     private def restore_facts(only : Workspace::Index? = nil) : Nil
       return unless compiler_enabled? && @settings.bool("compiler.facts")
       restored = false
-      (only ? [only] : @indexes).each do |idx|
+      (only ? [only] : indexes).each do |idx|
         restore_stdlib_facts(idx)
         saved = idx.local.try(&.read_facts) || next
         saved.each do |e, f|
@@ -348,7 +348,7 @@ module Opal::LSP
     private def apply_entry_facts : Nil
       gen = (@facts_gen += 1)
       pending = [] of {Workspace::Index, Workspace::CompilerFacts}
-      @indexes.each do |idx|
+      indexes.each do |idx|
         mine = entry_facts_of(idx)
         digests = {} of String => UInt64
         mine.each_value { |f| digests.merge!(f.digests) }
@@ -379,7 +379,7 @@ module Opal::LSP
 
       changed = false
       pending.each do |idx, merged|
-        next unless @indexes.includes?(idx)
+        next unless indexes.includes?(idx)
         next if idx.facts == merged
         idx.facts = merged
         changed = true
@@ -439,16 +439,16 @@ module Opal::LSP
     private def program_entries(uri : String) : Array(String)?
       path = VFS.path_for(uri) || return
       return unless path.ends_with?(".cr") && File.file?(path)
-      return if @indexes.empty?
-      idx = index_for(@vfs.id_for(uri))
+      return if indexes.empty?
+      idx = index_for(vfs.id_for(uri))
       entry_points(compile_dir(path)).for(path) do |p|
-        idx.entry?(@vfs.id_for(VFS.uri_for(p))).try(&.requires)
+        idx.entry?(vfs.id_for(VFS.uri_for(p))).try(&.requires)
       end
     end
 
     # *path* under the name the server uses for it (`VFS#canonical_uri`).
     private def canonical_path(path : String) : String
-      VFS.path_for(@vfs.canonical_uri(VFS.uri_for(path))) || path
+      VFS.path_for(vfs.canonical_uri(VFS.uri_for(path))) || path
     end
 
     # Per real file, the URI its diagnostics were last published under. A
@@ -460,7 +460,7 @@ module Opal::LSP
     private def publish_problems(file : String, problems : Array(Compiler::Problem)) : Nil
       lines = File.file?(file) ? LineIndex.new(File.read(file)) : LineIndex.new("")
       diagnostics = problems.map { |p| diagnostic_json(p, lines) }
-      uri = @vfs.client_uri(VFS.uri_for(file))
+      uri = vfs.client_uri(VFS.uri_for(file))
       key = File.realpath(file) rescue file
       if (old = @published_uris[key]?) && old != uri
         @transport.write(JsonRpc.notification("textDocument/publishDiagnostics", PublishDiagnosticsParams.new(old, [] of Diagnostic)))
@@ -475,7 +475,7 @@ module Opal::LSP
       related = p.trace.compact_map do |f|
         next if f.message == Compiler::Output::MACRO_FRAME && f.file == p.file && f.line == p.frame.line
         index = f.file == p.file ? lines : (File.file?(f.file) ? LineIndex.new(File.read(f.file)) : next)
-        DiagnosticRelatedInformation.new(Location.new(@vfs.client_uri(VFS.uri_for(f.file)), frame_range(f, index)), f.message)
+        DiagnosticRelatedInformation.new(Location.new(vfs.client_uri(VFS.uri_for(f.file)), frame_range(f, index)), f.message)
       end
       Diagnostic.new(
         range: frame_range(p.frame, lines),

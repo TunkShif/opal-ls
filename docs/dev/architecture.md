@@ -12,7 +12,7 @@ prototype; names differ, architecture applies).
 compile time by `make boundary-check`:
 
 - `src/opal/core.cr` — protocol-free, compiler-free, disk-cache-free semantic core.
-- `src/opal/ide.cr` — protocol-free IDE queries over `core.cr`.
+- `src/opal/ide.cr` — protocol-free IDE queries and stateful `Opal::IDE::Session` over `core.cr`.
 - `src/opal/lsp.cr` / `src/opal.cr` — full native library (`ide.cr` + `cache/` +
   `compiler/` + `workspace/compiler_facts.cr` + `lsp/`).
 
@@ -31,10 +31,10 @@ Dependencies point downward (a layer only uses the ones above it in this table):
 | flow | `flow/builder.cr`, `cfg.cr` | HIR → CFG of evaluation-ordered ops, branches, merges, rescue edges |
 | workspace (core) | `workspace/vfs.cr`, `project.cr`, `require_resolver.cr`, `cache_adapter.cr`, `index.cr` | `VFS` / `FileState` / `Snapshot` (`FileId` interning, overlays, bounded disk-state & line-index LRUs); subprocess-free injectable `Project`; `CrystalPath`-compatible requires; parallel indexing via `Platform::Parallel`; session `ExpansionCache`; incremental early cutoff; one DefMap per program view (`Index::View`); optional `on_def_map_built` and `CacheAdapter` extension hooks |
 | types | `types/ty.cr`, `type_expr.cr`, `infer.cr`, `call_resolver.cr`, `summaries.cr`, `constructors.cr`, `bodies.cr`, `macro_host.cr`, `engine.cr` | interned `Ty`, restriction parser, capture-free `Subst`, dataflow `Infer`, overload resolution, per-call-shape return summaries, `Bodies` / `BodyCache`, `MacroHost` / `MacroTypeRef`, and core solver driver `Types::Engine` (aliased as `IDE::Typing`) |
-| ide | `ide/*.cr` | protocol-free features: analysis, locals, completion, type info, tokens, signature help, navigation, references/rename |
+| ide | `ide/session.cr`, `ide/syntax_features.cr`, `ide/*.cr` | protocol-free `Opal::IDE::Session` (multi-root/single-root lifecycle, `VFS`/`BodyCache`/`Typing` ownership, unified byte-offset/TextRange query chains), DefMap-free `SyntaxFeatures`, analysis, locals, completion, type info, range-pruned tokens, signature help, navigation, references/rename |
 | cache (native) | `cache.cr`, `cache/pack.cr`, `store.cr`, `local.cr`, `facts.cr`, `index_adapter.cr` | binary packs (`SCHEMA = 8`: string table, checksum, atomic write); global stdlib/shard item packs, stdlib facts pack, `PackKind::Expansions` sibling packs, project-local packs, and `Cache::IndexAdapter` attaching `Index#store` / `#local` |
 | compiler (native) | `compiler.cr`, `compiler/job.cr`, `output.cr`, `toolchain.cr`, `project_detect.cr`, `checker.cr`, `exporter.cr`, `stdlib_export.cr`, `workspace/compiler_facts.cr` | `crystal` subprocesses (`ProjectDetect.detect`, check/format/expand), residual `CompilerFacts` attached via `Index#on_def_map_built` |
-| lsp (native) | `lsp.cr`, `lsp/transport.cr`, `json_rpc.cr`, `server.cr`, `features.cr`, `settings.cr`, `diagnostics.cr`, `formatting.cr`, `expand.cr`, `code_actions.cr`, `job.cr`, `warmup.cr`, `memory_stats.cr`, `perf_stats.cr` | stdio server, one index per workspace root; `features.cr` and the others reopen `Server` |
+| lsp (native) | `lsp.cr`, `lsp/transport.cr`, `json_rpc.cr`, `server.cr`, `features.cr`, `settings.cr`, `diagnostics.cr`, `formatting.cr`, `expand.cr`, `code_actions.cr`, `job.cr`, `warmup.cr`, `memory_stats.cr`, `perf_stats.cr` | thin JSON-RPC / LSP protocol shell over `Opal::IDE::Session` (transport, UTF-8/16/32 encoding, `Job` fibers/cancellation, progress, settings, warmup, native cache/compiler/formatting commands, LSP serialization) |
 
 `cache/`, `compiler/`, `workspace/compiler_facts.cr`, and `lsp/` are loaded only
 by `src/opal/lsp.cr` / `src/opal.cr` — never by `src/opal/core.cr` or
@@ -112,8 +112,8 @@ crystal build/tool (background fibers) → diagnostics, residual compiler facts,
   (`Parser#parse_ranges`), keeping file coordinates and falling back to a
   full parse at file or type level. Signature help patches in a placeholder
   plus `)`.
-- **Typing state** (`IDE::Typing`: TypeTable + caches) is recreated when the
-  DefMap object changes (`Server#typing`). `Typing#@results` stores compacted
+- **Typing state** (`IDE::Typing`: TypeTable + caches) is owned by `IDE::Session`
+  and recreated when a view's DefMap object changes (`Session#typing`). `Typing#@results` stores compacted
   `Infer` results in a bounded LRU (evicting stale revisions), `Typing::SourceCache`
   bounds shared def-range parses and closed-file texts across views, idle
   non-project views LRU-evict, and transient `Syntax::Tree` / `Syntax::Parser`

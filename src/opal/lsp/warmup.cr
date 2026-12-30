@@ -91,7 +91,7 @@ module Opal::LSP
       reason : String? = nil,
       detail : String? = nil,
     ) : Nil
-      return unless warmup_enabled? && !@indexes.empty?
+      return unless warmup_enabled? && !indexes.empty?
       @warmup_generation += 1
       @warmup_done = false
       @warmup_restarts += 1
@@ -214,8 +214,8 @@ module Opal::LSP
           # Parse closed files transiently using VFS's stable disk revision so
           # warm-up fills CallFacts and Summaries without pinning every
           # workspace Syntax::Tree in VFS#@disk.
-          opened_state = @vfs.file?(uri)
-          state = opened_state || @vfs.read_transient(uri) || next
+          opened_state = vfs.file?(uri)
+          state = opened_state || vfs.read_transient(uri) || next
           begin
             # Own bodies, dropped after the file: the server's body cache would
             # keep every file's HIR (~120 MB on Marten); a search re-lowers the
@@ -245,7 +245,7 @@ module Opal::LSP
             complete = true
             starts.each do |s|
               return unless warmup_wait(gen)
-              if @vfs.revision_of(state.id) != state.revision
+              if vfs.revision_of(state.id) != state.revision
                 complete = false
                 break
               end
@@ -270,7 +270,7 @@ module Opal::LSP
             if file_done_bodies > 0 || file_incomplete > 0 || file_busy > Time::Span.zero
               record_warmup_file_timing(path, file_busy.total_milliseconds, file_done_bodies, file_incomplete)
             end
-            if complete && @vfs.revision_of(state.id) == state.revision
+            if complete && vfs.revision_of(state.id) == state.revision
               typing.mark_call_facts_complete(state.id, state.revision)
             end
           ensure
@@ -327,7 +327,7 @@ module Opal::LSP
     # (excludes stdlib/shards and standalone loose files).
     private def warmup_files : Array(String)
       files = Set(String).new
-      @indexes.each do |idx|
+      indexes.each do |idx|
         idx.warmup_files.each { |p| files << p }
       end
       files.to_a.sort!

@@ -21,7 +21,7 @@ module Opal::LSP
       path = VFS.path_for(uri) || raise ResponseError.new(ErrorCode::InvalidParams, "not a file: #{uri}")
       raise ResponseError.new(ErrorCode::InvalidParams, "file not saved: #{uri}") unless File.file?(path)
       saved = File.read(path)
-      if (state = @vfs.file?(uri)) && state.overlay? && state.text != saved
+      if (state = vfs.file?(uri)) && state.overlay? && state.text != saved
         raise ResponseError.new(ErrorCode::ContentModified, "save the file first: the compiler expands the saved file")
       end
       lines = LineIndex.new(saved)
@@ -65,7 +65,7 @@ module Opal::LSP
             {
               name:     m["name"].as_s,
               location: {
-                uri:   @vfs.client_uri(VFS.uri_for(impl["filename"].as_s)),
+                uri:   vfs.client_uri(VFS.uri_for(impl["filename"].as_s)),
                 range: {start: {line: line, character: col}, end: {line: line, character: col}},
               },
             }

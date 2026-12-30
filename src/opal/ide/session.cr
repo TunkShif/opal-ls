@@ -23,7 +23,8 @@ module Opal::IDE
     def_changes : Semantics::DefMapBuilder::DefChanges?,
     reason : Workspace::Index::UpdateReason,
     detail : String?,
-    removed : Bool = false
+    removed : Bool = false,
+    reverted : Bool = false
 
   # Protocol-free document highlight entry (byte range + read/write flag).
   record HighlightInfo, range : TextRange, write : Bool
@@ -314,7 +315,7 @@ module Opal::IDE
         elsif state = @vfs.read_transient(uri)
           begin
             @typings.each_value { |(_, t)| t.evict_file(closed_id, keep_revision: state.revision) }
-            result = apply_index_update(state)
+            result = apply_index_update(state).copy_with(state: nil, reverted: true)
           ensure
             state.tree.dispose
           end

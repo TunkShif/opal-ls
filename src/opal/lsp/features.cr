@@ -5,18 +5,10 @@ require "./expand"
 require "./warmup"
 require "./memory_stats"
 require "./perf_stats"
-require "../ide/syntax_features"
-require "../ide/analysis"
-require "../ide/semantic_tokens"
-require "../ide/completion"
-require "../ide/type_info"
-require "../ide/signature_help"
-require "../ide/navigation"
-require "../ide/references"
 
 module Opal::LSP
-  # The language features: capability advertisement and the dispatch that
-  # maps LSP requests to `IDE` queries.
+  # Thin LSP protocol shell: capability advertisement, JSON-RPC dispatch,
+  # position-encoding conversion, and serialization over `Opal::IDE::Session`.
   class Server
     # LSP SymbolKind values.
     SYMBOL_KINDS = {
@@ -113,7 +105,7 @@ module Opal::LSP
 
     private def document_symbol(params : JSON::Any) : Array(DocumentSymbol)
       state = document(params)
-      analysis(state).document_symbols.map { |s| document_symbol_of(s, state) }
+      @session.document_symbols(state).map { |s| document_symbol_of(s, state) }
     end
 
     private def document_symbol_of(s : IDE::SymbolInfo, state : FileState) : DocumentSymbol
@@ -129,220 +121,138 @@ module Opal::LSP
 
     private def workspace_symbol(params : JSON::Any) : Array(WorkspaceSymbol)
       query = params["query"]?.try(&.as_s) || ""
-      IDE::Analysis.workspace_symbols(@indexes, query).compact_map do |s|
+      @session.workspace_symbols(query).compact_map do |s|
         loc = location_json(s.location) || next
         WorkspaceSymbol.new(s.name, SYMBOL_KINDS[s.kind], s.container, loc)
       end
     end
 
     private def folding_range(params : JSON::Any) : Array(FoldingRange)
-      IDE::SyntaxFeatures.new(document(params)).folding_ranges.map do |f|
+      @session.folding_ranges(document(params)).map do |f|
         FoldingRange.new(f.start_line, f.end_line, f.comment ? "comment" : nil)
       end
     end
 
     private def selection_range(params : JSON::Any) : Array(SelectionRange)
       state = document(params)
-      sf = IDE::SyntaxFeatures.new(state)
       params["positions"].as_a.map do |pos|
-        ranges = sf.selection_ranges(offset(state, pos))
+        off = offset(state, pos)
+        ranges = @session.selection_ranges(state, off)
         # Build the linked list outermost-first.
         result = nil.as(SelectionRange?)
         ranges.reverse_each do |r|
           result = SelectionRange.new(range_json(state, r), result)
         end
-        result || SelectionRange.new(range_json(state, TextRange.empty(offset(state, pos))))
+        result || SelectionRange.new(range_json(state, TextRange.empty(off)))
       end
     end
 
     private def definition(params : JSON::Any) : Array(Location)
       state = document(params)
       off = offset(state, params["position"])
-      a = analysis(state)
-      paths = a.require_definitions(off)
-      unless paths.empty?
-        zero = Position.new(0_u32, 0_u32)
-        return paths.map { |path| Location.new(@vfs.client_uri(VFS.uri_for(path)), Range.new(zero, zero)) }
-      end
-      if r = locals(state).definition(off)
-        return [Location.new(@vfs.client_uri(state.id), range_json(state, r))]
-      end
-      ivars = type_info(state).ivar_definitions(off)
-      unless ivars.empty?
-        return ivars.compact_map { |s| location_json(IDE::Location.new(s.file, s.item.name_range)) }
-      end
-      sites = type_info(state).method_definitions(off)
-      unless sites.empty?
-        return sites.compact_map { |s| location_json(IDE::Location.new(s.file, s.item.name_range)) }
-      end
-      a.definition(off).compact_map { |loc| location_json(loc) }
+      @session.definition(state, off).compact_map { |loc| location_json(loc) }
     end
 
     private def hover(params : JSON::Any) : Hover?
       state = document(params)
       off = offset(state, params["position"])
-      ti = type_info(state)
-      # A constant first: an enum member's name also carries its
-      # macro-made predicate (`red?`), and a constant is never a method
-      # or accessor name.
-      if hit = ti.const_hover(off, analysis(state))
-        md, r = hit
-        return Hover.new(MarkupContent.new(md), range_json(state, r))
-      end
-      # The name in `property name = "x"` lowers to a class-body local:
-      # the accessor wins.
-      if hit = ti.accessor_macro_hover(off)
-        md, r = hit
-        return Hover.new(MarkupContent.new(md), range_json(state, r))
-      end
-      if hit = ti.local_hover(off)
-        md, r = hit
-        return Hover.new(MarkupContent.new(md), range_json(state, r))
-      end
-      if hit = ti.var_hover(off) || ti.self_hover(off) || ti.def_hover(off) || ti.c_decl_hover(off) || ti.decl_param_hover(off) || ti.literal_hover(off) || ti.key_or_op_hover(off) || ti.method_hover(off)
-        md, r = hit
-        return Hover.new(MarkupContent.new(md), range_json(state, r))
-      end
-      info = analysis(state).hover(off) || return nil
+      info = @session.hover(state, off, aliases: @settings.bool("inlayHints.aliases")) || return nil
       Hover.new(MarkupContent.new(info.markdown), range_json(state, info.range))
     end
 
     private def document_link(params : JSON::Any) : Array(DocumentLink)
       state = document(params)
-      analysis(state).document_links.map do |l|
-        DocumentLink.new(range_json(state, l.range), @vfs.client_uri(VFS.uri_for(l.target)))
+      @session.document_links(state).map do |l|
+        DocumentLink.new(range_json(state, l.range), vfs.client_uri(VFS.uri_for(l.target)))
       end
     end
-
-    LOCAL_KINDS = {
-      HIR::BindingKind::Param      => "parameter",
-      HIR::BindingKind::BlockParam => "block parameter",
-      HIR::BindingKind::BlockArg   => "block argument",
-      HIR::BindingKind::Local      => "local variable",
-      HIR::BindingKind::RescueVar  => "rescued exception",
-      HIR::BindingKind::TypeDecl   => "local variable",
-      HIR::BindingKind::MacroVar   => "macro variable",
-    }
 
     # DocumentHighlightKind: 2 read, 3 write.
     private def document_highlight(params : JSON::Any) : Array(DocumentHighlight)
       state = document(params)
       off = offset(state, params["position"])
-      if tp = analysis(state).type_param_at(off)
-        return IDE::TypeParams.uses(state, tp, index.def_map_for(state.id)).map { |r| DocumentHighlight.new(range_json(state, r), 2) }
-      end
-      locals(state).highlights(off).map do |r|
-        DocumentHighlight.new(range_json(state, r.range), r.kind.read? ? 2 : 3)
+      @session.document_highlights(state, off).map do |h|
+        DocumentHighlight.new(range_json(state, h.range), h.write ? 3 : 2)
       end
     end
 
-    # Locals by binding; methods, types and constants across the
-    # workspace by identity (`IDE::References`). Possible references
-    # (same name, unknown identity) only with
+    # Locals by binding; methods, types and constants across the workspace by
+    # identity (`IDE::References`). Possible references only with
     # `initializationOptions.references.includePossible`.
     private def references(params : JSON::Any) : Array(Location)
       state = document(params)
       off = offset(state, params["position"])
       include_decl = params.dig?("context", "includeDeclaration").try(&.as_bool) != false
-      local = def_name_at?(state, off) ? [] of HIR::Reference : locals(state).references(off, include_decl)
-      unless local.empty?
-        return local.map { |r| Location.new(@vfs.client_uri(state.id), range_json(state, r.range)) }
+      refs = begin
+        @session.references(
+          state,
+          off,
+          include_declaration: include_decl,
+          include_possible: include_possible?,
+          max_candidates: max_candidates,
+          on_progress: job_progress_callback,
+        )
+      rescue ex : IDE::CandidateLimit
+        raise ResponseError.new(ErrorCode::RequestFailed, ex.message || "too many candidate files")
       end
-      refs = workspace_references(state, off) || return [] of Location
-      refs.compact_map do |r|
-        next if r.declaration && !include_decl
-        next unless r.exact || include_possible?
-        location_json(IDE::Location.new(r.file, r.range))
-      end
+      refs.compact_map { |r| location_json(IDE::Location.new(r.file, r.range)) }
     end
 
     private def include_possible? : Bool
       @settings.bool("references.includePossible")
     end
 
-    private def workspace_references(state : FileState, off : UInt32) : Array(IDE::Reference)?
-      finder = references_finder
-      ctx = IDE::References::Context.new(state, bodies(state), typing(state))
-      target = finder.target_at(ctx, off) || return nil
-      Job.read(state.id)
-      begin
-        finder.find(target, state.id)
-      rescue ex : IDE::CandidateLimit
-        raise ResponseError.new(ErrorCode::RequestFailed, ex.message || "too many candidate files")
-      end
+    private def max_candidates : Int32
+      @settings.int("budgets.maxCandidates").to_i
     end
 
-    private def references_finder : IDE::References
-      root = index.project.root
-      IDE::References.new(index, ->(file : FileId) do
-        uri = @vfs.uri(file)
-        st = @vfs.file?(uri) || @vfs.load(uri)
-        st.try { |x| IDE::References::Context.new(x, bodies(x), typing(x)) }
-      end, ->(r : IDE::Reference) do
-        path = VFS.path_for(@vfs.uri(r.file)) || @vfs.uri(r.file)
-        line = @vfs.line_index_for(r.file).try { |li| li.position(r.range.start, PositionEncoding::UTF8).line + 1 }
-        "#{Path[path].relative_to(root)}:#{line}"
-      end, ->(progress : String, file : FileId?) do
+    private def job_progress_callback : Proc(String, FileId?, Nil)
+      ->(progress : String, file : FileId?) do
         if job = Job.current
           job.progress = progress unless progress.empty?
           file.try { |f| job.read(f) }
           job.checkpoint
         end
         nil
-      end, ->(file : FileId) { existing_typing(file) }).tap do |f|
-        f.max_candidates = @settings.int("budgets.maxCandidates").to_i
       end
     end
 
     private def prepare_rename(params : JSON::Any) : PrepareRenameResult
       state = document(params)
       off = offset(state, params["position"])
-      if !def_name_at?(state, off) && (hit = locals(state).prepare_rename(off))
-        r, name = hit
-        return PrepareRenameResult.new(range_json(state, r), name)
+      outcome = begin
+        @session.prepare_rename(state, off, max_candidates: max_candidates, on_progress: job_progress_callback)
+      rescue ex : IDE::CandidateLimit
+        raise ResponseError.new(ErrorCode::RequestFailed, ex.message || "too many candidate files")
       end
-      plan = rename_plan(state, off, nil, search: false)
-      if err = plan.error
+      if err = outcome.error
         raise ResponseError.new(ErrorCode::InvalidRequest, err)
       end
-      r = plan.range || raise ResponseError.new(ErrorCode::InvalidRequest, "nothing to rename here")
-      PrepareRenameResult.new(range_json(state, r), state.text.byte_slice(r.start, r.size))
+      r = outcome.range || raise ResponseError.new(ErrorCode::InvalidRequest, "nothing to rename here")
+      PrepareRenameResult.new(range_json(state, r), outcome.placeholder || state.text.byte_slice(r.start, r.size))
     end
 
     private def rename(params : JSON::Any) : WorkspaceEdit
       state = document(params)
       off = offset(state, params["position"])
       new_name = params["newName"].as_s
-      if !def_name_at?(state, off) && locals(state).prepare_rename(off)
-        unless IDE::Locals.valid_local?(new_name)
-          raise ResponseError.new(ErrorCode::InvalidParams, "#{new_name.inspect} is not a valid local variable name")
-        end
-        edits = locals(state).rename(off, new_name) ||
-                raise ResponseError.new(ErrorCode::InvalidRequest, "cannot rename this symbol")
-        return WorkspaceEdit.new({@vfs.client_uri(state.id) => edits.map { |(r, t)| TextEdit.new(range_json(state, r), t) }})
+      outcome = begin
+        @session.rename(state, off, new_name, max_candidates: max_candidates, on_progress: job_progress_callback)
+      rescue ex : IDE::CandidateLimit
+        raise ResponseError.new(ErrorCode::RequestFailed, ex.message || "too many candidate files")
       end
-      plan = rename_plan(state, off, new_name)
-      if err = plan.error
-        raise ResponseError.new(ErrorCode::InvalidRequest, err)
+      if err = outcome.error
+        code = outcome.invalid_name ? ErrorCode::InvalidParams : ErrorCode::InvalidRequest
+        raise ResponseError.new(code, err)
       end
       changes = {} of String => Array(TextEdit)
-      plan.edits.not_nil!.each do |r|
-        loc = location_json(IDE::Location.new(r.file, r.range)) || next
-        (changes[loc.uri] ||= [] of TextEdit) << TextEdit.new(loc.range, new_name)
+      outcome.edits.not_nil!.each do |file, edits|
+        uri = vfs.client_uri(file)
+        li = vfs.line_index_for(file) || next
+        list = changes[uri] ||= [] of TextEdit
+        edits.each { |(r, text)| list << TextEdit.new(range_json(li, r), text) }
       end
       WorkspaceEdit.new(changes)
-    end
-
-    private def def_name_at?(state : FileState, off : UInt32) : Bool
-      references_finder.def_name_at?(IDE::References::Context.new(state, bodies(state), typing(state)), off)
-    end
-
-    private def rename_plan(state : FileState, off : UInt32, new_name : String?, search = true) : IDE::References::RenamePlan
-      ctx = IDE::References::Context.new(state, bodies(state), typing(state))
-      Job.read(state.id)
-      references_finder.rename_plan(ctx, off, new_name, search)
-    rescue ex : IDE::CandidateLimit
-      raise ResponseError.new(ErrorCode::RequestFailed, ex.message || "too many candidate files")
     end
 
     private def semantic_tokens(params : JSON::Any, range : JSON::Any?) : SemanticTokens
@@ -350,9 +260,7 @@ module Opal::LSP
       byte_range = range.try do |r|
         TextRange.new(offset(state, r["start"]), offset(state, r["end"]))
       end
-      stdlib = index.project.stdlib_dir
-      is_std = ->(f : FileId) { !!stdlib && (VFS.path_for(@vfs.uri(f)) || "").starts_with?(stdlib.not_nil!) }
-      tokens = IDE::SemanticTokens.new(state, bodies(state), index.def_map_for(state.id), is_std).tokens(byte_range)
+      tokens = @session.semantic_tokens(state, byte_range)
       SemanticTokens.new(IDE::SemanticTokens.encode(tokens, state.line_index, @encoding))
     end
 
@@ -373,7 +281,7 @@ module Opal::LSP
         definition_snippets: @settings.bool("completion.definitionSnippets"),
         control_flow_snippets: @settings.bool("completion.controlFlowSnippets"))
       trigger = params.dig?("context", "triggerCharacter").try(&.as_s?)
-      items = IDE::Completion.new(state, index, typing(state), opts).complete(off, trigger)
+      items = @session.completion(state, off, opts, trigger)
       CompletionList.new(
         is_incomplete: items.size >= IDE::Completion::MAX_ITEMS,
         items: items.map { |i| completion_item_json(state, i) },
@@ -409,83 +317,56 @@ module Opal::LSP
       @client_capabilities.dig?("textDocument", "completion", "completionItem", "snippetSupport").try(&.as_bool?) || false
     end
 
-    private def navigation(state : FileState) : IDE::Navigation
-      IDE::Navigation.new(state, bodies(state), typing(state), analysis(state))
-    end
-
     private def implementation(params : JSON::Any)
       state = document(params)
       off = offset(state, params["position"])
-      navigation(state).implementations(off).compact_map { |s| location_json(IDE::Location.new(s.file, s.item.name_range)) }
+      @session.implementation(state, off).compact_map { |loc| location_json(loc) }
     end
 
     private def type_definition(params : JSON::Any)
       state = document(params)
       off = offset(state, params["position"])
-      idx = index
-      navigation(state).type_definitions(off, ->(f : FileId) { idx.library_file?(f) }).compact_map { |s| location_json(IDE::Location.new(s.file, s.item.name_range)) }
+      @session.type_definition(state, off).compact_map { |loc| location_json(loc) }
     end
 
     private def prepare_call_hierarchy(params : JSON::Any)
       state = document(params)
       off = offset(state, params["position"])
-      nav = navigation(state)
-      item = nav.call_item_at(off)
-      if item.nil? && (hit = type_info(state).call_at(off))
-        # On a call: its resolved targets.
-        _, matches, _ = hit
-        map = index.def_map_for(state.id)
-        return matches.first(10).compact_map { |m| call_item_json(IDE::CallItem.new(m.site, m.owner), map) }
-      end
-      item ? [call_item_json(item, index.def_map_for(state.id))].compact : nil
+      res = @session.prepare_call_hierarchy(state, off) || return nil
+      items, map = res
+      items.compact_map { |it| call_item_json(it, map) }
     end
 
     private def outgoing_calls(params : JSON::Any) : Array(CallHierarchyOutgoingCall)
       data = params["item"]["data"]?
       uri = params["item"]["uri"].as_s
-      state = @vfs.file?(uri) || @vfs.load(uri) || return [] of CallHierarchyOutgoingCall
+      state = @session.document(uri) || return [] of CallHierarchyOutgoingCall
       start = data.try(&.["start"]?.try(&.as_i64.to_u32)) || offset(state, params["item"]["selectionRange"]["start"])
-      nav = navigation(state)
-      item = nav.call_item_at(start + 1) || return [] of CallHierarchyOutgoingCall
-      nav.outgoing_calls(item).compact_map do |c|
-        to = call_item_json(c.target, index.def_map_for(state.id)) || next
+      calls, map = @session.outgoing_calls(state, start)
+      calls.compact_map do |c|
+        to = call_item_json(c.target, map) || next
         CallHierarchyOutgoingCall.new(to, c.ranges.map { |r| range_json(state, r) })
       end
     end
 
-    # Callers of the def in *item*: exact references grouped by the def
-    # (or file body) that contains them.
     private def incoming_calls(params : JSON::Any) : Array(CallHierarchyIncomingCall)
       data = params["item"]["data"]?
       uri = params["item"]["uri"].as_s
-      state = @vfs.file?(uri) || @vfs.load(uri) || return [] of CallHierarchyIncomingCall
+      state = @session.document(uri) || return [] of CallHierarchyIncomingCall
       start = data.try(&.["start"]?.try(&.as_i64.to_u32)) || offset(state, params["item"]["selectionRange"]["start"])
-      item = navigation(state).call_item_at(start + 1) || return [] of CallHierarchyIncomingCall
-      finder = references_finder
-      target = IDE::MethodTarget.new(item.site.item.name, [item.site], item.owner)
-      groups = {} of {FileId, UInt32} => {IDE::CallItem?, FileState, Array(TextRange)}
-      Job.read(state.id)
-      refs = begin
-        finder.find(target, state.id)
+      groups = begin
+        @session.incoming_calls(state, start, max_candidates: max_candidates, on_progress: job_progress_callback)
       rescue ex : IDE::CandidateLimit
         raise ResponseError.new(ErrorCode::RequestFailed, ex.message || "too many candidate files")
       end
-      refs.each do |r|
-        next if r.declaration || !r.exact
-        st = @vfs.file?(@vfs.uri(r.file)) || @vfs.load(@vfs.uri(r.file)) || next
-        caller = navigation(st).call_item_at(r.range.start)
-        key = {r.file, caller.try(&.site.item.range.start) || 0_u32}
-        g = groups[key] ||= {caller, st, [] of TextRange}
-        g[2] << r.range
-      end
-      groups.values.compact_map do |(caller, st, ranges)|
-        from = if caller
-                 call_item_json(caller, index.def_map_for(st.id))
+      groups.compact_map do |g|
+        from = if caller = g.caller
+                 call_item_json(caller, g.def_map)
                else
-                 file_item_json(st)
+                 file_item_json(g.file)
                end
         from || next
-        CallHierarchyIncomingCall.new(from, ranges.map { |r| range_json(st, r) })
+        CallHierarchyIncomingCall.new(from, g.ranges.map { |r| range_json(g.file, r) })
       end
     end
 
@@ -496,7 +377,7 @@ module Opal::LSP
         name: File.basename(path),
         kind: 1, # File
         detail: "top level",
-        uri: @vfs.client_uri(state.id),
+        uri: vfs.client_uri(state.id),
         range: range_json(state, TextRange.new(0_u32, state.text.bytesize.to_u32)),
         selection_range: range_json(state, TextRange.new(0_u32, 0_u32)),
         data: CallHierarchyItemData.new(-1_i64),
@@ -508,33 +389,18 @@ module Opal::LSP
     private def prepare_type_hierarchy(params : JSON::Any) : Array(TypeHierarchyItem)?
       state = document(params)
       off = offset(state, params["position"])
-      target = references_finder.target_at(IDE::References::Context.new(state, bodies(state), typing(state)), off)
-      return nil unless target.is_a?(IDE::PathTarget) && target.type?
-      map = index.def_map_for(state.id)
-      priv_file = target.sites.first?.try { |s| map.file_private_owner(map.namespace_at(s.file, s.item.name_range.start)) }
-      id = if priv_file
-             map.lookup_path(target.full_name, Semantics::DefMap::PROGRAM, file: priv_file, include_private: true)
-           else
-             map.lookup_path("::" + target.full_name, include_private: true)
-           end || return nil
-      [type_item_json(map, id, state.id)].compact
+      entry = @session.prepare_type_hierarchy(state, off, max_candidates: max_candidates, on_progress: job_progress_callback) || return nil
+      item = type_item_json(entry) || return nil
+      [item]
     end
 
     private def type_hierarchy(params : JSON::Any, super is_super : Bool) : Array(TypeHierarchyItem)
       data = params["item"]["data"]
       file = FileId.new(data["file"].as_i.to_u32)
-      map = index.def_map_for(file)
-      id = if pf = data["private_file"]?.try(&.as_i?)
-             map.lookup_path(data["name"].as_s, Semantics::DefMap::PROGRAM, file: FileId.new(pf.to_u32), include_private: true)
-           else
-             map.lookup_path("::" + data["name"].as_s, include_private: true)
-           end || return [] of TypeHierarchyItem
-      related = if is_super
-                  (map.includes(id) + [map.superclass(id)].compact).uniq
-                else
-                  map.subtypes(id)
-                end
-      related.compact_map { |t| type_item_json(map, t, file) }
+      name = data["name"].as_s
+      private_file = data["private_file"]?.try(&.as_i?).try { |pf| FileId.new(pf.to_u32) }
+      entries = is_super ? @session.type_hierarchy_supertypes(file, name, private_file) : @session.type_hierarchy_subtypes(file, name, private_file)
+      entries.compact_map { |e| type_item_json(e) }
     end
 
     TYPE_SYMBOL_KINDS = {
@@ -543,29 +409,25 @@ module Opal::LSP
       Semantics::TypeKind::CStruct => 23, Semantics::TypeKind::CUnion => 23,
     }
 
-    # *view_file*: a file of the program the type is seen from (items of
-    # one hierarchy all come from that view's DefMap).
-    private def type_item_json(map : Semantics::DefMap, id : Semantics::TypeId, view_file : FileId) : TypeHierarchyItem?
-      info = map[id]
-      sites = info.declaration_sites
-      site = sites.first? || return nil
+    private def type_item_json(entry : IDE::TypeHierarchyEntry) : TypeHierarchyItem?
+      site = entry.site
       loc = location_json(IDE::Location.new(site.file, site.item.name_range)) || return nil
       whole = location_json(IDE::Location.new(site.file, site.item.range)) || return nil
       TypeHierarchyItem.new(
-        name: info.full_name,
-        kind: TYPE_SYMBOL_KINDS[info.kind]? || 5,
-        detail: sites.size > 1 ? "#{sites.size} declarations" : nil,
+        name: entry.name,
+        kind: TYPE_SYMBOL_KINDS[entry.kind]? || 5,
+        detail: entry.declaration_count > 1 ? "#{entry.declaration_count} declarations" : nil,
         uri: loc.uri,
         range: whole.range,
         selection_range: loc.range,
-        data: TypeHierarchyItemData.new(info.full_name, view_file.value, map.file_private_owner(id).try(&.value)),
+        data: TypeHierarchyItemData.new(entry.name, entry.view_file.value, entry.private_file.try(&.value)),
       )
     end
 
     # *map*: the DefMap the item's owner TypeId comes from.
     private def call_item_json(item : IDE::CallItem, map : Semantics::DefMap) : CallHierarchyItem?
-      uri = @vfs.client_uri(item.site.file)
-      state = @vfs.file?(@vfs.uri(item.site.file)) || @vfs.load(@vfs.uri(item.site.file)) || return nil
+      uri = vfs.client_uri(item.site.file)
+      state = @session.document(vfs.uri(item.site.file)) || return nil
       it = item.site.item
       owner = map[item.owner].full_name
       CallHierarchyItem.new(
@@ -582,7 +444,7 @@ module Opal::LSP
     private def signature_help(params : JSON::Any) : SignatureHelp?
       state = document(params)
       off = offset(state, params["position"])
-      res = IDE::SignatureHelp.new(state, typing(state)).help(off) || return nil
+      res = @session.signature_help(state, off) || return nil
       sigs = res.signatures.map do |s|
         SignatureInformation.new(
           label: s.label,
@@ -607,7 +469,7 @@ module Opal::LSP
         @settings.bool("inlayHints.returnTypes"), @settings.bool("inlayHints.aliases"), @settings.bool("inlayHints.ivars"),
         @settings.int("inlayHints.maxTypeLength").clamp(0_i64, Int32::MAX.to_i64).to_i32,
         @settings.bool("inlayHints.shortenTypes"))
-      type_info(state).inlay_hints(range, kinds).map do |h|
+      @session.inlay_hints(state, range, kinds).map do |h|
         p = state.line_index.position(h.offset, @encoding)
         InlayHint.new(Position.new(p.line, p.column), h.label)
       end
@@ -615,108 +477,21 @@ module Opal::LSP
 
     # -- helpers --------------------------------------------------------------
 
-    # Typing state per DefMap (one per program view): a new map
-    # (declarations changed) means a fresh type table and caches.
-    @typings = {} of UInt64 => {Semantics::DefMap, IDE::Typing}
-    @typing_sources = IDE::Typing::SourceCache.new
-    @typing_created = 0_i64
-    @typing_discarded = 0_i64
-    @typing_summaries_discarded = 0_i64
-    @typing_selective_invalidations = 0_i64
-    @typing_summaries_invalidated = 0_i64
-
-    private def prune_dead_typings : Nil
-      @typings.reject! do |_, (m, t)|
-        dead = @indexes.none?(&.live_map?(m))
-        if dead
-          @typing_discarded += 1
-          @typing_summaries_discarded += t.summaries.size
-        end
-        dead
-      end
-    end
-
-    private def clear_all_typings : Nil
-      @typings.each_value do |(_, t)|
-        @typing_discarded += 1
-        @typing_summaries_discarded += t.summaries.size
-      end
-      @typings.clear
-    end
-
     private def typing_churn_stats
-      {
-        created:                 @typing_created,
-        discarded:               @typing_discarded,
-        summaries_discarded:     @typing_summaries_discarded,
-        selective_invalidations: @typing_selective_invalidations,
-        summaries_invalidated:   @typing_summaries_invalidated,
-      }
+      @session.typing_churn_stats
     end
 
     private def reset_typing_perf_telemetry : Nil
-      @typing_created = 0_i64
-      @typing_discarded = 0_i64
-      @typing_summaries_discarded = 0_i64
-      @typing_selective_invalidations = 0_i64
-      @typing_summaries_invalidated = 0_i64
-    end
-
-    private def typing(file : FileId) : IDE::Typing
-      map = index.def_map_for(file)
-      key = map.object_id
-      if (t = @typings[key]?) && t[0].same?(map)
-        return t[1]
-      end
-      # Drop typings of maps no view uses any more (declarations changed).
-      # Live views keep theirs: a references search walks many views, and
-      # evicting by count threw their summary caches away every search.
-      prune_dead_typings
-      @typing_created += 1
-      @typings[key] = {map, IDE::Typing.new(map, @vfs, index.project.crystal_version, sources: @typing_sources)}
-      @typings[key][1]
+      @session.reset_typing_perf_telemetry
     end
 
     private def typing(state : FileState) : IDE::Typing
-      typing(state.id)
-    end
-
-    # Existing live `IDE::Typing` for *file* without building a new DefMap.
-    private def existing_typing(file : FileId) : IDE::Typing?
-      map = index.built_def_map_for?(file) || return nil
-      if (t = @typings[map.object_id]?) && t[0].same?(map)
-        t[1]
-      end
-    end
-
-    private def type_info(state : FileState) : IDE::TypeInfo
-      IDE::TypeInfo.new(state, bodies(state), typing(state)).tap do |t|
-        t.aliases = @settings.bool("inlayHints.aliases")
-        t.stdlib_dir = index.project.stdlib_dir
-      end
-    end
-
-    @body_cache = IDE::BodyCache.new
-
-    private def bodies(state : FileState) : IDE::Bodies
-      @body_cache.for(state)
-    end
-
-    private def evict_bodies(id : FileId) : Nil
-      @body_cache.evict(id)
-    end
-
-    private def locals(state : FileState) : IDE::Locals
-      IDE::Locals.new(state, bodies(state))
-    end
-
-    private def analysis(state : FileState) : IDE::Analysis
-      IDE::Analysis.new(state, index, index.def_map_for(state.id))
+      @session.typing(state, index)
     end
 
     private def document(params : JSON::Any) : FileState
       uri = params.dig("textDocument", "uri").as_s
-      @vfs.file?(uri) || @vfs.load(uri) ||
+      @session.document(uri) ||
         raise ResponseError.new(ErrorCode::InvalidParams, "unknown document #{uri}")
     end
 
@@ -734,10 +509,13 @@ module Opal::LSP
       Range.new(Position.new(a.line, a.column), Position.new(b.line, b.column))
     end
 
-    # Converts using the target file's text: open buffer, else disk.
     private def location_json(loc : IDE::Location) : Location?
-      index = @vfs.line_index_for(loc.file) || return nil
-      Location.new(@vfs.client_uri(loc.file), range_json(index, loc.range))
+      if loc.range.start == 0_u32 && loc.range.end == 0_u32
+        zero = Position.new(0_u32, 0_u32)
+        return Location.new(vfs.client_uri(loc.file), Range.new(zero, zero))
+      end
+      index = vfs.line_index_for(loc.file) || return nil
+      Location.new(vfs.client_uri(loc.file), range_json(index, loc.range))
     end
   end
 end

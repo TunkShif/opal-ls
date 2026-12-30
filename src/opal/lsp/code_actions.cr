@@ -22,9 +22,9 @@ module Opal::LSP
       only = params.dig?("context", "only").try(&.as_a?).try &.map(&.as_s)
       if only.nil? || only.any? { |k| "refactor.rewrite".starts_with?(k) }
         start = offset(state, params["range"]["start"])
-        case r = IDE::BlockForm.convert(state, start)
+        case r = @session.block_form_refactor(state, start)
         when IDE::BlockForm::Edit
-          edit = WorkspaceEdit.new({@vfs.client_uri(state.id) => [TextEdit.new(range_json(state, r.range), r.text)]})
+          edit = WorkspaceEdit.new({vfs.client_uri(state.id) => [TextEdit.new(range_json(state, r.range), r.text)]})
           actions << CodeAction.new(r.title, "refactor.rewrite", edit: edit)
         when String
           actions << CodeAction.new("Convert block form", "refactor.rewrite", disabled: CodeActionDisabled.new(r))
@@ -35,7 +35,7 @@ module Opal::LSP
         next unless d["source"]?.try(&.as_s?) == "crystal"
         message = d["message"]?.try(&.as_s?) || next
         if m = message.match(/Did you mean '([^']+)'\?/)
-          actions << quick_fix("Replace with '#{m[1]}'", d, @vfs.client_uri(state.id), parse_range(d["range"]), m[1], preferred: true)
+          actions << quick_fix("Replace with '#{m[1]}'", d, vfs.client_uri(state.id), parse_range(d["range"]), m[1], preferred: true)
         end
         if m = message.match(/\Aundefined constant ([A-Z][\w:]*)/)
           require_actions(state, m[1]).each { |a| actions << a.to_code_action(d) }
@@ -74,7 +74,7 @@ module Opal::LSP
         next unless entry.items.items.any? { |i| (i.kind.namespace? || i.kind.alias? || i.kind.constant?) && (i.header.try(&.path.first?) || i.name) == head }
         rel = Path[entry.path].relative_to(dir).to_s.rchop(".cr")
         rel = "./#{rel}" unless rel.starts_with?('.')
-        found << RequireAction.new(%(Add require "#{rel}"), @vfs.client_uri(state.id), require_insert(state), %(require "#{rel}"\n))
+        found << RequireAction.new(%(Add require "#{rel}"), vfs.client_uri(state.id), require_insert(state), %(require "#{rel}"\n))
       end
       found.sort_by(&.title).first(5)
     end

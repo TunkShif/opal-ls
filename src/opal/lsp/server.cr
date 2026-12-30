@@ -4,9 +4,8 @@ require "./json_rpc"
 require "./job"
 require "./progress"
 require "./settings"
-require "../workspace/vfs"
+require "../ide/session"
 require "../version"
-require "../workspace/index"
 require "../workspace/compiler_facts"
 require "../cache"
 require "../compiler/project_detect"
@@ -43,13 +42,10 @@ module Opal::LSP
     end
 
     getter state = State::Uninitialized
-    getter vfs = VFS.new
+    getter session = IDE::Session.new
     getter encoding = PositionEncoding::UTF16
     # Process exit code once `exit` arrives: 0 after shutdown, else 1.
     getter exit_code : Int32? = nil
-    # One index per workspace root, in root order; the first is the
-    # primary one (`Server#index` outside a request).
-    getter indexes = [] of Workspace::Index
     # Overridable for tests: builds the project for a workspace root.
     property project_factory : Proc(String, Workspace::Project) = ->(root : String) { Workspace::Project.detect(root) }
     property index_workers : Int32? = nil
@@ -65,68 +61,48 @@ module Opal::LSP
     def initialize(@transport : Transport)
     end
 
+    def vfs : VFS
+      @session.vfs
+    end
+
+    # One index per workspace root, in root order; the first is the
+    # primary one (`Server#index` outside a request).
+    def indexes : Array(Workspace::Index)
+      @session.indexes
+    end
+
     # The index the current request is answered from (`#with_index`),
     # else the primary one.
     def index : Workspace::Index
-      @scoped[Fiber.current.object_id]? || primary_index
+      @session.index? || raise ResponseError.new(ErrorCode::ServerNotInitialized, "workspace not indexed")
     end
 
     def primary_index : Workspace::Index
-      @indexes.first? || raise ResponseError.new(ErrorCode::ServerNotInitialized, "workspace not indexed")
+      @session.primary_index? || raise ResponseError.new(ErrorCode::ServerNotInitialized, "workspace not indexed")
     end
-
-    # Index per fiber: requests and jobs run on their own fibers, so a
-    # job that yields keeps its index while others answer from theirs.
-    @scoped = {} of UInt64 => Workspace::Index
-    # Index of the last workspace document a request came from: answers
-    # for files under no root (a stdlib file opened by go-to-definition).
-    @last_index : Workspace::Index? = nil
 
     # Runs the block with *idx* as `#index` on this fiber.
     def with_index(idx : Workspace::Index, & : -> T) : T forall T
-      fid = Fiber.current.object_id
-      prev = @scoped[fid]?
-      @scoped[fid] = idx
-      begin
-        yield
-      ensure
-        prev ? (@scoped[fid] = prev) : @scoped.delete(fid)
-      end
+      @session.with_index(idx) { yield }
     end
 
     # The index whose root holds *path* (longest root: a nested folder
     # wins over its parent).
     def owner_index(path : String) : Workspace::Index?
-      best = nil.as(Workspace::Index?)
-      @indexes.each do |i|
-        root = i.project.root
-        next unless path.starts_with?(root.ends_with?('/') ? root : root + "/")
-        best = i if best.nil? || root.size > best.project.root.size
-      end
-      best
+      @session.owner_index(path)
     end
 
     # The index that answers for *file*: its root's, else the last used
     # one when it has the file, else the first that has it, else the
     # primary one.
     def index_for(file : FileId) : Workspace::Index
-      if (path = VFS.path_for(@vfs.uri(file))) && (own = owner_index(path))
-        return own
-      end
-      if (last = @last_index) && last.entry?(file) && @indexes.includes?(last)
-        return last
-      end
-      @indexes.find(&.entry?(file)) || primary_index
+      @session.index_for(file)
     end
 
     # Indexes to update when *file* changes: its root's and every index
     # that has it (the primary one for a file nobody has yet).
     private def indexes_touching(file : FileId) : Array(Workspace::Index)
-      return [] of Workspace::Index if @indexes.empty?
-      own = VFS.path_for(@vfs.uri(file)).try { |p| owner_index(p) }
-      list = @indexes.select { |i| i.same?(own) || i.entry?(file) }
-      list << primary_index if list.empty?
-      list
+      @session.indexes_touching(file)
     end
 
     def run : Int32
@@ -171,20 +147,10 @@ module Opal::LSP
     private def canonicalize(msg : Message) : Nil
       doc = msg.params.as_h?.try(&.["textDocument"]?).try(&.as_h?) || return
       uri = doc["uri"]?.try(&.as_s?) || return
-      alias_document(uri)
-      @vfs.remember_client_uri(uri) if msg.method == "textDocument/didOpen"
-      canonical = @vfs.canonical_uri(uri)
+      @session.alias_document(uri)
+      vfs.remember_client_uri(uri) if msg.method == "textDocument/didOpen"
+      canonical = vfs.canonical_uri(uri)
       doc["uri"] = JSON::Any.new(canonical) unless canonical == uri
-    end
-
-    private def alias_document(uri : String) : Nil
-      return if @indexes.empty?
-      path = VFS.path_for(@vfs.canonical_uri(uri)) || return
-      return if owner_index(path)
-      real = File.realpath(path) rescue return
-      return if real == path
-      target = @vfs.canonical_uri(VFS.uri_for(real))
-      @vfs.alias_file(uri, target) if VFS.path_for(target).try { |p| owner_index(p) }
     end
 
     # Requests that may search the whole program.
@@ -275,7 +241,7 @@ module Opal::LSP
     # Cancels jobs that read *file* (its contents changed under them).
     private def cancel_jobs_reading(file : FileId) : Nil
       @jobs.each_value do |j|
-        j.cancel(ErrorCode::ContentModified, "#{@vfs.uri(file).split('/').last} changed during #{j.method.split('/').last}") if j.read?(file)
+        j.cancel(ErrorCode::ContentModified, "#{vfs.uri(file).split('/').last} changed during #{j.method.split('/').last}") if j.read?(file)
       end
     end
 
@@ -293,7 +259,7 @@ module Opal::LSP
       detail : String? = nil,
     ) : Nil
       if decls_changed
-        path = VFS.path_for(@vfs.uri(file)) || @vfs.uri(file)
+        path = VFS.path_for(vfs.uri(file)) || vfs.uri(file)
         warmup_restart(trigger, file: path, reason: reason, detail: detail)
       end
       return if @jobs.empty?
@@ -341,7 +307,7 @@ module Opal::LSP
 
       case method
       when "initialize"       then initialize_request(params)
-      when "shutdown"         then @state = State::ShuttingDown; stop_compiler; @warmup_generation += 1; end_all_progress; @indexes.each(&.flush_cache); nil
+      when "shutdown"         then @state = State::ShuttingDown; stop_compiler; @warmup_generation += 1; end_all_progress; indexes.each(&.flush_cache); nil
       when "opal/syntaxTree"  then syntax_tree(params)
       when "opal/expandMacro" then expand_macro(params)
       when "opal/clearCache"  then clear_cache(params)
@@ -356,15 +322,15 @@ module Opal::LSP
     # The index for a request on a document (or a hierarchy item); nil
     # for workspace-wide requests.
     private def request_index(method : String, params : JSON::Any) : Workspace::Index?
-      return nil if @indexes.size <= 1
+      return nil if indexes.size <= 1
       file = if method.starts_with?("typeHierarchy/") && (f = params.dig?("item", "data", "file").try(&.as_i64?))
                FileId.new(f.to_u32)
              elsif uri = params.dig?("textDocument", "uri").try(&.as_s?) || params.dig?("item", "uri").try(&.as_s?)
-               @vfs.id_for(uri)
+               vfs.id_for(uri)
              end
       return nil unless file
-      idx = index_for(file)
-      @last_index = idx if VFS.path_for(@vfs.uri(file)).try { |p| owner_index(p) }
+      idx = @session.index_for(file)
+      @session.remember_last_index(file, idx)
       idx
     end
 
@@ -463,7 +429,7 @@ module Opal::LSP
     @loaded = false
 
     private def load_index(token : ProgressToken? = nil) : Nil
-      return unless @indexes.empty?
+      return unless indexes.empty?
       @loaded = true
       progress = start_progress("Indexing workspace", token: token, await_create: false)
       begin
@@ -507,71 +473,49 @@ module Opal::LSP
         end
       end
       # Keep the indexes in root order (the primary one first).
-      @indexes.sort_by! { |i| @roots.index(i.project.root) || @roots.size }
+      @session.sort_roots!(@roots)
       warmup_restart(WarmupRestartTrigger::Folders) unless fresh.empty?
     end
 
     # Drops a root's index, its typings and its diagnostics.
     private def remove_root(root : String) : Nil
-      idx = @indexes.find { |i| i.project.root == root } || return
-      idx.flush_cache
-      @indexes.delete(idx)
-      @last_index = nil if @last_index.same?(idx)
-      prune_dead_typings
+      @session.remove_root(root) || return
       # A job on the dropped index answers from stale views.
       @jobs.each_value { |j| j.cancel(ErrorCode::ContentModified, "workspace folder removed during #{j.method.split('/').last}") }
       forget_root(root)
       @warned_capped_roots.delete(root)
       @warned_entry_roots.delete(root)
-      # Open buffers of the root now belong to the index that answers
-      # for them (a view of their own, or another root's).
-      @vfs.snapshot.files.each do |f|
-        next unless f.overlay? && VFS.path_for(f.uri).try(&.starts_with?(root.ends_with?('/') ? root : root + "/"))
-        indexes_touching(f.id).each(&.update(f))
-      end
       Log.info { "removed root #{root}" }
     end
 
     # Indexes one root. Library files another index has already parsed
     # are reused (`Index#seed`).
     private def add_root(root : String, progress : ProgressHandle? = nil) : Workspace::Index
-      # Clients may name the folder through a symlink and its files by
-      # real path (Neovim on macOS: `/var/...` vs `/private/var/...`).
-      @vfs.claim(root)
-      if (real = (File.realpath(root) rescue nil)) && real != root
-        @vfs.alias_dir(real, root)
-      end
       prefix = @roots.size > 1 ? "#{File.basename(root)}: " : ""
       on_file = progress ? ->(n : Int32) { progress.report("#{prefix}#{n} files") } : nil
+      before_def_map = progress ? ->(_i : Workspace::Index) { progress.report("#{prefix}Building DefMap", force: true); nil } : nil
       idx = nil.as(Workspace::Index?)
       elapsed = Time.measure do
         project = @project_factory.call(root)
         project.configured_entries = configured_entries_for(root)
-        i = Workspace::Index.new(project, @vfs)
-        apply_expansion_budgets(i)
-        i.on_def_map_capped = ->(stats : Semantics::BuildStats) { warn_def_map_capped(root, stats) }
-        i.on_build_yield = -> { build_yield_checkpoint }
-        if Log.level <= ::Log::Severity::Debug
-          i.on_facts_delta = ->(delta : Workspace::FactsDelta) do
-            Log.debug { "compiler facts delta (#{root}): #{delta.summary}" } unless delta.empty?
-          end
-        end
-        attach_cache(i, project) if cache_enabled?
-        unless @indexes.empty?
-          seed = {} of String => {Int64, Int64, Items::ItemTree}
-          @indexes.each { |o| seed.merge!(o.library_trees) }
-          i.seed = seed
-        end
-        workers = @index_workers
-        workers ? i.load(workers, on_file) : i.load(on_file: on_file)
-        i.seed = nil
-        @indexes << i
-        # Open buffers may have arrived before indexing; they win.
-        @vfs.snapshot.files.each { |f| i.update(f) if f.overlay? && indexes_touching(f.id).includes?(i) }
-        progress.try &.report("#{prefix}Building DefMap", force: true)
-        i.def_map # build now rather than on the first request
-        i.flush_expansion_cache
-        idx = i
+        idx = @session.add_root(
+          project,
+          workers: @index_workers,
+          on_file: on_file,
+          before_def_map: before_def_map,
+          configure: ->(i : Workspace::Index) {
+            apply_expansion_budgets(i)
+            i.on_def_map_capped = ->(stats : Semantics::BuildStats) { warn_def_map_capped(root, stats) }
+            i.on_build_yield = -> { build_yield_checkpoint }
+            if Log.level <= ::Log::Severity::Debug
+              i.on_facts_delta = ->(delta : Workspace::FactsDelta) do
+                Log.debug { "compiler facts delta (#{root}): #{delta.summary}" } unless delta.empty?
+              end
+            end
+            attach_cache(i, project) if cache_enabled?
+            nil
+          },
+        )
       end
       idx = idx.not_nil!
       seeded = idx.seeded > 0 ? ", #{idx.seeded} shared" : ""
@@ -639,8 +583,8 @@ module Opal::LSP
     # `opal/clearCache`: drops every root's local cache and the global
     # packs they use, then re-indexes from source.
     private def clear_cache(params : JSON::Any)
-      raise ResponseError.new(ErrorCode::ServerNotInitialized, "workspace not indexed") if @indexes.empty?
-      @indexes.each do |idx|
+      raise ResponseError.new(ErrorCode::ServerNotInitialized, "workspace not indexed") if indexes.empty?
+      indexes.each do |idx|
         idx.store.try do |st|
           st.pack_keys.each do |k|
             File.delete?(st.pack_path(k))
@@ -649,9 +593,7 @@ module Opal::LSP
         end
         Cache::Local.clear(idx.project.root)
       end
-      @indexes.clear
-      @last_index = nil
-      clear_all_typings
+      @session.clear_roots
       @warned_capped_roots.clear
       @warned_entry_roots.clear
       load_index(token: progress_token(params.as_h?.try(&.["workDoneToken"]?)))
@@ -661,11 +603,11 @@ module Opal::LSP
         write_all_facts
         apply_entry_facts
       end
-      @indexes.each do |idx|
+      indexes.each do |idx|
         facts = @stdlib_facts[stdlib_facts_key(idx)]? || next
         idx.store.try(&.write_stdlib_facts(idx.project.target_triple, facts))
       end
-      {cleared: true, files: @indexes.sum(&.size)}
+      {cleared: true, files: indexes.sum(&.size)}
     end
 
     private def cache_enabled? : Bool
@@ -693,7 +635,7 @@ module Opal::LSP
       end
       if changed.includes?("budgets.maxExpansions") || changed.includes?("budgets.macroExpansion")
         @warned_capped_roots.clear
-        @indexes.each { |idx| apply_expansion_budgets(idx) }
+        indexes.each { |idx| apply_expansion_budgets(idx) }
         warmup_restart(WarmupRestartTrigger::Settings, detail: "expansion_budgets")
       end
     end
@@ -782,59 +724,10 @@ module Opal::LSP
 
     # -- text sync ----------------------------------------------------------
 
-    # Updates every touching index first (so `Item#move_to` shifts ranges
-    # before summary re-fingerprinting), then invalidates changed/removed defs
-    # and changed method names on live typings.
-    private def apply_index_update(state : FileState) : {Bool, Semantics::DefMapBuilder::DefChanges?, Workspace::Index::UpdateReason, String?}
-      decls_changed = false
-      merged_removed = [] of UInt64
-      merged_names = Set(String).new
-      reason = Workspace::Index::UpdateReason::Unchanged
-      detail = nil.as(String?)
-      indexes_touching(state.id).each do |idx|
-        changed, def_changes = idx.update_with_changes(state)
-        if changed && !decls_changed
-          reason = idx.last_update_reason
-          detail = idx.last_update_detail
-        elsif !decls_changed && !changed && reason.unchanged?
-          reason = idx.last_update_reason
-          detail = idx.last_update_detail
-        end
-        decls_changed ||= changed
-        if dc = def_changes
-          merged_removed.concat(dc.removed_items)
-          dc.changed_names.each { |n| merged_names << n }
-        end
-      end
-      changes = if merged_removed.empty? && merged_names.empty?
-                  nil
-                else
-                  Semantics::DefMapBuilder::DefChanges.new(merged_removed, merged_names)
-                end
-      prune_dead_typings if decls_changed
-      @typings.each_value do |(m, t)|
-        next unless @indexes.any?(&.map_contains_file?(m, state.id))
-        @typing_selective_invalidations += 1
-        @typing_summaries_invalidated += t.invalidate_summaries(
-          state.id,
-          removed_items: changes.try(&.removed_items),
-          changed_names: changes.try(&.changed_names),
-        )
-      end
-      {decls_changed, changes, reason, detail}
-    end
-
     private def did_open(params : JSON::Any) : Nil
       doc = params["textDocument"]
-      uri = doc["uri"].as_s
-      was_open = @vfs.open?(uri)
-      state = @vfs.open(uri, doc["text"].as_s, doc["version"].as_i64)
-      touching = indexes_touching(state.id)
-      if !was_open && !touching.empty? && touching.all?(&.unchanged_for_open?(state))
-        touching.each(&.record_unchanged_open(state))
-      else
-        apply_index_update(state)
-      end
+      res = @session.open(doc["uri"].as_s, doc["text"].as_s, doc["version"].as_i64)
+      state = res.state.not_nil!
       compiler_opened(state.uri)
       Log.debug { "didOpen #{state.uri} v#{state.version} (#{state.text.bytesize} bytes)" }
     end
@@ -849,93 +742,53 @@ module Opal::LSP
           {nil.as(LineCol?), nil.as(LineCol?), text}
         end
       end
-      state = @vfs.change(doc["uri"].as_s, doc["version"].as_i64, changes, @encoding)
-      @typing_sources.evict_file(state.id)
-      @typings.each_value { |(_, t)| t.evict_file(state.id, keep_revision: state.revision) }
-      decls_changed, def_changes, update_reason, update_detail = apply_index_update(state)
+      res = @session.change(doc["uri"].as_s, doc["version"].as_i64, changes, @encoding)
+      state = res.state.not_nil!
       edited(
         state.id,
-        decls_changed,
-        cancel_all_jobs: decls_changed || !def_changes.nil?,
-        reason: update_reason.snake_name,
-        detail: update_detail,
+        res.decls_changed,
+        cancel_all_jobs: res.decls_changed || !res.def_changes.nil?,
+        reason: res.reason.snake_name,
+        detail: res.detail,
       )
       Log.debug do
         ranges = state.tree.changed_ranges.try(&.join(", ")) || "full"
-        reason_str = update_detail ? "#{update_reason.snake_name}(#{update_detail})" : update_reason.snake_name
-        "didChange #{state.uri} v#{state.version}: #{changes.size} edit(s), changed [#{ranges}], error=#{state.tree.has_error?}, decls_changed=#{decls_changed}, reason=#{reason_str}"
+        reason_str = res.detail ? "#{res.reason.snake_name}(#{res.detail})" : res.reason.snake_name
+        "didChange #{state.uri} v#{state.version}: #{changes.size} edit(s), changed [#{ranges}], error=#{state.tree.has_error?}, decls_changed=#{res.decls_changed}, reason=#{reason_str}"
       end
     end
 
     private def did_close(params : JSON::Any) : Nil
       uri = params["textDocument"]["uri"].as_s
-      closed_text = @vfs.file?(uri).try(&.text)
-      @vfs.close(uri, reload: false)
-      closed_id = @vfs.id_for(uri)
-      evict_bodies(closed_id)
-      @typing_sources.evict_file(closed_id)
-      # Back to the disk contents (or forget an unsaved untitled buffer).
-      return if @indexes.empty?
-      path = VFS.path_for(@vfs.uri(closed_id))
-      if path && File.file?(path)
-        disk_text = begin
-          File.read(path)
-        rescue File::Error | IO::Error
-          nil
-        end
-        if closed_text && disk_text && disk_text == closed_text
-          # Disk matches what was already indexed: skip re-parsing and do not
-          # pin the closed file in VFS#@disk.
-          keep_rev = @vfs.current_revision_of(closed_id)
-          @typings.each_value { |(_, t)| t.evict_file(closed_id, keep_revision: keep_rev == 0_u64 ? nil : keep_rev) }
-        elsif state = @vfs.read_transient(uri)
-          begin
-            @typings.each_value { |(_, t)| t.evict_file(closed_id, keep_revision: state.revision) }
-            decls_changed, def_changes, update_reason, update_detail = apply_index_update(state)
-            edited(
-              state.id,
-              decls_changed,
-              cancel_all_jobs: decls_changed || !def_changes.nil?,
-              reason: update_reason.snake_name,
-              detail: update_detail,
-            )
-          ensure
-            state.tree.dispose
-          end
-        else
-          @typings.each_value { |(_, t)| t.evict_file(closed_id) }
-        end
-      else
-        @typings.each_value { |(_, t)| t.evict_file(closed_id) }
-        edited(closed_id, true, trigger: WarmupRestartTrigger::FileRemoved, reason: "file_removed")
-        @indexes.each(&.remove(closed_id))
+      res = @session.close(uri)
+      if res.removed
+        edited(res.file_id, true, trigger: WarmupRestartTrigger::FileRemoved, reason: "file_removed")
+      elsif res.reverted
+        edited(
+          res.file_id,
+          res.decls_changed,
+          cancel_all_jobs: res.decls_changed || !res.def_changes.nil?,
+          reason: res.reason.snake_name,
+          detail: res.detail,
+        )
       end
-      @indexes.each(&.evict_idle_views)
-      prune_dead_typings
     end
 
     # FileChangeType: 1 created, 2 changed, 3 deleted.
     private def did_change_watched(params : JSON::Any) : Nil
       params["changes"].as_a.each do |c|
         uri = c["uri"].as_s
-        watched_id = @vfs.id_for(uri)
-        @vfs.disk_changed(uri)
-        @typing_sources.evict_file(watched_id)
-        @typings.each_value { |(_, t)| t.evict_file(watched_id) } unless @vfs.open?(uri)
-        compiler_saved(uri) if c["type"]?.try(&.as_i) != 3
-        next if @indexes.empty? || @vfs.open?(uri)
-        if c["type"]?.try(&.as_i) == 3
-          @indexes.each(&.remove(watched_id))
-        elsif state = @vfs.load(uri)
-          decls_changed, def_changes, update_reason, update_detail = apply_index_update(state)
-          edited(
-            state.id,
-            decls_changed,
-            cancel_all_jobs: decls_changed || !def_changes.nil?,
-            reason: update_reason.snake_name,
-            detail: update_detail,
-          )
-        end
+        deleted = c["type"]?.try(&.as_i) == 3
+        res = @session.disk_changed(uri, deleted: deleted)
+        compiler_saved(uri) unless deleted
+        next if deleted || res.state.nil?
+        edited(
+          res.file_id,
+          res.decls_changed,
+          cancel_all_jobs: res.decls_changed || !res.def_changes.nil?,
+          reason: res.reason.snake_name,
+          detail: res.detail,
+        )
       end
     end
 
@@ -944,9 +797,8 @@ module Opal::LSP
     # `opal/syntaxTree {textDocument: {uri}}` → S-expression of the CST.
     private def syntax_tree(params : JSON::Any)
       uri = params.dig("textDocument", "uri").as_s
-      state = @vfs.file?(uri) || @vfs.load(uri) ||
-              raise ResponseError.new(ErrorCode::InvalidParams, "unknown document #{uri}")
-      state.tree.root.sexp
+      @session.syntax_tree(uri) ||
+        raise ResponseError.new(ErrorCode::InvalidParams, "unknown document #{uri}")
     end
 
     private def position(json : JSON::Any) : LineCol

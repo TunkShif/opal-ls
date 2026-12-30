@@ -139,7 +139,7 @@ module Opal::LSP
           timestamp_ms: ev.timestamp_ms,
         }
       end.to_a
-      index_stats = @indexes.map do |idx|
+      index_stats = indexes.map do |idx|
         s = idx.def_map_stats
         recent = idx.recent_invalidations.map do |ev|
           {
@@ -180,7 +180,7 @@ module Opal::LSP
       if reset
         @perf_timings.clear
         @slow_requests.clear
-        @indexes.each(&.reset_perf_telemetry)
+        indexes.each(&.reset_perf_telemetry)
         reset_warmup_perf_telemetry
         reset_typing_perf_telemetry
       end
