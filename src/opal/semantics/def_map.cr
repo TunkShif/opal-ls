@@ -667,8 +667,15 @@ module Opal::Semantics
     # per-file `FileModule`) rather than `PROGRAM.types`.
     private def declare_type(file : FileId, item : Items::Item, ns : TypeId) : TypeId
       h = item.header
-      path = h ? h.path : [item.name]
-      global = !!(h && h.global)
+      # Alias items carry the full path in their name, with no class
+      # header. Resolve both forms through the same namespace walk.
+      if item.kind.alias? && item.name.includes?("::")
+        path = item.name.split("::", remove_empty: true)
+        global = item.name.starts_with?("::")
+      else
+        path = h ? h.path : [item.name]
+        global = !!(h && h.global)
+      end
       if ns == PROGRAM && item.visibility.private? && !global && path.size == 1
         return file_child_type(file, path[0], TypeKind.from(item.kind))
       end

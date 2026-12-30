@@ -17,6 +17,23 @@ private def name_of(map, id : TypeId?) : String?
 end
 
 describe DefMap do
+  it "declares qualified aliases in the target namespace and resolves their relative targets" do
+    map = build({"main.cr" => <<-CR})
+      class Pattern; end
+      module Pattern::Modern
+        class Match; end
+      end
+      alias Pattern::Engine = Modern
+      module Nested
+        alias ::GlobalEngine = Pattern::Modern
+      end
+      CR
+    expected = map.lookup_path("Pattern::Modern::Match").not_nil!
+    map.lookup_path("Pattern::Engine::Match").should eq expected
+    map.lookup_path("GlobalEngine::Match").should eq expected
+    map.lookup_path("Nested::GlobalEngine").should be_nil
+  end
+
   it "follows an alias in the middle of a path, as the compiler does" do
     map = build({"a.cr" => "module Athena::DI\n  annotation Register; end\n  module Inner\n    alias Back = Athena::DI\n  end\nend\nalias ADI = Athena::DI\nalias Twice = ADI\n"})
     name_of(map, map.lookup_path("ADI::Register")).should eq "Athena::DI::Register"
