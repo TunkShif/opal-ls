@@ -65,6 +65,21 @@ module Opal::Types
       kind = class_var ? Items::ItemKind::ClassVar : Items::ItemKind::InstanceVar
       map.ancestors(owner).each do |anc|
         info = map[anc]
+        # Program#initialize and TopLevelVisitor declare these fields
+        # without a Crystal assignment or a source-level type declaration.
+        unless class_var
+          if info.intrinsic?
+            case info.full_name
+            when "StaticArray"
+              return table.type_param("T", anc) if name == "@buffer"
+            when "String"
+              return table.named!("UInt8") if name == "@c"
+              return table.named!("Int32") if name.in?("@length", "@bytesize")
+            end
+          elsif name == "@type_id" && info.sites.any? { |site| site.item.annotations.includes?("Primitive(:ReferenceStorageType)") }
+            return table.named!("Int32")
+          end
+        end
         types = [] of TyId
         assigned = [] of Semantics::Site
         if sites = info.members[name]?
@@ -249,9 +264,9 @@ module Opal::Types
 
     # Type of an undeclared ivar from its `@x = v` assignments in defs
     # (type_inference.md rules 1-5): literals, `T.new`, class-method calls
-    # with a declared return, restricted or defaulted params. Unknown if
-    # any assignment can't be typed by these rules (the compiler would
-    # reject the program). Nil joins in when some `initialize` of the type
+    # with a declared return, restricted or defaulted params. As in
+    # TypeGuessVisitor, an unguessable write does not erase a known
+    # field type. Nil joins in when some `initialize` of the type
     # doesn't assign it (or the type has none, for ivars only set later).
     def self.assigned_ivar_type(map : Semantics::DefMap, table : TypeTable, owner : Semantics::TypeId,
                                 name : String, class_var : Bool, sites : Array(Semantics::Site),
@@ -260,22 +275,43 @@ module Opal::Types
                                 def_body_expander : DefBodyExpander? = nil) : TyId
       info = map[owner]
       types = [] of TyId
+      # An initializer may reference a local, destructure a tuple or
+      # pass an ivar as an out argument. Reuse its CFG for both the
+      # assignment type and the must-write check.
+      inits = (info.members["initialize"]? || [] of Semantics::Site).select(&.item.kind.def?)
+      has_initializer = !class_var && sites.any? { |s| s.item.doc == "initialize" }
       sites.each do |site|
+        # Once initialize supplies a declaration, other methods contribute
+        # guessable writes only. Detached expressions such as date.year
+        # otherwise resolve a local as a method of self.
+        evaluate_body = !has_initializer || site.item.doc == "initialize"
         t = assigned_value_type(map, table, owner, site, class_var,
-          summaries: summaries, source_loader: source_loader,
+          summaries: evaluate_body ? summaries : nil, source_loader: source_loader,
           macro_expander: macro_expander, def_body_expander: def_body_expander)
-        return table.unknown if table.unknown?(t)
-        types << t
+        if table.unknown?(t) && !class_var && summaries && source_loader && site.item.doc == "initialize"
+          if init = inits.find { |i| i.file == site.file && i.item.range.covers?(site.item.range) }
+            t = initializer_write_type(map, table, owner, init, site, summaries, source_loader, macro_expander, def_body_expander)
+          end
+        end
+        # A flow check such as reuse.is_a?(Array) supplies no element
+        # type. Keep a concrete Array(T) from another initialization.
+        ty = table[t]
+        next if ty.kind.named? && ty.args.empty? && !map[ty.def_id.not_nil!].type_params.empty?
+        types << t unless table.unknown?(t)
       end
+      return table.unknown if types.empty?
       unless class_var
         # Nil unless every `initialize` of the type assigns it unconditionally
         # (`@x ||= v` / `@x &&= v` read `@x` before writing, so `@x` stays nilable).
         summaries.try &.note_call_name("initialize")
-        inits = (info.members["initialize"]? || [] of Semantics::Site).select(&.item.kind.def?)
-        all_init = !inits.empty? && inits.all? do |i|
-          sites.any? { |s| !s.item.origin.op_assigned? && s.file == i.file && i.item.range.covers?(s.item.range) }
+        all_init = !inits.empty? && inits.all? do |init|
+          writes = sites.select { |s| !s.item.origin.op_assigned? && s.file == init.file && init.item.range.covers?(s.item.range) }
+          next true if writes.any?(&.item.origin.param?)
+          node = source_loader.try(&.call(init))
+          next !writes.empty? unless node && summaries
+          prepared = summaries.prepared_bodies.fetch(init.file, node, map.flags)
+          definitely_initialized?(prepared, writes, inits, init, sites)
         end
-
         types << table.nil_ty unless all_init
       else
         # Class vars are nil until assigned unless assigned at the type
@@ -283,6 +319,68 @@ module Opal::Types
         types << table.nil_ty
       end
       table.union(types)
+    end
+
+    private def self.initializer_write_type(map, table, owner, init, site, summaries, source_loader, macro_expander, def_body_expander) : TyId
+      self_t = table.named(owner, table.owner_type_params(owner))
+      summaries.ivar_init(site, self_t, body: true) do
+        node = source_loader.call(init) || next nil
+        prepared = summaries.prepared_bodies.fetch(init.file, node, map.flags)
+        target = prepared.body.exprs.find { |e| e.kind.instance_var? && e.range == site.item.name_range } || next nil
+        # TypeGuessVisitor#guess_type(Var) does not promote an arbitrary
+        # local into the sole type declaration of a field.
+        if parent = prepared.parent[target.id]?
+          assignment = prepared.body.expr(parent)
+          if assignment.kind.assign? && (rhs = assignment.children[1]?) &&
+             (binding = prepared.body.expr(rhs).binding) && prepared.body.binding(binding).kind.local?
+            next nil
+          end
+        end
+        ctx = DefContext.new(owner, self_t, map[owner].type_params)
+        inner = Infer.new(prepared, ctx, table)
+        inner.source_loader = source_loader
+        inner.summaries = summaries
+        inner.current_def = init
+        inner.file = init.file
+        inner.macro_expander = macro_expander
+        inner.def_body_expander = def_body_expander
+        inner.with_tree(node.tree).run
+        Summaries::Summary.new(inner.type_of(target.id), [] of TyId)
+      end.returns
+    end
+
+    # Walk only paths that have not assigned the field yet. A join is
+    # safe when every incoming path has already crossed a write.
+    private def self.definitely_initialized?(prepared, writes, inits, init, sites) : Bool
+      cfg = prepared.cfg
+      queue = [Flow::CFG::ENTRY]
+      seen = Set(Flow::BlockId).new
+      while id = queue.pop?
+        next unless seen.add?(id)
+        return false if id == Flow::CFG::EXIT
+        block = cfg[id]
+        block.handler.try { |h| queue << h }
+        assigned = block.ops.any? do |op|
+          e = prepared.body.expr(op.expr)
+          next true if writes.any? { |s| e.range == s.item.range }
+          if e.kind.call? && e.children.any? { |c| prepared.body.expr(c).syntax.out? }
+            next true if writes.any? { |s| e.children.any? { |c| prepared.body.expr(c).range == s.item.range } }
+          end
+          if e.kind.call? && e.receiver.nil? && e.name == "initialize"
+            # A direct delegation is safe only if all other possible
+            # constructors write the field. Never assume a recursive
+            # constructor initializes anything by itself.
+            others = inits.reject { |other| other == init }
+            !others.empty? && others.all? do |other|
+              sites.any? { |s| s.item.origin.param? && s.file == other.file && other.item.range.covers?(s.item.range) }
+            end
+          else
+            false
+          end
+        end
+        queue.concat(block.succs) unless assigned
+      end
+      true
     end
 
     private def self.assigned_value_type(map : Semantics::DefMap, table : TypeTable, owner : Semantics::TypeId,

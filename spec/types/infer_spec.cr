@@ -2059,6 +2059,52 @@ describe "Types::Infer unified def-body assigned ivar/cvar inference" do
     type_of_local(r, "res").should eq "NamedTuple(port: Int32, box: Box(Int32), env: String, cfg: Config, opts: Config, user: User, sum: Int32, p1: Int32, p2: String, lazy: Config?)"
   end
 
+  it "merges initializer writes, tracks branch coverage and keeps later opaque writes from erasing a seed" do
+    r = infer(<<-CR, -1)
+      class State
+        def initialize(flag : Bool)
+          @count = 0
+          @sometimes = 1 if flag
+          if flag
+            @both = 1
+          else
+            @both = 2.0
+          end
+          @copy = @count
+        end
+        def update(v)
+          @count = v
+        end
+        def read
+          {count: @count, sometimes: @sometimes, both: @both, copy: @copy}
+        end
+      end
+      def test
+        result = State.new(true).read
+      end
+      CR
+    type_of_local(r, "result").should eq "NamedTuple(count: Int32, sometimes: Int32?, both: Int32 | Float64, copy: Int32)"
+  end
+
+  it "combines delegated and overloaded initializers and resolves uninitialized storage" do
+    r = infer(<<-CR, -1)
+      class State(T)
+        @slot = uninitialized T
+        def initialize(@n = 1); end
+        def initialize(name : String)
+          initialize(1)
+        end
+        def read
+          {@slot, @n}
+        end
+      end
+      def test
+        result = State(String).new("a").read
+      end
+      CR
+    type_of_local(r, "result").should eq "Tuple(String, Int32)"
+  end
+
   it "cuts recursive assigned-ivar cycles cleanly and avoids local-variable shadowing false positives" do
     r = infer(<<-CR, line_of_def: -1)
       class Cyclic

@@ -601,6 +601,9 @@ module Opal::Types
                              *, source_loader : SourceLoader? = nil, file : FileId? = nil) : TyId
       v = value.strip
       return table.unknown if v.empty?
+      if v.starts_with?("uninitialized ")
+        return TypeExprParser.parse(v.lchop("uninitialized "), table, ns, type_params, file: file)
+      end
       case v
       when /\A-?\d[\d_]*(_?[iu]\d+)?\z/       then return table.named!(v =~ /([iu]\d+)\z/ ? ($1.starts_with?('i') ? "Int#{$1[1..]}" : "UInt#{$1[1..]}") : unsuffixed_int_type(v))
       when /\A-?\d[\d_]*\.\d[\d_]*(_?f32)?\z/ then return table.named!(v.ends_with?("f32") ? "Float32" : "Float64")
