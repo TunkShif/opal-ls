@@ -328,55 +328,114 @@ module Opal::Types
       names.includes?(name)
     end
 
-    # By file, item range and fact index (macro-generated and compiler
-    # items can share a start, and facts from one `{% for %}` share a start
-    # with different bodies).
-    @yields_cache = {} of {Int32, TextRange, UInt32} => Bool
+    # Fallback per-Infer yield cache used only when `@summaries` is nil.
+    @yields_cache = {} of {Int32, TextRange, UInt32} => Summaries::YieldInfo
 
     # By receiver type and member key (`#overridden_below?`).
     @overridden_below = {} of {Semantics::TypeId, String} => Bool
 
-    private def yields?(site : Semantics::Site) : Bool
-      @yields_cache[{site.file.value.to_i32, site.item.range, site.item.fact_key}] ||= begin
-        node = @source_loader.try(&.call(site))
-        node ? def_has_yield?(node) : true
+    private def yield_info(site : Semantics::Site) : Summaries::YieldInfo
+      if cache = @summaries
+        return cache.yield_info(site) { compute_yield_info(site) }
       end
+      @yields_cache[{site.file.value.to_i32, site.item.range, site.item.fact_key}] ||= compute_yield_info(site)
     end
 
-    # Walks *node*'s CST for a `yield` expression (or `with x yield` when
-    # `with_recv: true`), skipping nested defs/types, comments, and strings.
-    # Plain `{% if %}` branches are walked through `Tree#macro_branch`;
-    # opaque `macro_content` (e.g. `{% for %}`) falls back to a word check.
-    private def def_has_yield?(node : Syntax::Node, *, with_recv : Bool = false) : Bool
-      found = false
+    private def compute_yield_info(site : Semantics::Site) : Summaries::YieldInfo
+      node = @source_loader.try(&.call(site))
+      node ? inspect_def_yields(node) : Summaries::YieldInfo.new(true, true, false)
+    end
+
+    private def yields?(site : Semantics::Site) : Bool
+      yield_info(site).has_yield
+    end
+
+    # True when a def's body (or `&block : ... -> _` param) may observe the
+    # return value of a passed block. False for statement-only yielders such as
+    # `times`, `tap`, and `while`-loop `each` methods.
+    private def block_value_used?(site : Semantics::Site, sig : Items::Signature?) : Bool
+      if sig && sig.params.any? { |p| p.kind.block? && p.restriction.try(&.rstrip.ends_with?('_')) }
+        return true
+      end
+      yield_info(site).value_used
+    end
+
+    # Walks *node*'s CST once for `yield` expressions (detecting whether any
+    # yield exists, whether any yield's return value may be observed, and
+    # whether any `with x yield` appears), skipping nested defs/types,
+    # comments, and strings.
+    private def inspect_def_yields(node : Syntax::Node) : Summaries::YieldInfo
+      has_yield = false
+      value_used = Infer.def_body_needs_expansion?(node)
+      with_recv = false
       node.walk do |n|
-        next false if found
         if n != node && (n.kind.method_def? || n.kind.macro_def? || n.kind.class_def? || n.kind.struct_def? || n.kind.module_def?)
           next false
         end
         if n.kind.yield?
-          if !with_recv || !n.field(Syntax::Field::With).nil?
-            found = true
-            next false
-          end
+          has_yield = true
+          with_recv = true unless n.field(Syntax::Field::With).nil?
+          value_used ||= yield_node_value_used?(n, node)
         elsif n.kind.expressions? && (branch = n.tree.macro_branch(n))
-          if def_has_yield?(branch.root, with_recv: with_recv)
-            found = true
-            next false
-          end
+          sub = inspect_def_yields(branch.root)
+          has_yield ||= sub.has_yield
+          with_recv ||= sub.with_recv
+          value_used ||= sub.value_used
           next false
         elsif n.kind.macro_content?
           text = n.text
-          matched = with_recv ? (Syntax::Scan.contains_keyword?(text, "with") && Syntax::Scan.contains_keyword?(text, "yield")) : Syntax::Scan.contains_keyword?(text, "yield")
-          if matched
-            found = true
-            next false
+          if Syntax::Scan.contains_keyword?(text, "yield")
+            has_yield = true
+            value_used = true
+            with_recv = true if Syntax::Scan.contains_keyword?(text, "with")
           end
           next false
         end
         true
       end
-      found
+      Summaries::YieldInfo.new(has_yield, value_used, with_recv)
+    end
+
+    # True when a `yield` CST node's return value could be observed (assigned,
+    # passed as an argument, tested in a condition, or returned from the def).
+    # False for statement-only yields (non-final expression in a sequence,
+    # `while`/`until` loop body, `ensure` clause, or `: Nil`/`: Void` def tail).
+    private def yield_node_value_used?(y : Syntax::Node, root : Syntax::Node) : Bool
+      cur = y
+      while p = cur.parent
+        if p == root
+          return !method_def_discards_return?(root)
+        end
+        case p.kind
+        when .while?, .until?
+          return cur == p.field(Syntax::Field::Cond)
+        when .ensure?
+          return false
+        when .expressions?
+          last = nil.as(Syntax::Node?)
+          p.named_children.each { |c| last = c unless c.kind.comment? }
+          return false if last && cur != last
+          cur = p
+        when .if?, .unless?, .elsif?, .case?
+          return true if cur == p.field(Syntax::Field::Cond)
+          cur = p
+        when .when?
+          return true if cur != p.field(Syntax::Field::Body)
+          cur = p
+        when .else?, .then?, .begin?, .rescue?
+          cur = p
+        else
+          return true
+        end
+      end
+      true
+    end
+
+    private def method_def_discards_return?(node : Syntax::Node) : Bool
+      return false unless node.kind.method_def?
+      ret = node.field_text(Syntax::Field::Type) || return false
+      s = ret.strip
+      s == "Nil" || s == "::Nil" || s == "Void" || s == "::Void"
     end
 
     # Joins of every value assigned to each binding, taken from one final
@@ -848,11 +907,14 @@ module Opal::Types
         enqueue(blk.value) if blk != from && @in.has_key?(blk.value)
       end
       if @body.expr(id).kind.block? && (head = @enter_block[id]?)
-        # The block's value feeds its own params (yield summaries keyed by
-        # the block value): re-enter the closure, within the visit budget
-        # (values can oscillate between iterations).
-        @reentries[head] += 1
-        enqueue(head) if @in.has_key?(head) && @reentries[head] <= MAX_VISITS
+        # Only re-enter the closure when the owning call's callee can observe
+        # the block's return value to refine its own yielded block params
+        # (skipping statement-only yielders and fixed block-signature methods
+        # such as `each`, `map`, `times`, and `tap`).
+        if closure_params_depend_on_block_value?(id)
+          @reentries[head] += 1
+          enqueue(head) if @in.has_key?(head) && @reentries[head] <= MAX_VISITS
+        end
       end
       cur = @parent[id]?
       while c = cur
@@ -1245,14 +1307,33 @@ module Opal::Types
         .min_by? { |id, _| @body.expr(id).range.size }.try(&.[1])
     end
 
-    @with_yield = {} of {Int32, UInt32, UInt32, UInt32} => Bool
+    # True when a block expression's return value can feed back into its own
+    # block parameter types (e.g., `reduce` where `memo = yield memo, elem`).
+    # False when every resolved candidate either has a fixed block restriction
+    # whose param types do not depend on free vars, or uses `yield` only in
+    # statement position (`each`, `times`, `tap`).
+    private def closure_params_depend_on_block_value?(block_id : HIR::ExprId) : Bool
+      owner_id = cfg.closure_owner[block_id]? || return false
+      owner = @body.expr(owner_id)
+      return false unless owner.kind.call?
+      res = @resolutions[owner_id]? || return true
+      return false if res.candidates.empty?
+      res.candidates.any? do |c|
+        item = c.match.site.item
+        next true if item.kind.macro?
+        sig = item.signature
+        if sig && (bp = sig.params.find(&.kind.block?)) && (r = bp.restriction)
+          # A block restriction like `& : T -> U` already fixes block param
+          # types unless a `forall` free var appears in the parameter side.
+          next true if sig.free_vars.any? { |fv| r.includes?(fv) }
+          next false
+        end
+        block_value_used?(c.match.site, sig)
+      end
+    end
 
     private def with_yield_def?(site : Semantics::Site) : Bool
-      r = site.item.range
-      @with_yield[{site.file.value.to_i32, r.start, r.end, site.item.fact_key}] ||= begin
-        node = @source_loader.try(&.call(site))
-        node ? def_has_yield?(node, with_recv: true) : false
-      end
+      yield_info(site).with_recv
     end
 
     # `with` receivers per block expression (from the callee's summary).
@@ -1266,7 +1347,7 @@ module Opal::Types
       cands = res.candidates.select { |c| with_yield_def?(c.match.site) }
       return nil if cands.empty?
       ts = cands.compact_map do |c|
-        summary(c, nil, for_yields: true).with_self.try { |t| Subst.apply(@table, t, c.match.bindings) }
+        summary(c, nil).with_self.try { |t| Subst.apply(@table, t, c.match.bindings) }
       end
       ts.empty? ? nil : union_or_unknown(ts)
     end
@@ -4572,20 +4653,22 @@ module Opal::Types
 
     # Summary of a candidate's body for this call: params without a
     # restriction take the argument types bound to them.
-    # *for_yields*: the caller wants the yield (block argument) types,
-    # which depend on the argument types more than on the block value.
-    private def summary(c : CallCandidate, block_ret : TyId? = nil, for_yields = false) : Summaries::Summary
+    private def summary(c : CallCandidate, block_ret : TyId? = nil) : Summaries::Summary
       cache = @summaries || return Summaries::Summary.new(@table.unknown, [] of TyId)
       loader = @source_loader || return cache.unknown_summary
       m = c.match
       sig = m.site.item.signature
       return cache.unknown_summary if sig.try(&.is_abstract)
+      is_class_method = !!(sig.try(&.receiver) || m.class_method)
+      body_self = if is_class_method && !@table.unknown?(c.self_type) && !@table[c.self_type].kind.metaclass?
+                    @table.metaclass(c.self_type)
+                  else
+                    c.self_type
+                  end
       args = [] of TyId
-      defaults = [] of TyId
       omitted = [] of Int32
       if sig
         args = Array(TyId).new(sig.params.size, @table.unknown)
-        defaults = Array(TyId).new(sig.params.size, @table.unknown)
         bound = Set(Int32).new
         (c.arg_params + c.named_params).each_with_index do |pi, i|
           next unless pi
@@ -4595,10 +4678,14 @@ module Opal::Types
           # Restricted params take their narrowed/cast MatchedCall type:
           # `pick(x : Base)` with `SubA | String` specializes with `SubA`,
           # and `u_cast(x : Int64 | String)` with `1` specializes with `Int64`.
-          if sig.params[pi].restriction
+          # When `t` equals the parameter's own un-substituted restriction,
+          # leave the slot Unknown so canonical summary keys omit redundant
+          # `t == rt` restrictions.
+          if rtext = sig.params[pi].restriction
             next if @table.unknown?(t)
             rt = resolver.restriction(c, pi) || next
             next unless resolver.matches_exactly(t, rt).compatible?
+            next if t == rt && raw_param_restriction_equals?(m, sig, rtext, body_self, t)
           end
           args[pi] = t
         end
@@ -4617,26 +4704,22 @@ module Opal::Types
           end
         end
       end
-      # The block's value is part of the call shape (`reduce`'s memo). Over
-      # the shape cap, yield types fall back to the argument types alone;
-      # return types keep the block value (and omitted defaults) instead,
-      # since without it `yield` is Pending and `if v; yield v; end` would
-      # summarise to Nil.
-      known_block = block_ret && !@table.unknown?(block_ret) && block_ret != @table.pending ? block_ret : nil
+      # Include the block's return type in the call shape only when the callee
+      # actually observes the yielded value (skipping statement-only yielders
+      # such as `times`, `tap`, and `while`-loop `each` methods).
+      known_block = if block_ret && block_ret != @table.pending && block_value_used?(m.site, sig)
+                      block_ret
+                    else
+                      nil
+                    end
       shape = known_block ? args + [known_block] : args
-      fallback = known_block ? (for_yields ? args : defaults + [known_block]) : nil
-      fallback_omitted = known_block && !for_yields ? omitted : nil
-      # `def self.x` and `extend`ed module class-method bodies run on the
-      # metaclass (`self.new`, sibling class methods); `c.self_type` is the
-      # instance for signatures. Key the summary by `body_self` so a module
-      # both `include`d and `extend`ed on the same type gets distinct entries.
-      is_class_method = !!(sig.try(&.receiver) || m.class_method)
-      body_self = if is_class_method && !@table.unknown?(c.self_type) && !@table[c.self_type].kind.metaclass?
-                    @table.metaclass(c.self_type)
-                  else
-                    c.self_type
-                  end
-      cache.get(m.site, body_self, shape, fallback: fallback, omitted: omitted, fallback_omitted: fallback_omitted) do |eff_args, eff_omitted|
+      cache.get(
+        m.site,
+        body_self,
+        shape,
+        omitted: omitted,
+        has_block_slot: !known_block.nil?,
+      ) do |eff_args, eff_omitted|
         node = loader.call(m.site) || next nil
         owner = map[m.owner]
         fvars = sig.try(&.free_vars) || [] of String
@@ -4656,7 +4739,10 @@ module Opal::Types
                   else
                     c.self_type
                   end
-          macro_bindings = to_macro_bindings(m.bindings, free_var_bindings(c, block_ret), m.owner, m.site.item.object_id)
+          # Expansion sees the original generic bindings. Never store a
+          # concrete expansion under a key that widened those inputs.
+          next cache.unknown_summary if eff_args != shape && (!fvars.empty? || open_owner_params(c))
+          macro_bindings = to_macro_bindings(m.bindings, free_var_bindings(c, yval), m.owner, m.site.item.object_id)
           if expanded_src = expander.call(m.site, node, m.owner, scope, macro_bindings)
             expanded_summary = Syntax::Parser.with_tree(expanded_src) do |etree|
               next nil.as(Summaries::Summary?) if etree.has_error?
@@ -4670,6 +4756,18 @@ module Opal::Types
 
         infer_summary_node(node, node.tree, ctx, loader, cache, m.site, pargs, pomitted, yval)
       end
+    end
+
+    private def raw_param_restriction_equals?(
+      m : MethodMatch,
+      sig : Items::Signature,
+      rtext : String,
+      body_self : TyId,
+      t : TyId,
+    ) : Bool
+      pscope = @table.param_scope(m.owner, sig.free_vars, m.site.item.object_id)
+      raw = TypeExprParser.parse(rtext, @table, m.owner, pscope, body_self, file: m.site.file)
+      raw == t
     end
 
     private def infer_summary_node(
@@ -4830,7 +4928,7 @@ module Opal::Types
       return [] of TyId if summary_depth <= 0
       cand = c || return [] of TyId
       bindings = block_ret ? free_var_bindings(cand, block_ret) : arg_bindings(cand)
-      summary(cand, block_ret, for_yields: true).yields.map do |t|
+      summary(cand, block_ret).yields.map do |t|
         r = Subst.apply(@table, t, bindings)
         still_open?(r, cand) ? @table.unknown : r
       end

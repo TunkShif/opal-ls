@@ -7,6 +7,7 @@ module Opal::Types
   enum IncompleteReason
     DepthBudget
     TotalBudget
+    ShapeBudget
     SccIterCap
     SccSizeCap
     SccBudgetCap
@@ -116,13 +117,20 @@ module Opal::Types
     # pathological fan-out in big files; cached entries are free).
     MAX_TOTAL = 20_000
     # Call shapes (argument types, block value) kept per def and receiver;
-    # further shapes reuse a coarser one.
-    MAX_SHAPES = 16
+    # further shapes widen megamorphic positions into a bounded fallback set.
+    MAX_SHAPES          =   16
+    MAX_FALLBACK_SHAPES =    4
+    MAX_YIELD_INFO      = 8192
     # Maximum fixed-point sweeps and members per Tarjan SCC.
     MAX_SCC_ITERS =   4
     MAX_SCC_SIZE  = 256
     # Bound on the non-authoritative incomplete memo table.
     MAX_INCOMPLETE_MEMO = 4096
+
+    # Cached CST yield analysis of one def: whether it yields at all, whether
+    # any `yield` expression's value is read (vs statement-only `yield` in
+    # `each`/`times`/`tap`), and whether it uses `with x yield`.
+    record YieldInfo, has_yield : Bool, value_used : Bool, with_recv : Bool
 
     private struct IncompleteMemo
       getter min_depth : Int32
@@ -144,7 +152,6 @@ module Opal::Types
       property scc_deps : Hash(AnyKey, Int32)
       property inc_deps : Set(AnyKey)
       getter item : Items::Item?
-      getter shape_key : ShapeKey?
       property lowlink : Int32
       property eval_depth : Int32
       getter entry_remaining_total : Int32
@@ -159,7 +166,6 @@ module Opal::Types
         @scc_deps : Hash(AnyKey, Int32),
         @inc_deps : Set(AnyKey),
         @item : Items::Item?,
-        @shape_key : ShapeKey?,
         @lowlink : Int32,
         @eval_depth : Int32,
         @entry_remaining_total : Int32,
@@ -208,7 +214,9 @@ module Opal::Types
     end
 
     def max_shape_bucket_size : Int32
-      @shapes.each_value.max_of?(&.size) || 0
+      primary = @shapes.each_value.max_of?(&.size) || 0
+      fallback = @fallback_shapes.each_value.max_of?(&.size) || 0
+      Math.max(primary, fallback)
     end
 
     def solver_stats
@@ -240,6 +248,16 @@ module Opal::Types
     # Maintained as a Set of live Keys and cleaned in `#drop_key` so repeated
     # edits never leak toward `MAX_SHAPES`.
     @shapes = {} of ShapeKey => Set(Key)
+    # Widened fallback shapes past `MAX_SHAPES`, strictly bounded at
+    # `MAX_FALLBACK_SHAPES` per shape_key so fallback buckets never grow
+    # unboundedly.
+    @fallback_shapes = {} of ShapeKey => Set(Key)
+    # Cached keys indexed by FileId so `#invalidate_file` touches only the
+    # edited file instead of scanning the entire `@cache`.
+    @file_keys = {} of Int32 => Set(AnyKey)
+    # Shared CST yield analysis cache across `Infer` runs on this `Typing`.
+    @yield_info_cache = {} of Int32 => Hash({UInt64, UInt32, UInt64}, YieldInfo)
+    @yield_info_count = 0
     @depth = 0
     @call_computed = 0
 
@@ -298,41 +316,77 @@ module Opal::Types
       Summary.new(@table.unknown, [] of TyId)
     end
 
-    # Summary of the def at *site* for *self_t* and *args* (one type per
-    # parameter position of the def; unknown entries leave the declared or
-    # unknown type). *omitted* lists signature parameter indices that were
-    # omitted at the call site and have defaults, encoded as `OMITTED_ARG`
-    # in `Key[5]` so omitted defaults never alias passed `Unknown` arguments.
-    # *block* infers the body and returns the summary.
+    def yield_info(site : Semantics::Site, & : -> YieldInfo) : YieldInfo
+      fid = site.file.value.to_i32
+      k = {site.item.object_id, site.item.fact_key, def_hash(site)}
+      if cached = @yield_info_cache[fid]?.try(&.[k]?)
+        return cached
+      end
+      info = yield
+      if @yield_info_count >= MAX_YIELD_INFO
+        @yield_info_cache.clear
+        @yield_info_count = 0
+      end
+      @yield_info_count += 1
+      (@yield_info_cache[fid] ||= {} of {UInt64, UInt32, UInt64} => YieldInfo)[k] = info
+    end
+
+    # Defaults must never alias a supplied Unknown, even after widening.
     OMITTED_ARG = -1_i32
 
+    # One slot per parameter followed by the optional observed block value.
+    # Both yield and return queries consume the same specialization.
     def get(
       site : Semantics::Site,
       self_t : TyId,
       args : Array(TyId),
-      fallback : Array(TyId)? = nil,
+      *,
       omitted : Array(Int32)? = nil,
-      fallback_omitted : Array(Int32)? = nil,
+      has_block_slot : Bool = false,
       &block : (Array(TyId), Array(Int32)?) -> Summary?
     ) : Summary
       def_key = {site.file.value.to_i32, site.item.object_id, def_hash(site), site.item.fact_key}
-      eff_omitted = omitted && !omitted.empty? ? omitted : nil
-      # Unknown args carry no information unless some defaulted param was omitted.
-      args = [] of TyId if eff_omitted.nil? && args.all? { |a| @table.unknown?(a) }
-      # Shape cap per (item, self): each receiver type is its own
-      # instance. Over the cap, the caller's coarser *fallback* shape is
-      # used, else the unparameterised one. Keyed without the fingerprint,
-      # so an edited def keeps the shapes it already spent.
+      omitted = nil if omitted.try(&.empty?)
+      args = [] of TyId if !has_block_slot && !omitted && args.all? { |a| @table.unknown?(a) }
       shape_key = { {def_key[0], def_key[1], def_key[3]}, self_t.value }
-      k = key(def_key, self_t, args, eff_omitted)
-      if (!args.empty? || eff_omitted) && (bucket = @shapes[shape_key]?) && bucket.size >= @max_shapes && !bucket.includes?(k)
+      k = key(def_key, self_t, args, omitted)
+      fallback = false
+      if !args.empty? && (bucket = @shapes[shape_key]?) && bucket.size >= @max_shapes && !bucket.includes?(k)
         @shape_fallbacks += 1
-        eff_omitted = fallback_omitted && !fallback_omitted.empty? ? fallback_omitted : nil
-        args = fallback.try { |f| eff_omitted.nil? && f.all? { |a| @table.unknown?(a) } ? nil : f } || [] of TyId
-        k = key(def_key, self_t, args, eff_omitted)
+        args = widen_megamorphic(bucket, args, has_block_slot)
+        args = [] of TyId if !has_block_slot && !omitted && args.all? { |a| @table.unknown?(a) }
+        k = key(def_key, self_t, args, omitted)
+        fallback = !args.empty? && !bucket.includes?(k)
+        if fallback && (fb = @fallback_shapes[shape_key]?) && fb.size >= MAX_FALLBACK_SHAPES && !fb.includes?(k)
+          # A new omission mask cannot safely reuse a different default path.
+          @uncached += 1
+          note_read(k)
+          note_incomplete_reason(IncompleteReason::ShapeBudget)
+          return unknown_summary
+        end
       end
-      compute(k, item: site.item, shape_key: (args.empty? && eff_omitted.nil?) ? nil : shape_key) do
-        block.call(args, eff_omitted)
+      compute(k, item: site.item, shape_key: args.empty? ? nil : shape_key, fallback: fallback) do
+        block.call(args, omitted)
+      end
+    end
+
+    # Only retain a position when this call agrees with every observed
+    # value. A yield probe without a block slot supplies no evidence about
+    # the block return. Keep widened block slots explicitly Unknown because
+    # an absent slot makes yield Pending and can turn conditional yields Nil.
+    private def widen_megamorphic(bucket : Set(Key), args : Array(TyId), has_block_slot : Bool) : Array(TyId)
+      args.map_with_index do |arg, i|
+        next arg if @table.unknown?(arg)
+        observed = false
+        same = bucket.all? do |previous|
+          if value = previous[5][i]?
+            observed = true
+            value == arg.value
+          else
+            has_block_slot && i == args.size - 1
+          end
+        end
+        observed && same ? arg : @table.unknown
       end
     end
 
@@ -379,28 +433,30 @@ module Opal::Types
       removed_set = removed_items.try(&.to_set)
       seeds = Set(Read).new
       gone = [] of AnyKey
-      @cache.each_key.to_a.each do |k|
-        case k
-        when Key
-          next unless k[0] == fid
-          if removed_set && removed_set.includes?(k[1])
+      if file_entries = @file_keys[fid]?
+        file_entries.each do |k|
+          case k
+          when Key
+            if removed_set && removed_set.includes?(k[1])
+              gone << k
+              seeds << {fid, k[1]}
+              next
+            end
+            item = @items[k]?
+            fresh = item.try { |it| @fingerprint_of.try(&.call(file, rev, it.range)) }
+            if item.nil? || fresh.nil? || fresh != k[2]
+              # A keyed entry whose text changed can never be hit again: drop
+              # it, and drop every summary that read it.
+              gone << k
+              seeds << {fid, k[1]}
+            end
+          when InitKey, EKey
             gone << k
-            seeds << {fid, k[1]}
-            next
           end
-          item = @items[k]?
-          fresh = item.try { |it| @fingerprint_of.try(&.call(file, rev, it.range)) }
-          if item.nil? || fresh.nil? || fresh != k[2]
-            # A keyed entry whose text changed can never be hit again: drop
-            # it, and drop every summary that read it.
-            gone << k
-            seeds << {fid, k[1]}
-          end
-        when InitKey
-          gone << k if k.file == fid
-        when EKey
-          gone << k if k[4] == fid
         end
+      end
+      if entries = @yield_info_cache.delete(fid)
+        @yield_info_count -= entries.size
       end
       removed_items.try &.each do |oid|
         r = {fid, oid}
@@ -531,6 +587,7 @@ module Opal::Types
       *,
       item : Items::Item? = nil,
       shape_key : ShapeKey? = nil,
+      fallback : Bool = false,
       &block : -> Summary?
     ) : Summary
       Cooperative.checkpoint
@@ -594,10 +651,11 @@ module Opal::Types
       entry_rem = @max_total - @call_computed
       scc_base = @scc_members.size
       pending = Summary.new(@table.pending, [] of TyId)
-      node = SccNode.new(k, block, pending, 0, Set(Read).new, ({} of AnyKey => Int32), Set(AnyKey).new, item, shape_key, level, entry_depth, entry_rem)
+      node = SccNode.new(k, block, pending, 0, Set(Read).new, ({} of AnyKey => Int32), Set(AnyKey).new, item, level, entry_depth, entry_rem)
       @working[k] = node
       if sk = shape_key
-        (@shapes[sk] ||= Set(Key).new) << k if k.is_a?(Key)
+        shapes = fallback ? @fallback_shapes : @shapes
+        (shapes[sk] ||= Set(Key).new) << k if k.is_a?(Key)
       end
 
       @stack << k
@@ -925,11 +983,22 @@ module Opal::Types
       @working.delete(node.key)
       node.value = sanitize_pending(node.value)
       @cache[node.key] = node.value
+      if fid = file_id_of(node.key)
+        (@file_keys[fid] ||= Set(AnyKey).new) << node.key
+      end
       if (k = node.key).is_a?(Key) && (it = node.item)
         @items[k] = it
       end
       record(node.key, node.reads)
       evict_incomplete_dependents(node.key)
+    end
+
+    private def file_id_of(k : AnyKey) : Int32?
+      case k
+      when Key     then k[0]
+      when InitKey then k.file
+      when EKey    then k[4] >= 0 ? k[4] : nil
+      end
     end
 
     private def rollback_node(node : SccNode) : Nil
@@ -1004,6 +1073,12 @@ module Opal::Types
         end
       end
       drop_key_metadata(k)
+      if fid = file_id_of(k)
+        if set = @file_keys[fid]?
+          set.delete(k)
+          @file_keys.delete(fid) if set.empty?
+        end
+      end
       @invalidated += 1 if @cache.delete(k)
       read_of(k).try { |r| queue << r }
     end
@@ -1015,6 +1090,10 @@ module Opal::Types
       if bucket = @shapes[shape_key]?
         bucket.delete(k)
         @shapes.delete(shape_key) if bucket.empty?
+      end
+      if fbucket = @fallback_shapes[shape_key]?
+        fbucket.delete(k)
+        @fallback_shapes.delete(shape_key) if fbucket.empty?
       end
     end
 

@@ -827,10 +827,11 @@ describe "CPA inference baseline and solver observability" do
     end
   end
 
-  describe "MAX_SHAPES fallback behavior" do
-    it "reproduces lost omitted defaults past MAX_SHAPES" do
+  describe "MAX_SHAPES per-parameter widening and canonical summary keys" do
+    it "preserves omitted defaults and monomorphic parameters past MAX_SHAPES" do
       classes = (1..18).map { |i| "class T#{i}; end" }.join("\n")
       calls = (1..18).map { |i| "r#{i} = defaulted(T#{i}.new)" }.join("\n  ")
+      pair_calls = (1..18).map { |i| "p#{i} = keep_second(T#{i}.new, \"const\")" }.join("\n  ")
       src = <<-CR
         #{classes}
 
@@ -838,9 +839,14 @@ describe "CPA inference baseline and solver observability" do
           y
         end
 
+        def keep_second(x, y)
+          {x, y}
+        end
+
         def entry
           #{calls}
-          r18
+          #{pair_calls}
+          {r18, p18}
         end
         CR
 
@@ -849,17 +855,19 @@ describe "CPA inference baseline and solver observability" do
 
       got["r1"].should eq "String"
       got["r16"].should eq "String"
+      got["r17"].should eq "String"
+      got["r18"].should eq "String"
+      got["p1"].should eq "Tuple(T1, String)"
+      got["p17"].should eq "Tuple(?, String)"
+      got["p18"].should eq "Tuple(?, String)"
       typing.summaries.shape_fallbacks.should be > 0
-      # Baseline Track B3 bug: fallback_omitted is nil when there is no block,
-      # so call 17 drops omitted default `y = "hi"` and degrades to "?".
-      # Target (Track B3): got["r17"] == "String" and got["r18"] == "String".
-      got["r17"].should eq "?"
-      got["r18"].should eq "?"
+      typing.summaries.max_shape_bucket_size.should be <= Types::Summaries::MAX_SHAPES
     end
 
-    it "reproduces unbounded block and for_yields fallback buckets past MAX_SHAPES" do
+    it "strictly bounds block and for_yields fallback buckets past MAX_SHAPES without false Nil" do
       classes = (1..24).map { |i| "class K#{i}; end" }.join("\n")
       calls = (1..24).map { |i| "r#{i} = with_blk(K#{i}.new) { |v| K#{i}.new }" }.join("\n  ")
+      cond_calls = (1..24).map { |i| "m#{i} = maybe_blk(K#{i}.new) { |v| K#{i}.new }" }.join("\n  ")
       src = <<-CR
         #{classes}
 
@@ -867,20 +875,124 @@ describe "CPA inference baseline and solver observability" do
           yield x
         end
 
+        def maybe_blk(x)
+          if x
+            yield x
+          end
+        end
+
         def entry
           #{calls}
-          r24
+          #{cond_calls}
+          {r24, m24}
         end
         CR
 
       typing, state, _ = cpa_setup(src)
-      cpa_def_locals(typing, state, "r1 = with_blk")
+      got = cpa_def_locals(typing, state, "r1 = with_blk")
 
       typing.summaries.shape_fallbacks.should be > 0
-      # Baseline Track B3 bug: fallback keys still vary per arg/block_ret and keep
-      # inserting into @shapes[shape_key], growing past MAX_SHAPES (16).
-      # Target (Track B3): max_shape_bucket_size stays strictly bounded.
-      typing.summaries.max_shape_bucket_size.should be > Types::Summaries::MAX_SHAPES
+      typing.summaries.max_shape_bucket_size.should be <= Types::Summaries::MAX_SHAPES
+      # Widened block_ret stays Unknown (never nil/Pending), so `if x; yield x; end`
+      # degrades to "?" rather than falsely collapsing to "Nil".
+      got["m24"].should eq "?"
+    end
+
+    it "bounds distinct omitted masks with a block even when the fallback bucket fills" do
+      typing, _, _ = cpa_setup("def f(a = 1, b = 2, c = 3); yield; end")
+      site = typing.def_map[Semantics::DefMap::PROGRAM].members["f"].first
+      table = typing.table
+      cache = Types::Summaries.new(table, max_shapes: 1)
+      int = table.named?("Int32").not_nil!
+      8.times do |mask|
+        omitted = (0..2).select { |i| mask.bit(i) == 1 }
+        cache.get(site, int, [int, int, int, int], omitted: omitted, has_block_slot: true) do |args, defaults|
+          (defaults || [] of Int32).should eq omitted
+          args.last.should eq int
+          Types::Summaries::Summary.new(int, [] of Types::TyId)
+        end
+      end
+      cache.size.should eq 1 + Types::Summaries::MAX_FALLBACK_SHAPES
+      cache.invalidate_file(site.file)
+      cache.size.should eq 0
+      cache.max_shape_bucket_size.should eq 0
+    end
+
+    it "strips unused block_ret for statement-only yielders and omits redundant t == rt args" do
+      src = <<-CR
+        def stmt_tap(x : Int32)
+          yield x
+          x
+        end
+
+        def loop_each(n : Int32)
+          i = 0
+          while i < n
+            yield i
+            i += 1
+          end
+          n
+        end
+
+        def value_map(x : Int32)
+          yield x
+        end
+
+        def exact_param(x : Int32)
+          x + 1
+        end
+
+        def entry(u : Int32)
+          a = stmt_tap(1) { "str" }
+          b = stmt_tap(2) { true }
+          c = stmt_tap(3) { 1.5 }
+          d = loop_each(5) { |i| "s" }
+          e = loop_each(5) { |i| true }
+          f = value_map(1) { "mapped" }
+          g = value_map(1) { true }
+          h = exact_param(u)
+          {a, b, c, d, e, f, g, h}
+        end
+        CR
+
+      typing, state, _ = cpa_setup(src)
+      got = cpa_def_locals(typing, state, "a = stmt_tap")
+      got["a"].should eq "Int32"
+      got["b"].should eq "Int32"
+      got["c"].should eq "Int32"
+      got["d"].should eq "Int32"
+      got["e"].should eq "Int32"
+      got["f"].should eq "String"
+      got["g"].should eq "Bool"
+      got["h"].should eq "Int32"
+      # stmt_tap (3 different block return types) and loop_each (2 different block
+      # return types) each share a single canonical summary (block_ret stripped +
+      # redundant `Int32 == Int32` omitted), while value_map keeps 2 distinct shapes.
+      typing.summaries.size.should be <= 6
+    end
+
+    it "invalidates cached yield_info when a def edits from statement-only yield to returning yield" do
+      # Same byte length (`yield x; x` vs `  yield x `) so DefMap ranges stay valid.
+      src = <<-CR
+        def helper(x : Int32)
+          yield x; x
+        end
+
+        def entry
+          r = helper(1) { "hello" }
+          r
+        end
+        CR
+
+      typing, state, vfs = cpa_setup(src, uri: "file:///yield_inv.cr")
+      cpa_def_locals(typing, state, "r = helper")["r"].should eq "Int32"
+
+      edited_src = src.sub("yield x; x", "  yield x ")
+      edited = vfs.change("file:///yield_inv.cr", 2_i64, [{nil.as(LineCol?), nil.as(LineCol?), edited_src}], PositionEncoding::UTF16)
+      typing.evict_file(edited.id, keep_revision: edited.revision)
+      typing.invalidate_summaries(edited.id)
+
+      cpa_def_locals(typing, edited, "r = helper")["r"].should eq "String"
     end
   end
 
