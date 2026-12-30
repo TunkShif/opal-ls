@@ -864,7 +864,7 @@ describe "CPA inference baseline and solver observability" do
       typing.summaries.max_shape_bucket_size.should be <= Types::Summaries::MAX_SHAPES
     end
 
-    it "strictly bounds block and for_yields fallback buckets past MAX_SHAPES without false Nil" do
+    it "bounds block and yield specializations past MAX_SHAPES without false Nil" do
       classes = (1..24).map { |i| "class K#{i}; end" }.join("\n")
       calls = (1..24).map { |i| "r#{i} = with_blk(K#{i}.new) { |v| K#{i}.new }" }.join("\n  ")
       cond_calls = (1..24).map { |i| "m#{i} = maybe_blk(K#{i}.new) { |v| K#{i}.new }" }.join("\n  ")
@@ -969,6 +969,47 @@ describe "CPA inference baseline and solver observability" do
       # return types) each share a single canonical summary (block_ret stripped +
       # redundant `Int32 == Int32` omitted), while value_map keeps 2 distinct shapes.
       typing.summaries.size.should be <= 6
+    end
+
+    it "distinguishes assigned block values even after an earlier discarded yield" do
+      src = <<-CR
+        def assigned
+          yield
+          x = yield
+          {x, true}
+        end
+
+        def entry
+          a = assigned { "x" }
+          b = assigned { 2 }
+          {a, b}
+        end
+        CR
+
+      typing, state, _ = cpa_setup(src)
+      got = cpa_def_locals(typing, state, "a = assigned")
+      got["a"].should eq "Tuple(String, Bool)"
+      got["b"].should eq "Tuple(Int32, Bool)"
+    end
+
+    it "does not spend fallback slots on depth cuts" do
+      typing, _, _ = cpa_setup("def f(a = 1, b = 2, c = 3); yield; end")
+      site = typing.def_map[Semantics::DefMap::PROGRAM].members["f"].first
+      table = typing.table
+      cache = Types::Summaries.new(table, max_depth: 1, max_shapes: 1)
+      int = table.named?("Int32").not_nil!
+      args = [int, int, int, int]
+      value = Types::Summaries::Summary.new(int, [] of Types::TyId)
+      cache.get(site, int, args, has_block_slot: true) { value }
+      cache.expansion(1_u64, 0, int, [] of Types::TyId) do
+        (1..4).each do |mask|
+          omitted = (0..2).select { |i| mask.bit(i) == 1 }
+          cache.get(site, int, args, omitted: omitted, has_block_slot: true) { value }
+        end
+        value
+      end
+      cache.depth_cuts.should eq 4
+      cache.get(site, int, args, omitted: [0, 2], has_block_slot: true) { value }.returns.should eq int
     end
 
     it "invalidates cached yield_info when a def edits from statement-only yield to returning yield" do

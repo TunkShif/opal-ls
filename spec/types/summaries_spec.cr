@@ -45,6 +45,26 @@ private def caller_local(typing, state, name : String) : String
 end
 
 describe "Types::Summaries invalidation" do
+  it "drops the edited file's expansion and initializer keys and their cross-file readers" do
+    _, typing, state, _, _ = summaries_fixture
+    cache = typing.summaries
+    members = typing.def_map[Semantics::DefMap::PROGRAM].members
+    callee = members["a"].first
+    caller = members["b"].first
+    t = typing.table.unknown
+    args = [] of Types::TyId
+    cache.expansion(1_u64, 0, t, args, state.id.value.to_i32) { cache.unknown_summary }
+    cache.get(caller, t, args) do
+      cache.ivar_init(callee, t) { cache.unknown_summary }
+      cache.expansion(1_u64, 0, t, args, callee.file.value.to_i32) { cache.unknown_summary }
+    end
+    cache.size.should eq 4
+    cache.invalidate_file(callee.file)
+    cache.size.should eq 1
+    cache.invalidate_file(state.id)
+    cache.size.should eq 0
+  end
+
   it "keeps unchanged defs and drops readers of an edited def" do
     vfs, typing, state, lib_uri, lib_src = summaries_fixture
 
