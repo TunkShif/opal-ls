@@ -900,12 +900,15 @@ describe "DefIds and the word index" do
 
   it "isolates newly opened nested monorepo disk files without rebuilding the project view (#98)" do
     with_project({
-      "shard.yml"                 => "name: mono\ntargets:\n  mono:\n    main: src/mono.cr\n",
-      "src/mono.cr"               => "class Mono; end\n",
-      "components/sub/shard.yml"  => "name: sub\n",
-      "components/sub/src/sub.cr" => "class Sub; end\n",
-      "spec/spec_helper.cr"       => "require \"../src/mono\"\n",
-      "spec/one_spec.cr"          => "require \"./spec_helper\"\nclass One; end\n",
+      "shard.yml"                          => "name: mono\ntargets:\n  mono:\n    main: src/mono.cr\n",
+      "src/mono.cr"                        => "class Mono; end\n",
+      "components/sub/shard.yml"           => "name: sub\n",
+      "components/sub/src/sub.cr"          => "class Sub; end\n",
+      "components/sub/spec/spec_helper.cr" => "require \"../src/sub\"\n",
+      "components/sub/spec/a_spec.cr"      => "require \"./spec_helper\"\nclass SubSpecA; end\n",
+      "components/sub/spec/b_spec.cr"      => "require \"./spec_helper\"\nclass SubSpecB; end\n",
+      "spec/spec_helper.cr"                => "require \"../src/mono\"\n",
+      "spec/one_spec.cr"                   => "require \"./spec_helper\"\nclass One; end\n",
     }) do |root|
       vfs = VFS.new
       idx = Index.new(project(root), vfs).tap(&.load(workers: 1))
@@ -924,6 +927,18 @@ describe "DefIds and the word index" do
       idx.live_map?(proj_map).should be_true
       idx.live_map?(spec_map).should be_true
       idx.rebuilds.should eq rebuilds
+
+      # Opening a nested component spec indexes its sibling specs on first view build,
+      # so opening subsequent specs in the same component stays unchanged with zero rebuilds.
+      sub_a_path = File.join(root, "components/sub/spec/a_spec.cr")
+      sub_b_path = File.join(root, "components/sub/spec/b_spec.cr")
+      sub_a_state = vfs.open(VFS.uri_for(sub_a_path), File.read(sub_a_path), 1)
+      idx.update(sub_a_state).should be_false
+      sub_spec_map = idx.def_map_for(sub_a_state.id)
+      sub_spec_map.lookup_path("SubSpecB").should_not be_nil
+      sub_b_state = vfs.open(VFS.uri_for(sub_b_path), File.read(sub_b_path), 1)
+      idx.unchanged_for_open?(sub_b_state).should be_true
+      idx.def_map_for(sub_b_state.id).should be(sub_spec_map)
 
       # A newly created disk spec joining an already-built spec group invalidates only that spec view.
       new_spec_path = File.join(root, "spec/two_spec.cr")

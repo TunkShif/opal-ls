@@ -282,6 +282,7 @@ module Opal::Workspace
     end
 
     @nested_views = {} of String => View
+    @loaded_nested_specs = Set(String).new
     @library_view : View? = nil
     # Spec programs by (project root, first required file).
     @spec_views = {} of {String, String} => View
@@ -342,6 +343,7 @@ module Opal::Workspace
     end
 
     private def helper_groups_uncached(root : String) : Array({String, String})
+      ensure_nested_specs_loaded(root)
       spec_dir = File.join(root, "spec") + "/"
       groups = Set({String, String}).new
       @entries.each_value do |e|
@@ -355,6 +357,7 @@ module Opal::Workspace
     private def spec_view(group : {String, String}) : View
       @spec_views[group] ||= begin
         root, helper = group
+        ensure_nested_specs_loaded(root)
         spec_dir = File.join(root, "spec") + "/"
         files = [] of FileId
         @entries.each do |id, e|
@@ -364,6 +367,15 @@ module Opal::Workspace
         end
         View.new(files.sort_by { |id| @entries[id]?.try(&.path) || "" })
       end
+    end
+
+    private def ensure_nested_specs_loaded(root : String) : Nil
+      return if root == @project.root || !@loaded_nested_specs.add?(root)
+      spec_dir = File.join(root, "spec")
+      return unless File.directory?(spec_dir)
+      nested = Project.new(root, [] of String, nil, nil, @project.target_triple)
+      specs = nested.source_files.select { |p| p.starts_with?(spec_dir + "/") && p.ends_with?("_spec.cr") }
+      load_missing(specs)
     end
 
     # Every indexed file (what the old single DefMap covered).
