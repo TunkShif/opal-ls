@@ -152,7 +152,14 @@ module Opal::Types
       if args.empty? && !virtual
         return @bare_named[def_id] ||= intern(Ty.new(TyKind::Named, def_id, EMPTY_ARGS))
       end
-      intern(Ty.new(TyKind::Named, def_id, cap_args(args), virtual: virtual))
+      intern(Ty.new(TyKind::Named, def_id, cap_args(virtualize_args(args)), virtual: virtual))
+    end
+
+    # Crystal always virtualizes generic type arguments of nominal generic
+    # types (`Array(A)`, `Hash(K, A)`, `Box(A)`, etc.).
+    private def virtualize_args(args : Array(TyId)) : Array(TyId)
+      return args if args.empty? || args.all? { |a| virtualize(a) == a }
+      args.map { |a| virtualize(a) }
     end
 
     # A restriction admits descendants, while a constructor produces an
@@ -166,8 +173,11 @@ module Opal::Types
         return id if !@def_map.abstract?(d) && (@def_map[d].kind.struct? || @def_map.subtypes(d).empty?)
         named(d, t.args, virtual: true)
       when .metaclass?
-        metaclass(virtualize(t.args.first))
+        inner = t.args.first
+        v = virtualize(inner)
+        v == inner ? id : metaclass(v)
       when .union?
+        return id if t.args.all? { |m| virtualize(m) == m }
         union(t.args.map { |m| virtualize(m) })
       else
         id
@@ -249,7 +259,9 @@ module Opal::Types
     end
 
     def proc(params : Array(TyId), ret : TyId) : TyId
-      intern(Ty.new(TyKind::Proc, args: cap_args(params + [ret])))
+      args = params.map { |p| virtualize(p) }
+      args << virtualize(ret)
+      intern(Ty.new(TyKind::Proc, args: cap_args(args)))
     end
 
     # Flattened, deduplicated union without ancestor or tuple merging, sorted

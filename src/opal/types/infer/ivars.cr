@@ -63,6 +63,7 @@ module Opal::Types
     ) : TyId
       return table.unknown unless owner
       kind = class_var ? Items::ItemKind::ClassVar : Items::ItemKind::InstanceVar
+      first_assigned : {Semantics::TypeId, Array(Semantics::Site)}? = nil
       map.ancestors(owner).each do |anc|
         info = map[anc]
         # Program#initialize and TopLevelVisitor declare these fields
@@ -116,11 +117,12 @@ module Opal::Types
           end
         end
         return table.union(types) unless types.empty?
-        unless assigned.empty?
-          return assigned_ivar_type(map, table, anc, name, class_var, assigned,
-            summaries: summaries, source_loader: source_loader,
-            macro_expander: macro_expander, def_body_expander: def_body_expander)
-        end
+        first_assigned ||= {anc, assigned} unless assigned.empty?
+      end
+      if fa = first_assigned
+        return assigned_ivar_type(map, table, fa[0], name, class_var, fa[1],
+          summaries: summaries, source_loader: source_loader,
+          macro_expander: macro_expander, def_body_expander: def_body_expander)
       end
       table.unknown
     end
@@ -305,12 +307,7 @@ module Opal::Types
         # (`@x ||= v` / `@x &&= v` read `@x` before writing, so `@x` stays nilable).
         summaries.try &.note_call_name("initialize")
         all_init = !inits.empty? && inits.all? do |init|
-          writes = sites.select { |s| !s.item.origin.op_assigned? && s.file == init.file && init.item.range.covers?(s.item.range) }
-          next true if writes.any?(&.item.origin.param?)
-          node = source_loader.try(&.call(init))
-          next !writes.empty? unless node && summaries
-          prepared = summaries.prepared_bodies.fetch(init.file, node, map.flags)
-          definitely_initialized?(prepared, writes, inits, init, sites)
+          init_definitely_initializes?(map, init, inits, sites, summaries, source_loader, Set(UInt64).new)
         end
         types << table.nil_ty unless all_init
       else
@@ -349,9 +346,31 @@ module Opal::Types
       end.returns
     end
 
+    private def self.init_definitely_initializes?(
+      map : Semantics::DefMap,
+      init : Semantics::Site,
+      inits : Array(Semantics::Site),
+      sites : Array(Semantics::Site),
+      summaries : Summaries?,
+      source_loader : SourceLoader?,
+      visiting : Set(UInt64),
+    ) : Bool
+      return false unless visiting.add?(init.item.object_id)
+      begin
+        writes = sites.select { |s| !s.item.origin.op_assigned? && s.file == init.file && init.item.range.covers?(s.item.range) }
+        return true if writes.any?(&.item.origin.param?)
+        node = source_loader.try(&.call(init))
+        return !writes.empty? unless node && summaries
+        prepared = summaries.prepared_bodies.fetch(init.file, node, map.flags)
+        definitely_initialized?(map, prepared, writes, inits, init, sites, summaries, source_loader, visiting)
+      ensure
+        visiting.delete(init.item.object_id)
+      end
+    end
+
     # Walk only paths that have not assigned the field yet. A join is
     # safe when every incoming path has already crossed a write.
-    private def self.definitely_initialized?(prepared, writes, inits, init, sites) : Bool
+    private def self.definitely_initialized?(map, prepared, writes, inits, init, sites, summaries, source_loader, visiting) : Bool
       cfg = prepared.cfg
       queue = [Flow::CFG::ENTRY]
       seen = Set(Flow::BlockId).new
@@ -372,7 +391,7 @@ module Opal::Types
             # constructor initializes anything by itself.
             others = inits.reject { |other| other == init }
             !others.empty? && others.all? do |other|
-              sites.any? { |s| s.item.origin.param? && s.file == other.file && other.item.range.covers?(s.item.range) }
+              init_definitely_initializes?(map, other, inits, sites, summaries, source_loader, visiting)
             end
           else
             false

@@ -577,7 +577,7 @@ module Opal::Types
       return if !@summarising && @table.nil_type?(dt)
       bd = @body.binding(b)
       if r = bd.restriction
-        declared = @env[b]? || parse_type(r)
+        declared = @env[b]? || @table.virtualize(parse_type(r))
         ty = declared_flow(declared, dt)
         @env[b] = ty
         @responds.delete(b)

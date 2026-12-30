@@ -485,6 +485,64 @@ describe Types::Infer do
     type_of_local(r, "varied").split(" | ").sort.should eq %w(Float64 Int32)
   end
 
+  it "virtualizes generic args, procs, narrowed types, rescues and uninitialized storage consistently" do
+    r = infer(<<-CR, -1)
+      class Parent
+        def value : Number
+          1
+        end
+      end
+      class Child < Parent
+        def value : Number
+          1.0
+        end
+      end
+      class MyErr < Exception
+        def code : Number
+          1
+        end
+      end
+      class SubErr < MyErr
+        def code : Number
+          1.0
+        end
+      end
+      class Wrapper(T)
+        getter val : T
+        def initialize(@val : T); end
+      end
+      def test(h : Hash(String, Parent)?, raw, t_type : Tuple(Parent))
+        merged_hash = h || {} of String => Parent
+        from_wrap = Wrapper.new(Parent.new).val.value
+        from_proc = (-> { Parent.new }).call.value
+        u = uninitialized Parent
+        from_uninit = u.value
+        from_tuple_lit = {Parent.new}[0].value
+        from_tuple_type = t_type[0].value
+        narrowed = if raw.is_a?(Parent)
+                     raw.value
+                   else
+                     0
+                   end
+        exact_narrow = begin
+          p = Parent.new
+          p.is_a?(Parent) ? p.value : 0
+        end
+        rescued = begin
+          1
+        rescue ex : MyErr
+          ex.code
+        end
+      end
+      CR
+    type_of_local(r, "merged_hash").should eq "Hash(String, Parent)"
+    type_of_local(r, "from_tuple_lit").should eq "Int32"
+    type_of_local(r, "exact_narrow").should eq "Int32"
+    %w(from_wrap from_proc from_uninit from_tuple_type narrowed rescued).each do |name|
+      {name, type_of_local(r, name).split(" | ").sort}.should eq({name, %w(Float64 Int32)})
+    end
+  end
+
   it "keeps an exact result when virtual dispatch exceeds the descendant budget" do
     children = (1..10).map { |i| "class Child#{i} < Parent; def value; 1.0; end; end" }.join("\n")
     r = infer(<<-CR, 11)
@@ -2090,19 +2148,59 @@ describe "Types::Infer unified def-body assigned ivar/cvar inference" do
     r = infer(<<-CR, -1)
       class State(T)
         @slot = uninitialized T
-        def initialize(@n = 1); end
+        def initialize(@n = 1)
+          @buf = 0
+        end
         def initialize(name : String)
           initialize(1)
         end
         def read
-          {@slot, @n}
+          {@slot, @n, @buf}
+        end
+      end
+      class Mutual
+        def initialize(a : Int32)
+          initialize("x")
+        end
+        def initialize(b : String)
+          initialize(1)
+        end
+        def set
+          @x = 1
+        end
+        def read
+          @x
         end
       end
       def test
         result = State(String).new("a").read
+        mutual = Mutual.new("a").read
       end
       CR
-    type_of_local(r, "result").should eq "Tuple(String, Int32)"
+    type_of_local(r, "result").should eq "Tuple(String, Int32, Int32)"
+    type_of_local(r, "mutual").should eq "Int32?"
+  end
+
+  it "prefers ancestor type-body ivar declarations over subclass method writes" do
+    r = infer(<<-CR, -1)
+      module Buffered
+        @rem = 0
+      end
+      class Descriptor
+        include Buffered
+        def initialize; end
+        def seek
+          @rem = 1
+        end
+        def read
+          @rem
+        end
+      end
+      def test
+        rem = Descriptor.new.read
+      end
+      CR
+    type_of_local(r, "rem").should eq "Int32"
   end
 
   it "cuts recursive assigned-ivar cycles cleanly and avoids local-variable shadowing false positives" do

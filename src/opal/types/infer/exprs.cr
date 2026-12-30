@@ -60,7 +60,7 @@ module Opal::Types
            when .other?
              case e.syntax
              when .uninitialized_var?
-               e.type_text.try { |t| parse_type(t, e) } || @table.unknown
+               e.type_text.try { |t| @table.virtualize(parse_type(t, e)) } || @table.unknown
              when .pointerof?
                e.children.first?.try { |c| @table.named?("Pointer", [operand(c)]) } || @table.unknown
              when .sizeof?, .instance_sizeof?, .alignof?, .instance_alignof?, .offsetof?
@@ -84,7 +84,7 @@ module Opal::Types
     # those param types select.
     private def method_proc_type(e : HIR::Expr) : TyId
       name = e.name || return @table.unknown
-      params = (e.type_text || "").split('\u0000', remove_empty: true).map { |t| parse_type(t) }
+      params = (e.type_text || "").split('\u0000', remove_empty: true).map { |t| @table.virtualize(parse_type(t)) }
       return @table.unknown if params.any? { |p| @table.unknown?(p) }
       recv = e.receiver.try { |r| operand(r) } || implicit_self(e)
       groups = method_groups(recv, name)
@@ -295,7 +295,7 @@ module Opal::Types
       when .array_node?
         elem = e.type_text.try { |t| parse_type(t, e) } || (elems.empty? ? @table.unknown : union_or_unknown(elems))
         return @table.pending if e.type_text.nil? && elem == @table.pending
-        @table.named!("Array", [@table.virtualize(elem)])
+        @table.named!("Array", [elem])
       when .hash_node?
         if k = e.type_text
           @table.named!("Hash", [parse_type(k, e), e.type_text2.try { |v| parse_type(v, e) } || @table.unknown])
@@ -602,7 +602,7 @@ module Opal::Types
       v = value.strip
       return table.unknown if v.empty?
       if v.starts_with?("uninitialized ")
-        return TypeExprParser.parse(v.lchop("uninitialized "), table, ns, type_params, file: file)
+        return table.virtualize(TypeExprParser.parse(v.lchop("uninitialized "), table, ns, type_params, file: file))
       end
       case v
       when /\A-?\d[\d_]*(_?[iu]\d+)?\z/       then return table.named!(v =~ /([iu]\d+)\z/ ? ($1.starts_with?('i') ? "Int#{$1[1..]}" : "UInt#{$1[1..]}") : unsuffixed_int_type(v))
@@ -1165,10 +1165,11 @@ module Opal::Types
 
     private def narrow_to(current : TyId, target : TyId) : TyId
       return @table.pending if current == @table.pending
-      return target if @table.unknown?(current)
+      vtarget = @table.virtualize(target)
+      return vtarget if @table.unknown?(current)
       kept = @table.members(current).select { |m| subtype?(m, target) }
       return @table.union(kept) unless kept.empty?
-      possible = @table.members(target).select { |tm| may_intersect?(current, tm) }
+      possible = @table.members(vtarget).select { |tm| may_intersect?(current, tm) }
       possible.empty? ? @table.no_return : @table.union(possible)
     end
 
@@ -1277,7 +1278,7 @@ module Opal::Types
     private def enter(id : HIR::ExprId) : Nil
       e = @body.expr(id)
       if e.kind.rescue?
-        e.binding.try { |b| assign(b, e.type_text.try { |t| parse_type(t) } || @table.named!("Exception")) }
+        e.binding.try { |b| assign(b, @table.virtualize(e.type_text.try { |t| parse_type(t) } || @table.named!("Exception"))) }
         return
       end
       own = own_scope?(e)
@@ -1299,7 +1300,7 @@ module Opal::Types
         binding = @body.binding(b)
         r = binding.restriction
         assign(b, if r
-          parse_type(r)
+          @table.virtualize(parse_type(r))
         elsif binding.splat?
           # `|*args|` collects the arguments up to the bindings after it
           # (`|*a, b|`: `a` stops before `b`, which takes the last one).

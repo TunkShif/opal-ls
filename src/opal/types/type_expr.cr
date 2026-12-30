@@ -217,7 +217,8 @@ module Opal::Types
         break unless accept(',')
       end
       expect('}')
-      named ? @table.named_tuple(names, elems) : @table.tuple(elems)
+      velems = elems.map { |a| @table.virtualize(a) }
+      named ? @table.named_tuple(names, velems) : @table.tuple(velems)
     end
 
     # A `key:` entry ahead in `NamedTuple(...)`'s arg list.
@@ -316,13 +317,13 @@ module Opal::Types
       # bare `Tuple` is the generic class.
       if path.lchop("::") == "Tuple" && parens && !@text[start...@pos].includes?('*') &&
          args.none? { |a| @table[a].kind.type_param? }
-        return @table.tuple(args)
+        return @table.tuple(args.map { |a| @table.virtualize(a) })
       end
       # `NamedTuple(a: A)` is the structural named tuple `{a: A}`, with
       # the same guards.
       if path.lchop("::") == "NamedTuple" && parens && !names.empty? && !@text[start...@pos].includes?('*') &&
          args.none? { |a| @table[a].kind.type_param? }
-        return @table.named_tuple(names, args)
+        return @table.named_tuple(names, args.map { |a| @table.virtualize(a) })
       end
       # `Proc(A, R)` is the structural proc `A -> R` (`Proc(*T, R)` and
       # params stay nominal).
@@ -359,7 +360,7 @@ module Opal::Types
           TypeExprParser.parse(target, @table, info.namespace || Semantics::DefMap::PROGRAM, file: site.file)
         end
       end
-      @table.named(def_id, args.empty? ? args : args.map { |arg| @table.virtualize(arg) })
+      @table.named(def_id, args)
     end
 
     # The alias item *path* names (not followed), if it is one.
