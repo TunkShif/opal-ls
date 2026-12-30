@@ -30,7 +30,7 @@ Dependencies point downward (a layer only uses the ones above it in this table):
 | hir | `hir/expr.cr`, `body.cr`, `lower_body.cr`, `dump.cr` | def/file body → arena HIR with scopes, bindings, read/write refs; `{% if %}` chains as `MacroIf` with a `Cond` per branch |
 | flow | `flow/builder.cr`, `cfg.cr` | HIR → CFG of evaluation-ordered ops, branches, merges, rescue edges |
 | workspace (core) | `workspace/vfs.cr`, `project.cr`, `require_resolver.cr`, `cache_adapter.cr`, `index.cr` | `VFS` / `FileState` / `Snapshot` (`FileId` interning, overlays, bounded disk-state & line-index LRUs); subprocess-free injectable `Project`; `CrystalPath`-compatible requires; parallel indexing via `Platform::Parallel`; session `ExpansionCache`; incremental early cutoff; one DefMap per program view (`Index::View`); optional `on_def_map_built` and `CacheAdapter` extension hooks |
-| types | `types/ty.cr`, `type_expr.cr`, `infer.cr`, `call_resolver.cr`, `summaries.cr`, `constructors.cr`, `bodies.cr`, `macro_host.cr`, `engine.cr` | interned `Ty`, restriction parser, capture-free `Subst`, dataflow `Infer`, overload resolution, per-call-shape return summaries, `Bodies` / `BodyCache`, `MacroHost` / `MacroTypeRef`, and core solver driver `Types::Engine` (aliased as `IDE::Typing`) |
+| types | `types/ty.cr`, `type_expr.cr`, `infer/`, `prepared_body.cr`, `call_resolver.cr`, `summaries.cr`, `constructors.cr`, `bodies.cr`, `macro_host.cr`, `engine.cr` | interned `Ty`, restriction parser, capture-free `Subst`, dataflow `Infer`, overload resolution, per-call-shape return summaries, `Bodies` / `BodyCache`, `MacroHost` / `MacroTypeRef`, and core solver driver `Types::Engine` (aliased as `IDE::Typing`) |
 | ide | `ide/session.cr`, `ide/syntax_features.cr`, `ide/*.cr` | protocol-free `Opal::IDE::Session` (multi-root/single-root lifecycle, `VFS`/`BodyCache`/`Typing` ownership, unified byte-offset/TextRange query chains), DefMap-free `SyntaxFeatures`, analysis, locals, completion, type info, range-pruned tokens, signature help, navigation, references/rename |
 | cache (native) | `cache.cr`, `cache/pack.cr`, `store.cr`, `local.cr`, `facts.cr`, `index_adapter.cr` | binary packs (`SCHEMA = 8`: string table, checksum, atomic write); global stdlib/shard item packs, stdlib facts pack, `PackKind::Expansions` sibling packs, project-local packs, and `Cache::IndexAdapter` attaching `Index#store` / `#local` |
 | compiler (native) | `compiler.cr`, `compiler/job.cr`, `output.cr`, `toolchain.cr`, `project_detect.cr`, `checker.cr`, `exporter.cr`, `stdlib_export.cr`, `workspace/compiler_facts.cr` | `crystal` subprocesses (`ProjectDetect.detect`, check/format), residual `CompilerFacts` attached via `Index#on_def_map_built` |
@@ -184,10 +184,20 @@ crystal build/tool (background fibers) → diagnostics, residual compiler facts,
 `solve` (worklist, reverse postorder, widening after 8 changes) +
 `solve_dead`; `eval_expr` is the per-op transfer; `refine` applies
 `narrowing`/`case_facts` per edge; `env_before`/`env_at` replay a block to
-a program point (completion via `Typing#infer_at_live`). Cached bodies in
-`IDE::Typing#@results` are extracted via `Infer#to_result` into immutable
-`Types::InferResult` values so transient solver state, CFG, CST/source
-references, and closures are immediately eligible for GC.
+a program point (completion via `Typing#infer_at_live`). `Infer#to_result` extracts
+immutable `Types::InferResult` values for `IDE::Typing#@results`. Each run
+owns its environments, pending work, resolutions and source references.
+
+`types/infer.cr` loads the solver from `infer/infer.cr`, expression transfer
+and narrowing from `exprs.cr`, dispatch and specialization from `calls.cr`,
+field inference from `ivars.cr`, and built-in rules from `contracts.cr`.
+`Types::PreparedBody` groups lowered HIR, the read-only CFG, expression
+parents and reverse postorder. Summary runs share these inputs across
+specializations and views via `Engine::SourceCache`. Its LRU retains up to
+64 methods of at most 256 expressions each. File eviction drops that
+file's entries. The key includes the absolute range and a fingerprint of
+the actual method text, including expanded macros and compiler facts.
+A change to target flags clears the pool because it affects CFG branches.
 
 ### Call resolution
 
@@ -208,7 +218,8 @@ IDE: `CallContext` (textual enclosing-call scan), `SignatureHelp`,
 self, args[, block value])` → return and yield types, keyed by `Item#object_id`
 and the def's own range hash (`Typing#range_fingerprint`) instead of file
 revision or byte offsets so unaffected and shifted defs survive body and
-in-place plain-def edits. A read graph (`@reads`/`@dependents`) tracks
+in-place plain-def edits. A per-file index selects keys to recheck.
+A read graph (`@reads`/`@dependents`) tracks
 called defs and call names so `invalidate_file` / `invalidate_summaries`
 drops changed defs and their transitive readers. The fact index keeps the
 summaries of items that share a location apart: the members one `{% for %}`
@@ -219,10 +230,15 @@ and mutual recursion) are discovered on the fly via Tarjan SCCs and iterated
 to a fixed point (`solve_scc`, `MAX_SCC_ITERS = 4`, `MAX_SCC_SIZE = 256`,
 with `Pending` as the initial seed and `rollback_scc` on cooperative aborts)
 before committing cycle members to `@cache`. `Pending` (`ty.cr`) vanishes
-from unions, doesn't end control flow, and reads as unknown. Per-(def, receiver)
-shapes track live `Key`s in a `Set` cleaned on drop; over `MAX_SHAPES`,
-return summaries keep the block value (a missing one makes `yield` Pending)
-and yield summaries keep the argument types.
+from unions, doesn't end control flow, and reads as unknown.
+
+A summary can reconstruct an argument identical to its declared restriction.
+An inspection of the method CST determines whether its yields can consume
+the block result. Statement-only yields omit that slot. Once a receiver
+reaches the shape cap, varying positions widen to Unknown while stable
+arguments and omitted defaults keep their meaning. A separate bucket
+holds up to four widened shapes. A further distinct shape that would
+exceed the bound returns an incomplete result (`ShapeBudget`).
 Summaries also record the `with x yield` receiver (`Summary#with_self`),
 which becomes the implicit `self` of the caller's block (`@block_self`,
 `Infer#with_self_at` for completion).
@@ -234,7 +250,7 @@ resolve through `redef_call` using `current_def`.
 `@[Primitive]` defs without a return type are typed by `primitive_return`
 instead of their empty bodies; bodies with a `return` inside `{% %}`
 summarise to unknown.
-Budgets: depth 12, 16 shapes per (def, receiver), 20k summaries per
+Budgets: depth 12, 16 primary and 4 fallback shapes per (def, receiver), 20k summaries per
 scope (`@call_computed`), SCC size 256 / 4 passes. `Infer#contract` covers
 stdlib methods whose types come from macros. Constants: `const_expr_type`;
 big tables via `truncated_value`.

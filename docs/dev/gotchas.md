@@ -77,9 +77,15 @@ changing it. Grammar quirks are in
 - `lib` and `out` are reserved words in Crystal code too (not just as
   params): `lib = ...`, `out = [] of X` fail to parse in opal's own
   source.
-- Summary shapes: over the per-def cap, return summaries must keep the
-  caller's block value (else `yield` is Pending and `if v; yield v; end`
-  becomes Nil) and yield summaries the argument types (Phase 8, O4).
+- Track summary shapes only when admitting a new solver frame. A depth or
+  work cut must leave both the primary and fallback buckets unchanged.
+  Keep an observed block result explicitly Unknown after widening. An absent
+  slot makes `yield` Pending and can make `if v; yield v; end` appear to
+  return only Nil. Keep omitted defaults distinct from supplied Unknowns.
+- `PreparedBody` can outlive its CST and be shared by several program views.
+  Keep it free of type ids and per-run state. Changed offsets require new
+  HIR even when a shifted def can reuse its return summary. Always fingerprint
+  the actual expansion before reusing the CFG of a synthetic def.
 - The book fixtures reuse class names across files; `book_diff.py`
   indexes each one alone. Ad-hoc probes that put several in one project
   merge their members.
