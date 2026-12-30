@@ -3567,6 +3567,9 @@ module Opal::Types
       @resolver ||= begin
         r = CallResolver.new(@table)
         r.yields = ->(s : Semantics::Site) { @source_loader ? yields?(s) : false }
+        if s = @summaries
+          r.on_combo_truncation = -> { s.note_combo_truncation }
+        end
         r
       end
     end

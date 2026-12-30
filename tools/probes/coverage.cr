@@ -52,5 +52,33 @@ t = Time.measure do
 end
 puts "defs=#{defs} locals+blockargs=#{total} typed=#{known} (#{(100.0 * known / total).round(1)}%) time=#{t.total_seconds.round(2)}s unknown=#{reasons}"
 
+computed = 0; hits = 0; completed_hits = 0; provisional_hits = 0; uncached = 0
+depth_cuts = 0; total_cuts = 0; shape_fallbacks = 0; combo_truncations = 0
+scc_iters = 0; scc_conv = 0; scc_iter_cap = 0; scc_size_cap = 0; scc_budget_cap = 0; scc_merged = 0
+max_bucket = 0
+typings.each_value do |tp|
+  s = tp.summaries
+  computed += s.computed
+  hits += s.hits
+  completed_hits += s.completed_hits
+  provisional_hits += s.provisional_hits
+  uncached += s.uncached
+  depth_cuts += s.depth_cuts
+  total_cuts += s.total_cuts
+  shape_fallbacks += s.shape_fallbacks
+  combo_truncations += s.combo_truncations
+  scc_iters += s.scc_iterations
+  scc_conv += s.scc_exits_converged
+  scc_iter_cap += s.scc_exits_iter_capped
+  scc_size_cap += s.scc_exits_size_capped
+  scc_budget_cap += s.scc_exits_budget_capped
+  scc_merged += s.scc_exits_merged
+  max_bucket = Math.max(max_bucket, s.max_shape_bucket_size)
+end
+puts "solver: computed=#{computed} hits=#{hits} (completed=#{completed_hits} provisional=#{provisional_hits}) " \
+     "uncached=#{uncached} depth_cuts=#{depth_cuts} total_cuts=#{total_cuts} " \
+     "shape_fallbacks=#{shape_fallbacks} max_shape_bucket=#{max_bucket} combo_truncations=#{combo_truncations} " \
+     "scc(iters=#{scc_iters} conv=#{scc_conv} iter_cap=#{scc_iter_cap} size_cap=#{scc_size_cap} budget_cap=#{scc_budget_cap} merged=#{scc_merged})"
+
 SLOW.sort_by(&.[0]).reverse.first(10).each { |x| puts x }
 puts "slow defs: #{SLOW.size}, total ms: #{SLOW.sum(&.[0]).round}"

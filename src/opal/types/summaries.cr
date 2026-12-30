@@ -110,6 +110,10 @@ module Opal::Types
 
     getter computed = 0
     getter hits = 0
+    # Completed cache hits served from `@cache`.
+    getter completed_hits = 0
+    # Provisional SCC hits served from `@working` (matches `cut_hits`).
+    getter provisional_hits = 0
     # Summaries left uncomputed due to budget cut (retained for stats compatibility).
     getter uncached = 0
     # Summaries dropped by `#invalidate_file`.
@@ -120,10 +124,52 @@ module Opal::Types
     getter cut_stored = 0
     # Dirty-member re-evaluations performed inside SCC fixed-point sweeps.
     getter scc_iterations = 0
+    # Budget cuts by cause.
+    getter depth_cuts = 0
+    getter total_cuts = 0
+    # Calls redirected to a coarser shape at `MAX_SHAPES`.
+    getter shape_fallbacks = 0
+    # Union-argument Cartesian expansions truncated at `CallResolver::MAX_COMBOS`.
+    getter combo_truncations = 0
+    # SCC solver exits by termination reason.
+    getter scc_exits_converged = 0
+    getter scc_exits_iter_capped = 0
+    getter scc_exits_size_capped = 0
+    getter scc_exits_budget_capped = 0
+    getter scc_exits_merged = 0
     @cache = {} of AnyKey => Summary
 
     def size : Int32
       @cache.size
+    end
+
+    def note_combo_truncation : Nil
+      @combo_truncations += 1
+    end
+
+    def max_shape_bucket_size : Int32
+      @shapes.each_value.max_of?(&.size) || 0
+    end
+
+    def solver_stats
+      {
+        computed:                @computed,
+        hits:                    @hits,
+        completed_hits:          @completed_hits,
+        provisional_hits:        @provisional_hits,
+        uncached:                @uncached,
+        invalidated:             @invalidated,
+        depth_cuts:              @depth_cuts,
+        total_cuts:              @total_cuts,
+        shape_fallbacks:         @shape_fallbacks,
+        combo_truncations:       @combo_truncations,
+        scc_iterations:          @scc_iterations,
+        scc_exits_converged:     @scc_exits_converged,
+        scc_exits_iter_capped:   @scc_exits_iter_capped,
+        scc_exits_size_capped:   @scc_exits_size_capped,
+        scc_exits_budget_capped: @scc_exits_budget_capped,
+        scc_exits_merged:        @scc_exits_merged,
+      }
     end
 
     # Tarjan SCC discovery stack and per-frame metadata.
@@ -166,7 +212,14 @@ module Opal::Types
     alias FingerprintOf = Proc(FileId, UInt64, TextRange, UInt64?)
     property fingerprint_of : FingerprintOf? = nil
 
-    def initialize(@table : TypeTable)
+    def initialize(
+      @table : TypeTable,
+      @max_depth : Int32 = MAX_DEPTH,
+      @max_total : Int32 = MAX_TOTAL,
+      @max_shapes : Int32 = MAX_SHAPES,
+      @max_scc_iters : Int32 = MAX_SCC_ITERS,
+      @max_scc_size : Int32 = MAX_SCC_SIZE,
+    )
     end
 
     def unknown_summary : Summary
@@ -200,7 +253,8 @@ module Opal::Types
       # so an edited def keeps the shapes it already spent.
       shape_key = { {def_key[0], def_key[1], def_key[3]}, self_t.value }
       k = key(def_key, self_t, args, eff_omitted)
-      if (!args.empty? || eff_omitted) && (bucket = @shapes[shape_key]?) && bucket.size >= MAX_SHAPES && !bucket.includes?(k)
+      if (!args.empty? || eff_omitted) && (bucket = @shapes[shape_key]?) && bucket.size >= @max_shapes && !bucket.includes?(k)
+        @shape_fallbacks += 1
         eff_omitted = fallback_omitted && !fallback_omitted.empty? ? fallback_omitted : nil
         args = fallback.try { |f| eff_omitted.nil? && f.all? { |a| @table.unknown?(a) } ? nil : f } || [] of TyId
         k = key(def_key, self_t, args, eff_omitted)
@@ -329,6 +383,7 @@ module Opal::Types
       Cooperative.checkpoint
       @call_computed = 0 if @stack.empty? && @scopes.empty?
       if cached = @cache[k]?
+        @completed_hits += 1
         @hits += 1
         note_read(k)
         return cached
@@ -342,11 +397,18 @@ module Opal::Types
         end
         note_scc_dep(k, w.version)
         note_read(k)
+        @provisional_hits += 1
         @cut_hits += 1
         @hits += 1
         return w.value
       end
-      if @depth >= MAX_DEPTH || @call_computed >= MAX_TOTAL
+      if @depth >= @max_depth
+        @depth_cuts += 1
+        note_read(k)
+        return unknown_summary
+      end
+      if @call_computed >= @max_total
+        @total_cuts += 1
         note_read(k)
         return unknown_summary
       end
@@ -437,11 +499,12 @@ module Opal::Types
     private def solve_scc(scc : Array(SccNode), root_level : Int32, scc_base : Int32) : Bool
       scc.each { |m| m.lowlink = root_level }
       iters = 0
-      while iters < MAX_SCC_ITERS && scc.size <= MAX_SCC_SIZE && @call_computed < MAX_TOTAL
+      converged = false
+      while iters < @max_scc_iters && scc.size <= @max_scc_size && @call_computed < @max_total
         any_dirty = false
         i = 0
         while i < scc.size
-          break if @call_computed >= MAX_TOTAL
+          break if @call_computed >= @max_total
           m = scc[i]
           i += 1
           next unless node_dirty?(m)
@@ -479,10 +542,26 @@ module Opal::Types
           end
           m.reads = frame
           m.scc_deps = dep_frame
-          return false if @lowlink[-1] < root_level
+          if @lowlink[-1] < root_level
+            @scc_exits_merged += 1
+            return false
+          end
         end
-        break unless any_dirty
+        unless any_dirty
+          converged = true
+          break
+        end
         iters += 1
+      end
+
+      if converged || !scc.any? { |m| node_dirty?(m) }
+        @scc_exits_converged += 1
+      elsif @call_computed >= @max_total
+        @scc_exits_budget_capped += 1
+      elsif scc.size > @max_scc_size
+        @scc_exits_size_capped += 1
+      else
+        @scc_exits_iter_capped += 1
       end
 
       scc.each { |m| commit_node(m) }

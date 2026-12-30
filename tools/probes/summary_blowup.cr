@@ -44,8 +44,11 @@ before = {s.computed, s.hits, s.uncached}
 repeats.times do |i|
   t = Time.measure { typing.infer_at(state, bodies, offset.not_nil! + 1) }
   puts "run #{i + 1}: #{t.total_milliseconds.round(1)}ms " \
-       "computed=#{s.computed} hits=#{s.hits} uncached=#{s.uncached} cached=#{s.size} " \
-       "invalidated=#{s.invalidated} cut_hits=#{s.cut_hits} cut_stored=#{s.cut_stored}"
+       "computed=#{s.computed} hits=#{s.hits} (completed=#{s.completed_hits} provisional=#{s.provisional_hits}) " \
+       "uncached=#{s.uncached} cached=#{s.size} invalidated=#{s.invalidated} " \
+       "depth_cuts=#{s.depth_cuts} total_cuts=#{s.total_cuts} shape_fallbacks=#{s.shape_fallbacks} " \
+       "combo_truncations=#{s.combo_truncations} scc(iters=#{s.scc_iterations} conv=#{s.scc_exits_converged} " \
+       "iter_cap=#{s.scc_exits_iter_capped} size_cap=#{s.scc_exits_size_capped} budget_cap=#{s.scc_exits_budget_capped} merged=#{s.scc_exits_merged})"
   if i == 0
     puts "  delta: computed=+#{s.computed - before[0]} hits=+#{s.hits - before[1]} uncached=+#{s.uncached - before[2]}"
   end

@@ -111,6 +111,9 @@ module Opal::Types
     # Reports whether a source def's body yields, so a def with no `&block`
     # still accepts a block.
     property yields : Proc(Semantics::Site, Bool)? = nil
+    # Count of union-argument Cartesian expansions truncated at `MAX_COMBOS`.
+    getter combo_truncations = 0
+    property on_combo_truncation : Proc(Nil)? = nil
 
     def initialize(@table : TypeTable)
     end
@@ -396,6 +399,8 @@ module Opal::Types
         if n > 1
           count *= n
           if count > MAX_COMBOS
+            @combo_truncations += 1
+            @on_combo_truncation.try(&.call)
             yield all
             return
           end

@@ -797,6 +797,7 @@ module Opal::Types
         summaries_hits:        @summaries.hits,
         summaries_uncached:    @summaries.uncached,
         summaries_invalidated: @summaries.invalidated,
+        solver_stats:          @summaries.solver_stats,
         type_table_size:       @table.size,
       }
     end
