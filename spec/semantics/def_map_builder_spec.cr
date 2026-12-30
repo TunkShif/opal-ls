@@ -6266,4 +6266,239 @@ describe "generic module and class type parameters in macro hooks" do
     map.lookup_member(host, "always_present").size.should eq 1
     map.stats.failed.should eq 4
   end
+
+  it "updates body edits in place inside record ... do ... end and user macros emitting statically lowered built-ins (#97)" do
+    stdlib_src = <<-'CR'
+      class Object
+        macro getter(*names)
+          {% for name in names %}
+            def {{ name.var.id }} : {{ name.type }}
+              @{{ name.var.id }}
+            end
+          {% end %}
+        end
+
+        macro setter(*names)
+          {% for name in names %}
+            def {{ name.var.id }}=(@{{ name.var.id }} : {{ name.type }})
+            end
+          {% end %}
+        end
+
+        macro property(*names)
+          getter {{ *names }}
+          setter {{ *names }}
+        end
+
+        macro class_getter(*names)
+          {% for name in names %}
+            def self.{{ name.var.id }} : {{ name.type }}
+              @@{{ name.var.id }}
+            end
+          {% end %}
+        end
+
+        macro forward_missing_to(target)
+          macro method_missing(call)
+            {{ target }}.{{ call }}
+          end
+        end
+      end
+
+      macro record(name, *properties)
+        struct {{ name.id }}
+          {% for prop in properties %}
+            getter {{ prop }}
+          {% end %}
+
+          def initialize({{ *properties.map { |p| "@#{p.var.id} : #{p.type}".id } }})
+          end
+
+          {{ yield }}
+        end
+      end
+      CR
+
+    main_src = <<-CR
+      macro dsl_model(name)
+        class {{ name.id }}
+          getter label : String
+          setter count : Int32
+          property active : Bool
+          class_getter version : Int32
+          forward_missing_to @label
+
+          {{ yield }}
+        end
+      end
+
+      record Point, x : Int32, y : Int32 do
+        def sum : Int32
+          @x + @y
+        end
+      end
+
+      dsl_model Widget do
+        def describe : String
+          "w"
+        end
+      end
+      CR
+
+    map, builder, ids, trees = build_in_memory(
+      {"/stdlib/object.cr" => stdlib_src, "/proj/main.cr" => main_src},
+      ["/stdlib/object.cr", "/proj/main.cr"],
+      stdlib_paths: Set{"/stdlib/object.cr"},
+    )
+    fid = ids["/proj/main.cr"]
+    parser = Syntax::Parser.new
+
+    # Body-only edit inside `record ... do ... end` succeeds in place.
+    rec_edit = main_src.sub("@x + @y", "@x + @y + 1")
+    rec_tree = Items::Lower.lower(parser.parse(rec_edit))
+    builder.try_update_in_place(map, fid, trees[fid], rec_tree, rec_edit).should be_true
+    builder.last_reject.should eq DefMapBuilder::EarlyCutoffReject::None
+
+    # Body-only edit inside user macro emitting getter/setter/property/class_getter/forward_missing_to succeeds in place.
+    dsl_edit = rec_edit.sub(%("w"), %("widget"))
+    dsl_tree = Items::Lower.lower(parser.parse(dsl_edit))
+    builder.try_update_in_place(map, fid, trees[fid], dsl_tree, dsl_edit).should be_true
+    builder.last_reject.should eq DefMapBuilder::EarlyCutoffReject::None
+
+    # Negative guard: adding/changing a declaration inside `record ... do ... end` rejects with ExpansionOutputChanged.
+    decl_edit = dsl_edit.sub("def sum : Int32", "def sum(scale : Int32) : Int32")
+    decl_tree = Items::Lower.lower(parser.parse(decl_edit))
+    builder.try_update_in_place(map, fid, trees[fid], decl_tree, decl_edit).should be_false
+    builder.last_reject.should eq DefMapBuilder::EarlyCutoffReject::ExpansionOutputChanged
+
+    # Negative guard: changing a `record` field rejects via structural diff (MacroCallChanged).
+    field_edit = dsl_edit.sub("y : Int32", "y : Float64")
+    field_tree = Items::Lower.lower(parser.parse(field_edit))
+    builder.try_update_in_place(map, fid, trees[fid], field_tree, field_edit).should be_false
+    builder.last_reject.should eq DefMapBuilder::EarlyCutoffReject::MacroCallChanged
+  end
+
+  it "updates unexpanded static built-ins and non-macro block calls in place while rejecting failed macros (#97)" do
+    src = <<-CR
+      macro broken_dsl
+        {% raise "boom" %}
+      end
+
+      class Box
+        getter count : Int32 = 1
+
+        def value : Int32
+          @count
+        end
+      end
+
+      record Loose, a : Int32 do
+        def calc : Int32
+          @a + 1
+        end
+      end
+
+      describe "suite" do
+        it "works" do
+          1 + 1
+        end
+      end
+
+      broken_dsl do
+        1
+      end
+      CR
+
+    map, builder, ids, trees = build_in_memory({"/proj/main.cr" => src}, ["/proj/main.cr"])
+    fid = ids["/proj/main.cr"]
+    parser = Syntax::Parser.new
+
+    # Editing inside a non-macro block call (`describe`) succeeds in place.
+    spec_edit = src.sub("1 + 1", "1 + 2")
+    spec_tree = Items::Lower.lower(parser.parse(spec_edit))
+    builder.try_update_in_place(map, fid, trees[fid], spec_tree, spec_edit).should be_true
+
+    # Editing a typed built-in default (`getter count : Int32 = 1 -> 42`) succeeds in place.
+    getter_edit = spec_edit.sub("getter count : Int32 = 1", "getter count : Int32 = 42")
+    getter_tree = Items::Lower.lower(parser.parse(getter_edit))
+    builder.try_update_in_place(map, fid, trees[fid], getter_tree, getter_edit).should be_true
+
+    # Editing inside a static `record ... do ... end` without stdlib succeeds in place.
+    rec_edit = getter_edit.sub("@a + 1", "@a + 2")
+    rec_tree = Items::Lower.lower(parser.parse(rec_edit))
+    builder.try_update_in_place(map, fid, trees[fid], rec_tree, rec_edit).should be_true
+
+    # Negative guard: editing a macro call that failed during build still rejects (fail-closed).
+    broken_edit = rec_edit.sub("broken_dsl do\n  1\nend", "broken_dsl do\n  2\nend")
+    broken_tree = Items::Lower.lower(parser.parse(broken_edit))
+    builder.try_update_in_place(map, fid, trees[fid], broken_tree, broken_edit).should be_false
+    builder.last_reject.should eq DefMapBuilder::EarlyCutoffReject::ExpansionRootMismatch
+  end
+
+  it "handles user-shadowed getter inside an expanded macro and fails closed when unmatched (#97)" do
+    src = <<-CR
+      class Custom
+        macro getter(decl)
+          def shadowed_{{ decl.var.id }} : {{ decl.type }}
+            uninitialized {{ decl.type }}
+          end
+        end
+      end
+
+      macro wrap
+        class Custom
+          getter x : Int32
+          {{ yield }}
+        end
+      end
+
+      wrap do
+        def helper : Int32
+          1
+        end
+      end
+      CR
+    map, builder, ids, trees = build_in_memory({"/proj/main.cr" => src}, ["/proj/main.cr"])
+    fid = ids["/proj/main.cr"]
+    parser = Syntax::Parser.new
+
+    custom = map.lookup_path("Custom").not_nil!
+    map.lookup_member(custom, "shadowed_x").size.should eq 1
+
+    # Shadowed `getter` WAS expanded as a child expansion, so a body edit in `helper`
+    # matches the child expansion and succeeds in place.
+    body_edit = src.sub("    1\n", "    2\n")
+    body_tree = Items::Lower.lower(parser.parse(body_edit))
+    builder.try_update_in_place(map, fid, trees[fid], body_tree, body_edit).should be_true
+    map.lookup_member(custom, "shadowed_x").size.should eq 1
+
+    # Negative guard: if a user-shadowed `getter` failed during initial expansion
+    # (no child expansion recorded), `try_update_in_place` fails closed.
+    bad_src = <<-CR
+      class BadCustom
+        macro getter(decl)
+          {% raise "shadow failed" %}
+        end
+      end
+
+      macro bad_wrap
+        class BadCustom
+          getter x : Int32
+          {{ yield }}
+        end
+      end
+
+      bad_wrap do
+        def helper : Int32
+          1
+        end
+      end
+      CR
+    bad_map, bad_builder, bad_ids, bad_trees = build_in_memory({"/proj/bad.cr" => bad_src}, ["/proj/bad.cr"])
+    bad_fid = bad_ids["/proj/bad.cr"]
+    bad_edit = bad_src.sub("    1\n", "    2\n")
+    bad_tree = Items::Lower.lower(parser.parse(bad_edit))
+    bad_builder.try_update_in_place(bad_map, bad_fid, bad_trees[bad_fid], bad_tree, bad_edit).should be_false
+    bad_builder.last_reject.should eq DefMapBuilder::EarlyCutoffReject::NestedMacroCallChanged
+  end
 end

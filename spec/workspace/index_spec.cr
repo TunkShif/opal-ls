@@ -776,6 +776,83 @@ describe "DefIds and the word index" do
       adapter.expansion_flushes.should eq 1
     end
   end
+
+  it "keeps DefMap live across body edits in record ... do ... end and spec describe blocks (#97)" do
+    stdlib_obj = <<-'CR'
+      class Object
+        macro getter(*names)
+          {% for name in names %}
+            def {{ name.var.id }} : {{ name.type }}
+              @{{ name.var.id }}
+            end
+          {% end %}
+        end
+      end
+
+      macro record(name, *properties)
+        struct {{ name.id }}
+          {% for prop in properties %}
+            getter {{ prop }}
+          {% end %}
+          def initialize({{ *properties.map { |p| "@#{p.var.id} : #{p.type}".id } }})
+          end
+          {{ yield }}
+        end
+      end
+      CR
+    app_src = <<-CR
+      record Pair, a : Int32, b : Int32 do
+        def total : Int32
+          @a + @b
+        end
+      end
+      CR
+    spec_src = <<-CR
+      require "../src/app"
+      describe Pair do
+        it "adds" do
+          Pair.new(1, 2).total
+        end
+      end
+      CR
+    with_project({
+      "shard.yml"          => "name: rec_demo\ntargets:\n  rec_demo:\n    main: src/app.cr\n",
+      ".stdlib/prelude.cr" => "require \"./object\"\n",
+      ".stdlib/object.cr"  => stdlib_obj,
+      "src/app.cr"         => app_src,
+      "spec/app_spec.cr"   => spec_src,
+    }) do |root|
+      std_dir = File.join(root, ".stdlib")
+      proj = Project.new(root, [std_dir], std_dir, "1.22.2", "x86_64-unknown-linux-gnu")
+      vfs = VFS.new
+      idx = Index.new(proj, vfs).tap(&.load(workers: 1))
+
+      app_uri = VFS.uri_for(File.join(root, "src/app.cr"))
+      spec_uri = VFS.uri_for(File.join(root, "spec/app_spec.cr"))
+      spec_id = vfs.id_for(spec_uri)
+      vfs.open(app_uri, app_src, 1)
+      vfs.open(spec_uri, spec_src, 1)
+
+      proj_map = idx.def_map
+      spec_map = idx.def_map_for(spec_id)
+      rebuilds = idx.rebuilds
+
+      # Body edit inside `record ... do ... end` hits EarlyCutoffInPlace across both views.
+      edited_app = app_src.sub("@a + @b", "@a + @b + 10")
+      idx.update(vfs.change(app_uri, 2, [{nil, nil, edited_app}], PositionEncoding::UTF16)).should be_false
+      idx.last_update_reason.should eq Index::UpdateReason::EarlyCutoffInPlace
+      idx.rebuilds.should eq rebuilds
+      idx.def_map.should be proj_map
+      idx.def_map_for(spec_id).should be spec_map
+
+      # Edit inside non-macro `describe` block in spec hits EarlyCutoffInPlace without rebuilding.
+      edited_spec = spec_src.sub("Pair.new(1, 2).total", "Pair.new(3, 4).total")
+      idx.update(vfs.change(spec_uri, 2, [{nil, nil, edited_spec}], PositionEncoding::UTF16)).should be_false
+      idx.last_update_reason.should eq Index::UpdateReason::EarlyCutoffInPlace
+      idx.rebuilds.should eq rebuilds
+      idx.def_map_for(spec_id).should be spec_map
+    end
+  end
 end
 
 private class MemoryCacheAdapter < Workspace::CacheAdapter

@@ -579,6 +579,9 @@ module Opal::Semantics
 
           matching = file_exps.select { |e| old_call.range.covers?(e.call_range) }
           roots = matching.select { |e| e.parent_id.nil? }
+          if matching.empty? && !would_expand_macro_call?(def_map, new_call, scope_ns, file, loader)
+            next
+          end
           return reject_false(EarlyCutoffReject::ExpansionRootMismatch) unless roots.size == 1
           root_exp = roots[0]
           return reject_false(EarlyCutoffReject::ExpansionRootMismatch) unless root_exp.call_range == old_call.range
@@ -925,7 +928,9 @@ module Opal::Semantics
             end
           else
             next if Items::Cond.all(nested_call.conditions, @flags) == false
-            if nested_call.builtin || !lookup_macro_in(def_map, nested_call, nested_ns, file).nil?
+            nested_call_file = new_span_map.to_source(nested_call.range)[0]
+            nested_call_file = file if nested_call_file == VIRTUAL_FILE_ID
+            if would_expand_macro_call?(def_map, nested_call, nested_ns, nested_call_file, loader)
               return reject_false(EarlyCutoffReject::NestedMacroCallChanged)
             end
           end
@@ -1522,6 +1527,48 @@ module Opal::Semantics
       macro_node = load_macro_def(macro_site) || return false
       body = macro_node.field(Syntax::Field::Body) || return false
       !body.text.strip.empty?
+    end
+
+    # Mirrors `process_macro_call` against an already-built *def_map* so
+    # early-cutoff checks distinguish macro calls that actually expand from
+    # statically lowered built-ins (`getter`, `setter`, `property`, etc.) and
+    # ordinary non-macro calls.
+    private def would_expand_macro_call?(
+      def_map : DefMap,
+      call : Items::MacroCall,
+      ns : TypeId,
+      call_file : FileId,
+      loader : Site -> Syntax::Node?,
+    ) : Bool
+      return false if Items::Cond.all(call.conditions, @flags) == false
+      found = lookup_macro_in(def_map, call, ns, call_file) || return false
+      return true unless call.builtin
+      macro_site, macro_owner, _ = found
+      if prefer_real_expansion?(call)
+        non_empty_macro_body_in?(macro_site, loader) || shadows_builtin_in?(def_map, call.name, macro_site, macro_owner, loader)
+      else
+        shadows_builtin_in?(def_map, call.name, macro_site, macro_owner, loader)
+      end
+    end
+
+    private def non_empty_macro_body_in?(macro_site : Site, loader : Site -> Syntax::Node?) : Bool
+      macro_node = loader.call(macro_site) || return false
+      return false unless macro_node.kind.macro_def?
+      body = macro_node.field(Syntax::Field::Body) || return false
+      !body.text.strip.empty?
+    end
+
+    private def shadows_builtin_in?(
+      def_map : DefMap,
+      name : String,
+      macro_site : Site,
+      macro_owner : TypeId,
+      loader : Site -> Syntax::Node?,
+    ) : Bool
+      builtin_owner = name == "record" ? (macro_owner == DefMap::PROGRAM) : (def_map[macro_owner].full_name == "Object")
+      return true unless builtin_owner
+      return false if @stdlib_file.call(macro_site.file)
+      non_empty_macro_body_in?(macro_site, loader)
     end
 
     # -- macro lookup, visibility, arity, and built-in shadowing ---------------
