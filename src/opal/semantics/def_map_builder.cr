@@ -52,7 +52,8 @@ module Opal::Semantics
       failed : Bool = false,
       skipped_file : Bool = false,
       raw_tree : Items::ItemTree? = nil,
-      output_capped : Bool = false
+      output_capped : Bool = false,
+      failure : Macros::Failure? = nil
 
     getter hits = 0
     getter misses = 0
@@ -365,6 +366,79 @@ module Opal::Semantics
 
     private def max_output_for_call(macro_file : FileId, call_file : FileId) : Int32
       (@stdlib_file.call(macro_file) && @stdlib_file.call(call_file)) ? @stdlib_max_output : @max_output
+    end
+
+    private def record_confirmed_macro_diagnostic(
+      failure : Macros::Failure?,
+      reads : Array(HostRead),
+      ns : TypeId,
+      eval_scope : TypeId,
+      call_file : FileId,
+      call_range : TextRange,
+      parent_span_map : Macros::SpanMap?,
+      *,
+      macro_site : Site? = nil,
+      macro_name : String? = nil,
+    ) : Nil
+      f = failure || return
+      return unless f.kind.raise?
+      return if @expansions_capped
+      return if reads_touch_incomplete?(reads)
+
+      diag_file = call_file
+      diag_range = call_range
+      if f.in_caller && (fr = f.range)
+        if psm = parent_span_map
+          mapped_f, mapped_r, _ = psm.to_source(fr)
+          diag_file = mapped_f
+          diag_range = mapped_r
+        else
+          diag_range = fr
+        end
+      end
+
+      m_file : FileId? = nil
+      m_range : TextRange? = nil
+      if ms = macro_site
+        m_file = ms.file
+        m_range = if !f.in_caller && ms.item.expansion.nil? && (fr = f.range)
+                    fr
+                  else
+                    ms.item.name_range
+                  end
+      end
+
+      @def_map.add_macro_diagnostic(MacroDiagnostic.new(
+        file: diag_file,
+        range: diag_range,
+        kind: f.kind,
+        message: f.message,
+        macro_file: m_file,
+        macro_range: m_range,
+        macro_name: macro_name,
+      ))
+    end
+
+    private def reads_touch_incomplete?(reads : Array(HostRead)) : Bool
+      return false if @def_map.incomplete_types.empty?
+      reads.any? do |r|
+        case r
+        when TypeMetaRead
+          if tid = DeclHost.type_id_by_full_name(@def_map, r.type_name, r.type_file)
+            @def_map.declarations_incomplete?(tid, class_side: r.metaclass?)
+          else
+            false
+          end
+        when PathRead
+          if tid = DeclHost.type_id_by_full_name(@def_map, r.scope_name, r.scope_file)
+            @def_map.declarations_incomplete?(tid)
+          else
+            false
+          end
+        else
+          false
+        end
+      end
     end
 
     private def record_failure(
@@ -983,6 +1057,32 @@ module Opal::Semantics
         {exp, caller, range_delta(definition)}
       end
       shifts.each { |exp, caller, macro_delta| shift_expansion(exp, file, caller, macro_delta) }
+      shift_macro_diagnostics_with_pairs(def_map, file, pairs)
+    end
+
+    private def self.shift_macro_diagnostics_with_pairs(
+      def_map : DefMap,
+      file : FileId,
+      pairs : Array({TextRange, TextRange}),
+    ) : Nil
+      return if def_map.macro_diagnostics.empty?
+      def_map.macro_diagnostics.each do |diag_file, list|
+        list.map! do |d|
+          new_range = if diag_file == file && (p = best_range_pair(pairs, d.range))
+                        delta = range_delta(p)
+                        TextRange.new((d.range.start.to_i64 + delta).clamp(0_i64, nil).to_u32, (d.range.end.to_i64 + delta).clamp(0_i64, nil).to_u32)
+                      else
+                        d.range
+                      end
+          new_mrange = if d.macro_file == file && (mr = d.macro_range) && (mp = best_range_pair(pairs, mr))
+                         mdelta = range_delta(mp)
+                         TextRange.new((mr.start.to_i64 + mdelta).clamp(0_i64, nil).to_u32, (mr.end.to_i64 + mdelta).clamp(0_i64, nil).to_u32)
+                       else
+                         d.macro_range
+                       end
+          (new_range == d.range && new_mrange == d.macro_range) ? d : d.copy_with(range: new_range, macro_range: new_mrange)
+        end
+      end
     end
 
     def self.apply_reused_shift(
@@ -2041,6 +2141,7 @@ module Opal::Semantics
             if hit = lookup_cached_expansion(cache, cache_key, persistable: persistable)
               if hit.failed
                 record_method_reflection_reads(hit.reads)
+                record_confirmed_macro_diagnostic(hit.failure, hit.reads, ns, eval_scope, real_call_file, real_call_range, parent_span_map, macro_site: macro_site, macro_name: call.name)
                 record_failure("call_cached_failure", "cached failure", call.name, macro_site.file, real_call_file, real_call_range, depth, output_capped: hit.output_capped, scope: ns)
                 return false
               end
@@ -2093,9 +2194,10 @@ module Opal::Semantics
           unless res.ok?
             out_cap = !!(res.failure.try(&.output_limit?))
             record_method_reflection_reads(all_reads)
+            record_confirmed_macro_diagnostic(res.failure, all_reads, ns, eval_scope, real_call_file, real_call_range, parent_span_map, macro_site: macro_site, macro_name: call.name)
             record_failure("call_eval", res.failure.try(&.message), call.name, macro_site.file, real_call_file, real_call_range, depth, output_capped: out_cap, scope: ns)
             if depth == 0 && cache_key && (cache = @cache)
-              cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, all_reads, failed: true, output_capped: out_cap))
+              cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, all_reads, failed: true, output_capped: out_cap, failure: res.failure))
             end
             return false
           end
@@ -2650,6 +2752,7 @@ module Opal::Semantics
           if hit = lookup_cached_expansion(cache, cache_key, persistable: true)
             if hit.failed
               record_method_reflection_reads(hit.reads)
+              record_confirmed_macro_diagnostic(hit.failure, hit.reads, ns, ns, real_file, real_range, parent_span_map)
               record_failure("inline_cached_failure", "cached failure", inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: hit.output_capped, scope: ns)
               return false
             end
@@ -2690,9 +2793,10 @@ module Opal::Semantics
             out_cap = !!(res.failure.try(&.output_limit?))
             deduped = DeclHost.dedupe_reads(decl_host.reads)
             record_method_reflection_reads(deduped)
+            record_confirmed_macro_diagnostic(res.failure, deduped, ns, ns, real_file, real_range, parent_span_map)
             record_failure("inline_eval", res.failure.try(&.message), inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: out_cap, scope: ns)
             if depth == 0 && cache_key && (cache = @cache)
-              cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true, output_capped: out_cap))
+              cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true, output_capped: out_cap, failure: res.failure))
             end
             return false
           end
@@ -2838,6 +2942,7 @@ module Opal::Semantics
             if hit = lookup_cached_expansion(cache, cache_key, persistable: persistable)
               if hit.failed
                 record_method_reflection_reads(hit.reads)
+                record_confirmed_macro_diagnostic(hit.failure, hit.reads, ns, ns, real_trigger_file, real_trigger_range, parent_span_map, macro_site: hook_site, macro_name: hook_name)
                 record_failure("hook_cached_failure", "cached failure", hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, output_capped: hit.output_capped, scope: ns)
                 return
               end
@@ -2873,9 +2978,10 @@ module Opal::Semantics
             out_cap = !!(res.failure.try(&.output_limit?))
             deduped = DeclHost.dedupe_reads(decl_host.reads)
             record_method_reflection_reads(deduped)
+            record_confirmed_macro_diagnostic(res.failure, deduped, ns, ns, real_trigger_file, real_trigger_range, parent_span_map, macro_site: hook_site, macro_name: hook_name)
             record_failure("hook_eval", res.failure.try(&.message), hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, output_capped: out_cap, scope: ns)
             if depth == 0 && cache_key && (cache = @cache)
-              cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true, output_capped: out_cap))
+              cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true, output_capped: out_cap, failure: res.failure))
             end
             return
           end

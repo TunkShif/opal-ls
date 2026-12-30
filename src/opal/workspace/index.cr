@@ -1205,11 +1205,11 @@ module Opal::Workspace
         # The fingerprint covers the require strings, not what they
         # resolve to: new targets (an appeared file, an opened buffer)
         # still invalidate the maps.
-        if entry.requires != old.requires
+        if entry.requires != old.requires || (positions_moved && has_macro_diagnostics_in_live_maps?(state.id))
           invalidate_views_for(state.id, old, entry)
-          load_missing(entry.requires)
+          load_missing(entry.requires) if entry.requires != old.requires
           changed = true
-          reason = UpdateReason::RebuildRequiresChanged
+          reason = entry.requires != old.requires ? UpdateReason::RebuildRequiresChanged : UpdateReason::RebuildDeclChanged
         else
           each_map(&.positions_changed)
           reason = positions_moved ? UpdateReason::PositionsOnly : UpdateReason::Unchanged
@@ -1646,6 +1646,12 @@ module Opal::Workspace
 
     private def each_map(& : Semantics::DefMap ->) : Nil
       each_view { |v| v.def_map.try { |m| yield m } }
+    end
+
+    private def has_macro_diagnostics_in_live_maps?(file : FileId) : Bool
+      found = false
+      each_map { |m| found = true if m.macro_diagnostics.has_key?(file) }
+      found
     end
 
     # Text of a file as the compiler saw it, unless an open buffer differs

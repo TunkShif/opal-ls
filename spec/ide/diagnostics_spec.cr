@@ -564,4 +564,161 @@ describe IDE::Diagnostics do
       end
     end
   end
+
+  describe "declaration macro diagnostics" do
+    it "reports confirmed macro raises across inline macros, macro calls, AST node raises, and hooks" do
+      src = <<-CR
+        {% raise "inline boom" %}
+
+        macro check_arg(x)
+          {% x.raise "bad arg" %}
+        end
+        check_arg Foo
+
+        macro fail_here
+          {% raise "call boom" %}
+        end
+        fail_here
+
+        module Guarded
+          macro included
+            {% raise "included boom" %}
+          end
+        end
+
+        class Victim
+          include Guarded
+        end
+
+        class Checked
+          macro finished
+            {% raise "finished boom" %}
+          end
+        end
+        CR
+      with_diag_project({"src/app.cr" => src}, target: "x86_64-unknown-linux-gnu") do |s, root|
+        res = diag_for(s, root, "src/app.cr")
+        raises = res.diagnostics.select(&.code.==(IDE::Diagnostics::RULE_MACRO_RAISE))
+        raises.map(&.message).should eq [
+          "inline boom",
+          "bad arg",
+          "call boom",
+          "included boom",
+          "finished boom",
+        ]
+
+        # `x.raise` highlights the caller argument `Foo` directly and links to the macro def.
+        state = s.document(VFS.uri_for(File.join(root, "src/app.cr"))).not_nil!
+        bad_arg = raises.find! { |d| d.message == "bad arg" }
+        state.text.byte_slice(bad_arg.range.start, bad_arg.range.size).should eq "Foo"
+        bad_arg.related.size.should eq 1
+
+        # Rebuilding DefMap with a warm ExpansionCache still preserves confirmed macro.raise diagnostics.
+        s.primary_index.invalidate_maps
+        res2 = diag_for(s, root, "src/app.cr")
+        res2.diagnostics.select(&.code.==(IDE::Diagnostics::RULE_MACRO_RAISE)).map(&.message).should eq [
+          "inline boom",
+          "bad arg",
+          "call boom",
+          "included boom",
+          "finished boom",
+        ]
+      end
+    end
+
+    it "abstains on inactive macro raises, unsupported macro features, and incomplete-type cascades" do
+      src = <<-CR
+        {% if flag?(:win32) %}
+          {% raise "windows only" %}
+        {% end %}
+
+        {% if env("CUSTOM_UNSUPPORTED_ENV") %}
+          class EnvBranch; end
+        {% end %}
+
+        class Partial
+          {% if env("UNKNOWN_GUARD") %}
+            def generated; end
+          {% end %}
+
+          macro finished
+            {% unless @type.has_method?(:generated) %}
+              {% raise "should abstain because Partial is incomplete" %}
+            {% end %}
+          end
+        end
+        CR
+      with_diag_project({"src/ok.cr" => src}, target: "x86_64-unknown-linux-gnu") do |s, root|
+        res = diag_for(s, root, "src/ok.cr")
+        res.diagnostics.select(&.code.==(IDE::Diagnostics::RULE_MACRO_RAISE)).should be_empty
+      end
+    end
+
+    it "reports deterministic macro argument-binding errors while honoring valid overloads and def coexistence" do
+      bad = <<-CR
+        macro pair(a, b)
+        end
+        pair 1
+
+        macro single(a)
+        end
+        single 1, 2
+        single 1, bogus: 2
+
+        macro named_only(*, key)
+        end
+        named_only
+
+        macro with_opts(a, **opts)
+        end
+        with_opts 1, a: 2
+
+        macro variadic(*args)
+        end
+        variadic args: 1
+
+        macro overloaded(a)
+        end
+        macro overloaded(a, b, c)
+        end
+        overloaded 1, 2
+        CR
+      with_diag_project({"src/bad.cr" => bad}) do |s, root|
+        res = diag_for(s, root, "src/bad.cr")
+        pairs = res.diagnostics.map { |d| {d.code, d.message} }
+        pairs.should eq [
+          {IDE::Diagnostics::RULE_MACRO_ARITY, "wrong number of arguments for macro 'pair' (given 1, expected 2)"},
+          {IDE::Diagnostics::RULE_MACRO_ARITY, "wrong number of arguments for macro 'single' (given 2, expected 1)"},
+          {IDE::Diagnostics::RULE_MACRO_UNKNOWN_NAMED_ARG, "no parameter named 'bogus'"},
+          {IDE::Diagnostics::RULE_MACRO_MISSING_ARG, "missing argument: key"},
+          {IDE::Diagnostics::RULE_MACRO_ARITY, "argument for parameter 'a' already specified"},
+          {IDE::Diagnostics::RULE_MACRO_ARITY, "named argument 'args' targets a splat parameter of macro 'variadic'"},
+          {IDE::Diagnostics::RULE_MACRO_ARITY, "no overload matches macro 'overloaded' with 2 positional arguments"},
+        ]
+        res.diagnostics.all? { |d| !d.related.empty? }.should be_true
+      end
+
+      valid = <<-CR
+        def both(x); x; end
+        macro both(a, b); end
+        both 1
+
+        macro outer_m(a); end
+        class Box
+          def self.cls_fn(x); x; end
+          macro cls_fn(a, b); end
+          cls_fn 1
+
+          macro outer_m(a, b); end
+          outer_m 1
+        end
+
+        macro m(a, b); end
+        m *ARGS
+        CR
+      with_diag_project({"src/ok.cr" => valid}) do |s, root|
+        diag_for(s, root, "src/ok.cr").diagnostics.should be_empty
+      end
+    end
+  end
 end

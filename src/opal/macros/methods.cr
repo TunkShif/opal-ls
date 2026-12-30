@@ -61,9 +61,9 @@ module Opal::Macros
       when "raise"
         msg = macro_raise_message(args)
         if recv.is_a?(NodeV) && from_caller?(recv.node)
-          fail!(msg, recv.node, in_caller: true)
+          fail!(msg, recv.node, in_caller: true, kind: FailureKind::Raise)
         else
-          fail!(msg, node)
+          fail!(msg, node, kind: FailureKind::Raise)
         end
       when "warning"
         return NilV.new

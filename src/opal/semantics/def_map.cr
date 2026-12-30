@@ -11,6 +11,17 @@ module Opal::Semantics
   # A source location of a declaration.
   record Site, file : FileId, item : Items::Item
 
+  # A confirmed declaration-level macro error recorded during `DefMapBuilder`
+  # evaluation (e.g. explicit `{% raise "..." %}` or `node.raise("...")`).
+  record MacroDiagnostic,
+    file : FileId,
+    range : TextRange,
+    kind : Macros::FailureKind,
+    message : String,
+    macro_file : FileId? = nil,
+    macro_range : TextRange? = nil,
+    macro_name : String? = nil
+
   # Kinds of merged semantic namespaces.
   enum TypeKind
     Program # top-level
@@ -113,6 +124,8 @@ module Opal::Semantics
     # `Types::DispatchResult(Coverage)` so diagnostics never claim complete
     # coverage over an incomplete type.
     getter incomplete_types = Set(TypeId).new
+    # Confirmed declaration-level macro diagnostics per source file.
+    getter macro_diagnostics = Hash(FileId, Array(MacroDiagnostic)).new { |h, k| h[k] = [] of MacroDiagnostic }
     getter types = [] of TypeInfo
     # Top-level file-private types per file (mirroring Crystal's FileModule).
     @file_types = Hash(FileId, Hash(String, TypeId)).new
@@ -250,6 +263,15 @@ module Opal::Semantics
     # Records that declaration expansion inside *id* failed or hit a budget cap.
     def mark_type_incomplete(id : TypeId) : Nil
       @incomplete_types << id
+    end
+
+    def add_macro_diagnostic(diag : MacroDiagnostic) : Nil
+      list = @macro_diagnostics[diag.file]
+      list << diag unless list.includes?(diag)
+    end
+
+    def macro_diagnostics_for(file : FileId) : Array(MacroDiagnostic)
+      @macro_diagnostics[file]? || [] of MacroDiagnostic
     end
 
     # True when *type_id* (or any ancestor / extended module for class-side

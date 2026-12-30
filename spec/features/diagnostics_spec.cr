@@ -175,4 +175,28 @@ describe "native diagnostics" do
       reopen["relatedInformation"][0]["location"]["uri"].as_s.should eq c.uri("src/a.cr")
     end
   end
+
+  it "publishes live macro raise and macro argument-binding diagnostics and clears them on edit" do
+    with_client({
+      "src/app.cr" => "macro make(a, b)\nend\nmake 1, 2\n",
+    }, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      u = c.open("src/app.cr")
+      c.notifications("textDocument/publishDiagnostics").should be_empty
+
+      # Introduce both an explicit macro raise and a wrong-arity macro call unsaved.
+      c.notify("textDocument/didChange", {
+        textDocument:   {uri: u, version: 2},
+        contentChanges: [{text: "macro make(a, b)\nend\n{% raise \"boom\" %}\nmake 1\n"}],
+      })
+      diags = c.diagnostics("src/app.cr").not_nil!
+      diags.map(&.["code"].as_s).sort.should eq ["macro.arity", "macro.raise"]
+
+      # Fix both in v3 -> cleared back to empty.
+      c.notify("textDocument/didChange", {
+        textDocument:   {uri: u, version: 3},
+        contentChanges: [{text: "macro make(a, b)\nend\nmake 1, 2\n"}],
+      })
+      c.diagnostics("src/app.cr").should eq [] of JSON::Any
+    end
+  end
 end

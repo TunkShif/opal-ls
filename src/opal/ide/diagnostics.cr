@@ -115,6 +115,12 @@ module Opal::IDE
         check_control_flow(diags, audit)
       end
 
+      # Confirmed declaration-level macro errors.
+      if @options.max_tier >= 3
+        Cooperative.checkpoint
+        check_macros(diags, audit)
+      end
+
       diags.sort_by! { |d| {d.range.start, d.range.end, d.code, d.message} }
       DiagnosticsResult.new(diags, audit)
     end
@@ -417,3 +423,4 @@ end
 
 require "./diagnostics/declarations"
 require "./diagnostics/control_flow"
+require "./diagnostics/macros"

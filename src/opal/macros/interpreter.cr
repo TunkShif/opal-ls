@@ -57,7 +57,12 @@ module Opal::Macros
     end
   end
 
-  record Failure, message : String, range : TextRange?, in_caller : Bool, output_limit : Bool = false do
+  record Failure,
+    message : String,
+    range : TextRange?,
+    in_caller : Bool,
+    output_limit : Bool = false,
+    kind : FailureKind = FailureKind::Other do
     def output_limit? : Bool
       output_limit
     end
@@ -197,7 +202,7 @@ module Opal::Macros
       raise ex
     rescue f : Failed
       restore_vars(vars, saved)
-      {nil, Failure.new(f.message || "expansion failed", f.range, f.in_caller, output_limit: f.output_limit?), false}
+      {nil, Failure.new(f.message || "expansion failed", f.range, f.in_caller, output_limit: f.output_limit?, kind: f.kind), false}
     rescue ex : Exception
       restore_vars(vars, saved)
       Log.warn { "macro internal error in #{interp.file}:#{interp.line}: #{ex.class.name}: #{ex.message}" }
@@ -410,8 +415,15 @@ module Opal::Macros
       node.tree.same?(@call.tree) && @call.range.covers?(node.range)
     end
 
-    def fail!(message : String, node : Syntax::Node? = nil, in_caller : Bool = false, *, output_limit : Bool = false) : NoReturn
-      raise Failed.new(message, node.try(&.range), in_caller, output_limit: output_limit)
+    def fail!(
+      message : String,
+      node : Syntax::Node? = nil,
+      in_caller : Bool = false,
+      *,
+      output_limit : Bool = false,
+      kind : FailureKind = FailureKind::Other,
+    ) : NoReturn
+      raise Failed.new(message, node.try(&.range), in_caller, output_limit: output_limit, kind: kind)
     end
 
     def step!(node : Syntax::Node? = nil) : Nil
@@ -536,7 +548,7 @@ module Opal::Macros
       &convert_pos : T -> Value
     ) : Nil forall T
       if entry = named.find { |(key, _)| key == spec.splat_name || key == spec.splat_extern_name }
-        fail!("named argument '#{entry[0]}' targets a splat parameter", error_node, in_caller: in_caller)
+        fail!("named argument '#{entry[0]}' targets a splat parameter", error_node, in_caller: in_caller, kind: FailureKind::DuplicateArg)
       end
 
       if block_node
@@ -551,7 +563,7 @@ module Opal::Macros
           # `m(1, x: 2)` with `macro m(x, **opts)` is an error in Crystal,
           # even though `**opts` could otherwise absorb the named arg.
           if named.any? { |(k, _)| k == param.extern_name }
-            fail!("argument for parameter '#{param.extern_name}' already specified", error_node, in_caller: in_caller)
+            fail!("argument for parameter '#{param.extern_name}' already specified", error_node, in_caller: in_caller, kind: FailureKind::DuplicateArg)
           end
           @vars[param.name] = yield positional[ai]
           ai += 1
@@ -561,7 +573,7 @@ module Opal::Macros
         elsif default = param.default
           @vars[param.name] = convert_default(default)
         else
-          fail!("wrong number of arguments (expected #{spec.pre_splat.size}+, got #{positional.size})", error_node, in_caller: in_caller)
+          fail!("wrong number of arguments (expected #{spec.pre_splat.size}+, got #{positional.size})", error_node, in_caller: in_caller, kind: FailureKind::Arity)
         end
       end
 
@@ -569,7 +581,7 @@ module Opal::Macros
         @vars[splat_name] = TupV.new(positional[ai..].map { |a| yield a })
         ai = positional.size
       elsif ai < positional.size
-        fail!("wrong number of arguments (expected #{spec.pre_splat.size}, got #{positional.size})", error_node, in_caller: in_caller)
+        fail!("wrong number of arguments (expected #{spec.pre_splat.size}, got #{positional.size})", error_node, in_caller: in_caller, kind: FailureKind::Arity)
       end
 
       # Post-splat params: named args or defaults only.
@@ -580,7 +592,7 @@ module Opal::Macros
         elsif default = param.default
           @vars[param.name] = convert_default(default)
         else
-          fail!("missing argument #{param.extern_name}", error_node, in_caller: in_caller)
+          fail!("missing argument #{param.extern_name}", error_node, in_caller: in_caller, kind: FailureKind::MissingArg)
         end
       end
 
@@ -588,7 +600,7 @@ module Opal::Macros
       if double_name = spec.double_name
         @vars[double_name] = NTupV.new(named.map { |e| NamedV.new(e[0], convert_arg(e[1])) })
       elsif !named.empty?
-        fail!("no parameter named '#{named.first[0]}'", error_node, in_caller: in_caller)
+        fail!("no parameter named '#{named.first[0]}'", error_node, in_caller: in_caller, kind: FailureKind::UnknownNamedArg)
       end
 
       if block_name = spec.block_name
@@ -1923,7 +1935,7 @@ module Opal::Macros
         end
         fail!("unsupported top-level macro method env", node)
       when "raise"
-        fail!(macro_raise_message(args), node)
+        fail!(macro_raise_message(args), node, kind: FailureKind::Raise)
       when "flag?"
         flag_name = args.first?.try { |a| a.is_a?(SymV) ? check_string_size(a.name) : format_value(a) } || ""
         if (v = @host.flag?(flag_name)).nil?

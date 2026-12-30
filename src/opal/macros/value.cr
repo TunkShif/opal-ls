@@ -5,13 +5,33 @@ module Opal::Macros
   # deeper tree fails closed instead of overflowing the stack.
   MAX_WALK_DEPTH = 64
 
+  # Structured classification of macro evaluation failures so diagnostics
+  # surface only confirmed user macro errors (`Raise`, deterministic arg
+  # binding) and treat unsupported features / budget limits (`Other`) as
+  # incomplete.
+  enum FailureKind : UInt8
+    Other
+    Raise
+    Arity
+    UnknownNamedArg
+    MissingArg
+    DuplicateArg
+  end
+
   # Internal failure; caught by `Expander#expand`.
   class Failed < Exception
     getter range : TextRange?
     getter in_caller : Bool
     getter? output_limit : Bool
+    getter kind : FailureKind
 
-    def initialize(message : String, @range : TextRange? = nil, @in_caller : Bool = false, @output_limit : Bool = false)
+    def initialize(
+      message : String,
+      @range : TextRange? = nil,
+      @in_caller : Bool = false,
+      @output_limit : Bool = false,
+      @kind : FailureKind = FailureKind::Other,
+    )
       super(message)
     end
   end
