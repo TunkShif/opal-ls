@@ -6,6 +6,7 @@
 #   make spec-fast  run specs without the `slow` tag (real compiler, real stdlib, timers)
 #   make format     format Crystal sources (crystal tool format)
 #   make format-check   fail if any Crystal source is not formatted
+#   make boundary-check verify core.cr and ide.cr compile without lsp/compiler/cache
 #   make verify-static   check no dynamic Tree-sitter dependency
 #   make grammar-check   parse the Crystal stdlib, list grammar failures
 #   make grammar-check-ext   same for lib/ and tools/external (Marten, Athena)
@@ -66,7 +67,7 @@ SOURCES := $(shell find src -name '*.cr' 2>/dev/null)
 # (positions and layout matter) and stays as written.
 FORMAT_PATHS := src spec tools/build/gen_syntax.cr tools/probes
 
-.PHONY: all build release deps spec spec-fast format format-check verify-static grammar-check grammar-check-ext grammar-test grammar-update syntax-gen version-check version-sync probes macro-parity lsp-check lsp-check-native nvim-check showcase clean distclean
+.PHONY: all build release deps spec spec-fast format format-check boundary-check verify-static grammar-check grammar-check-ext grammar-test grammar-update syntax-gen version-check version-sync probes macro-parity lsp-check lsp-check-native nvim-check showcase clean distclean
 
 all: build
 
@@ -98,6 +99,9 @@ format:
 
 format-check:
 	$(CRYSTAL) tool format --check $(FORMAT_PATHS)
+
+boundary-check: $(DEP_FILES)
+	@CRYSTAL="$(CRYSTAL)" CRYSTAL_FLAGS="$(CRYSTAL_FLAGS)" tools/build/boundary_check.sh
 
 lib/tree_sitter: shard.yml
 	$(SHARDS) install

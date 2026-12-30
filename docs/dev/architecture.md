@@ -8,28 +8,37 @@ prototype; names differ, architecture applies).
 
 ## Layers
 
-`src/opal/`, dependencies point downward (a layer only uses the ones
-above it in this table):
+`src/opal/` uses a single-shard, multi-entrypoint architecture enforced at
+compile time by `make boundary-check`:
+
+- `src/opal/core.cr` — protocol-free, compiler-free, disk-cache-free semantic core.
+- `src/opal/ide.cr` — protocol-free IDE queries over `core.cr`.
+- `src/opal/lsp.cr` / `src/opal.cr` — full native library (`ide.cr` + `cache/` +
+  `compiler/` + `workspace/compiler_facts.cr` + `lsp/`).
+
+Dependencies point downward (a layer only uses the ones above it in this table):
 
 | Layer | Files | Role |
 |---|---|---|
-| base | `base/text_range.cr`, `line_index.cr`, `stable_hash.cr`, `memory.cr`, `cooperative.cr` | `TextRange`, `FileId`; byte ↔ point ↔ LSP position (utf-8/16/32), invalid UTF-8 safe; XXH64 for persisted hashes; `malloc_trim`; cooperative slice abort checkpoints |
-| syntax | `syntax/grammar.cr`, `kinds.cr` (generated), `node.cr`, `tree.cr` | static grammar FFI, `Kind`/`Field` enums by symbol id, `Node` wrapper, incremental `reparse`, `parse_ranges` (included ranges), plain `{% if %}` branches as code (`macro_branch`, `node_at`, `walk_code`) |
+| platform | `platform.cr`, `platform/memory.cr`, `platform/barrier.cr`, `platform/parallel.cr` | target/OS shims (`default_triple`, `Platform::Memory` / `Opal::Memory` stats & `malloc_trim`, `Platform.keep_alive`, `Platform::Parallel` work queue with `wasm32`/`-Dwithout_mt` sequential fallback) |
+| text | `text.cr`, `text/text_range.cr`, `text/line_index.cr`, `text/text_edit.cr`, `text/stable_hash.cr` | `TextRange`, `FileId`, `TextEdit`; byte ↔ point ↔ LSP position (utf-8/16/32), invalid UTF-8 safe; XXH64 for persisted hashes |
+| runtime | `runtime.cr`, `runtime/cooperative.cr`, `runtime/phase_timer.cr` | cooperative slice abort checkpoints (`Cooperative::Abort`); fiber-scoped phase duration profiling |
+| syntax | `syntax/grammar.cr`, `kinds.cr` (generated), `node.cr`, `heredoc.cr`, `tree.cr`, `parser.cr`, `scan.cr`, `literals.cr`, `annotation_cache.cr` | static grammar FFI, `Kind`/`Field` enums by symbol id, `Node` wrapper, `Syntax::Tree`, pooled `Syntax::Parser` (incremental `reparse`, `parse_ranges`), heredoc/branch helpers, plain `{% if %}` branches as code (`macro_branch`, `node_at`, `walk_code`) |
 | macros | `macros/value.cr`, `convert.cr`, `interpreter.cr`, `methods.cr`, `span_map.cr` | macro evaluator: CST → `Value` (incl. `TypeNodeV` over a host `TypeRef`), arg binding, `{% if/for/begin/verbatim %}`, `%var` fresh names, escapes, fail-closed method dispatch (`Expander` over a `Host`), `SpanMap` (`Exact`/`CallSite`/`MacroDef`) |
-| vfs | `vfs.cr` | `FileId` interning, overlays over disk, immutable `Snapshot`, `FileState` (revision, tree), bounded disk-state & line-index LRUs with stable `@disk_revisions` |
 | items | `items/item.cr`, `cond.cr`, `lower.cr`, `dump.cr` | CST → per-file `ItemTree` (declarations, `MacroCall`, `InlineMacro`, statement `order`); `{% if flag? %}` via reparsed ranges + `Cond`; ERROR & unclosed-def spill recovery (`spill_boundary`); selective built-in accessors/record/`forward_missing_to`; `fingerprint` / `structural_fingerprint` |
-| cache | `cache/pack.cr`, `store.cr`, `local.cr`, `facts.cr` | binary packs (`SCHEMA = 8`: string table, checksum, atomic write); global stdlib/shard item packs, stdlib facts pack, and `PackKind::Expansions` sibling packs; project-local packs with word sets and residual compiler facts |
 | semantics | `semantics/def_map.cr`, `def_map_builder.cr`, `decl_host.cr`, `decl_type_expr.cr`, `expansion_store.cr`, `build_stats.cr`, `def_id.cr` | program-order `DefMapBuilder` (declaration macro & hook expansion via `DeclHost`/`DeclTypeRef`/`UnionTypeRef` + `DeclTypeExpr` + `HostRead` log); `ExpansionStore` (lazy CST LRU, max 256) & `ExpansionCache` (65,536 entries / 64 MiB); `BuildStats` (stored expansions, bytes, failures, cap flags) on `DefMap#stats`; merged types, `lookup_path`, ancestors, `namespace_at` (`mapped_namespaces`, explicit-receiver `def` scopes), `owner_of`, `attached_facts`, `add_synthetic` |
-| workspace | `workspace/project.cr`, `require_resolver.cr`, `index.cr`, `compiler_facts.cr` | `crystal env` detection, `CrystalPath`-compatible requires, parallel indexing, session `ExpansionCache`, incremental early cutoff for DSL macro blocks (reads-covered), one DefMap per program view (`Index::View`), residual `CompilerFacts` (`filter_source_defs`, ivar dedup) |
 | hir | `hir/expr.cr`, `body.cr`, `lower_body.cr`, `dump.cr` | def/file body → arena HIR with scopes, bindings, read/write refs; `{% if %}` chains as `MacroIf` with a `Cond` per branch |
 | flow | `flow/builder.cr`, `cfg.cr` | HIR → CFG of evaluation-ordered ops, branches, merges, rescue edges |
-| types | `types/ty.cr`, `type_expr.cr`, `infer.cr`, `call_resolver.cr`, `summaries.cr` | interned `Ty` (nominal scoped `TypeParam` by owner `TypeId` and `forall` `def_scope`, compile-time integer generic arg `TyKind::Number`), restriction parser (including `T[N]` shorthand and integer constant sizes), capture-free `TyId`-keyed `Subst`, ancestor-scoped `generic_bindings_for`, dataflow `Infer`, overload resolution, per-call-shape return summaries |
-| compiler | `compiler/job.cr`, `output.cr`, `toolchain.cr`, `checker.cr`, `exporter.cr` | `crystal` subprocesses and their output (no LSP types) |
-| ide | `ide/*.cr` | protocol-free features: analysis, locals, typing, completion, type info, tokens, signature help, navigation, references/rename |
-| lsp | `lsp/transport.cr`, `json_rpc.cr`, `server.cr`, `features.cr`, `settings.cr`, `diagnostics.cr`, `formatting.cr`, `expand.cr`, `code_actions.cr`, `job.cr`, `warmup.cr`, `memory_stats.cr`, `perf_stats.cr` | stdio server, one index per workspace root; `features.cr` and the others reopen `Server` |
+| workspace (core) | `workspace/vfs.cr`, `project.cr`, `require_resolver.cr`, `cache_adapter.cr`, `index.cr` | `VFS` / `FileState` / `Snapshot` (`FileId` interning, overlays, bounded disk-state & line-index LRUs); subprocess-free injectable `Project`; `CrystalPath`-compatible requires; parallel indexing via `Platform::Parallel`; session `ExpansionCache`; incremental early cutoff; one DefMap per program view (`Index::View`); optional `on_def_map_built` and `CacheAdapter` extension hooks |
+| types | `types/ty.cr`, `type_expr.cr`, `infer.cr`, `call_resolver.cr`, `summaries.cr`, `constructors.cr`, `bodies.cr`, `macro_host.cr`, `engine.cr` | interned `Ty`, restriction parser, capture-free `Subst`, dataflow `Infer`, overload resolution, per-call-shape return summaries, `Bodies` / `BodyCache`, `MacroHost` / `MacroTypeRef`, and core solver driver `Types::Engine` (aliased as `IDE::Typing`) |
+| ide | `ide/*.cr` | protocol-free features: analysis, locals, completion, type info, tokens, signature help, navigation, references/rename |
+| cache (native) | `cache.cr`, `cache/pack.cr`, `store.cr`, `local.cr`, `facts.cr`, `index_adapter.cr` | binary packs (`SCHEMA = 8`: string table, checksum, atomic write); global stdlib/shard item packs, stdlib facts pack, `PackKind::Expansions` sibling packs, project-local packs, and `Cache::IndexAdapter` attaching `Index#store` / `#local` |
+| compiler (native) | `compiler.cr`, `compiler/job.cr`, `output.cr`, `toolchain.cr`, `project_detect.cr`, `checker.cr`, `exporter.cr`, `stdlib_export.cr`, `workspace/compiler_facts.cr` | `crystal` subprocesses (`ProjectDetect.detect`, check/format/expand), residual `CompilerFacts` attached via `Index#on_def_map_built` |
+| lsp (native) | `lsp.cr`, `lsp/transport.cr`, `json_rpc.cr`, `server.cr`, `features.cr`, `settings.cr`, `diagnostics.cr`, `formatting.cr`, `expand.cr`, `code_actions.cr`, `job.cr`, `warmup.cr`, `memory_stats.cr`, `perf_stats.cr` | stdio server, one index per workspace root; `features.cr` and the others reopen `Server` |
 
-`compiler/` sits beside `types/`: it does not depend on analysis, and
-`workspace/compiler_facts.cr` turns its output into DefMap members.
+`cache/`, `compiler/`, `workspace/compiler_facts.cr`, and `lsp/` are loaded only
+by `src/opal/lsp.cr` / `src/opal.cr` — never by `src/opal/core.cr` or
+`src/opal/ide.cr`.
 
 CLI (`src/main.cr`): `lsp [--no-cache]`, `dump-cst [--ranges] FILE`,
 `dump-items FILE`, `dump-hir FILE LINE`, `dump-cfg FILE LINE`,

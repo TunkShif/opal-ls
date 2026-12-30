@@ -14,6 +14,7 @@ CLI for `make grammar-check` is `brew install tree-sitter-cli` there.
 make && make spec      # all green; ~2 min (`slow` examples run the real compiler and stdlib)
 make spec-fast         # without the `slow` tag: ~20 s, of which ~3 s run tests
 make verify-static     # Tree-sitter runtime and grammar linked statically
+make boundary-check    # core.cr and ide.cr compile without lsp/compiler/cache (incl. -Dwithout_mt)
 make format-check      # crystal tool format --check over src, spec, tools
 make release           # optimised binary; use it in the editor and for timings
 ```

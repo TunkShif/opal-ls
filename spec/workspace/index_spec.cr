@@ -715,4 +715,107 @@ describe "DefIds and the word index" do
       idx.recent_invalidations.size.should eq Index::MAX_INVALIDATION_EVENTS
     end
   end
+
+  it "invokes registered on_def_map_built hooks with finalized visible files" do
+    with_project({
+      "shard.yml"  => "name: hook_demo\ntargets:\n  hook_demo:\n    main: src/app.cr\n",
+      "src/app.cr" => "class App; end\n",
+    }) do |root|
+      vfs = VFS.new
+      idx = Index.new(project(root), vfs).tap(&.load(workers: 1))
+      app_id = vfs.id_for(VFS.uri_for(File.join(root, "src/app.cr")))
+
+      order = [] of Symbol
+      idx.on_def_map_built do |map, visible|
+        order << :first
+        visible.should contain(app_id)
+        owner = map.lookup_path("App").not_nil!
+        r = TextRange.empty(0_u32)
+        item = Items::Item.new(Items::ItemKind::Def, "injected", r, r, origin: Items::Origin::Macro)
+        map.add_synthetic(owner, app_id, item)
+      end
+      idx.on_def_map_built do |_map, _visible|
+        order << :second
+      end
+
+      map = idx.def_map
+      order.should eq [:first, :second]
+      app = map.lookup_path("App").not_nil!
+      map.lookup_member(app, "injected").size.should eq 1
+
+      # Explicit invalidate_maps forces a rebuild that re-runs hooks.
+      idx.invalidate_maps
+      idx.def_map.should_not be map
+      order.should eq [:first, :second, :first, :second]
+    end
+  end
+
+  it "delegates file loading, commits, and flushes through a custom CacheAdapter" do
+    with_project({
+      "shard.yml"  => "name: adapter_demo\ntargets:\n  adapter_demo:\n    main: src/app.cr\n",
+      "src/app.cr" => "class FromDisk; end\n",
+    }) do |root|
+      vfs = VFS.new
+      idx = Index.new(project(root), vfs)
+      adapter = MemoryCacheAdapter.new
+      idx.cache_adapter = adapter
+
+      idx.load(workers: 1)
+      idx.parsed.should eq 1
+      adapter.commits.should eq 1
+      adapter.flushes.should eq 1
+      idx.def_map.lookup_path("FromDisk").should_not be_nil
+
+      # Second index sharing the in-memory adapter hits cache without parsing.
+      idx2 = Index.new(project(root), VFS.new)
+      idx2.cache_adapter = adapter
+      idx2.load(workers: 1)
+      idx2.parsed.should eq 0
+      idx2.def_map.lookup_path("FromDisk").should_not be_nil
+      idx2.flush_expansion_cache
+      adapter.expansion_flushes.should eq 1
+    end
+  end
+end
+
+private class MemoryCacheAdapter < Workspace::CacheAdapter
+  class MissToken < CommitToken
+    getter path : String
+
+    def initialize(@path : String)
+    end
+  end
+
+  getter commits = 0
+  getter flushes = 0
+  getter expansion_flushes = 0
+  @cached = {} of String => {Items::ItemTree, Set(UInt64)?}
+
+  def load_file(
+    path : String,
+    is_library : Bool,
+    parse_and_lower : String -> Items::ItemTree,
+    words_of : String -> Set(UInt64),
+  ) : {Items::ItemTree, Set(UInt64)?, Bool, CommitToken?}
+    if hit = @cached[path]?
+      return {hit[0], hit[1], false, nil}
+    end
+    text = File.read(path)
+    words = is_library ? nil : words_of.call(text)
+    {parse_and_lower.call(text), words, true, MissToken.new(path)}
+  end
+
+  def commit(token : CommitToken, items : Items::ItemTree, words : Set(UInt64)?) : Nil
+    return unless token.is_a?(MissToken)
+    @cached[token.path] = {items, words}
+    @commits += 1
+  end
+
+  def flush : Nil
+    @flushes += 1
+  end
+
+  def flush_expansions : Nil
+    @expansion_flushes += 1
+  end
 end

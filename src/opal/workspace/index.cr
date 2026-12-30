@@ -558,7 +558,7 @@ module Opal::Workspace
                                 validator,
                                 ->(id : FileId) { file_path_for(id) },
                                 ->(path : String) { id_of(path) },
-                              )
+                              ).as(Semantics::ExpansionCache::Entry?)
                             end
                           end
       persistent_record = if adapter

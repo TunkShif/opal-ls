@@ -1,0 +1,18 @@
+# Protocol-free, compiler-free, disk-cache-free semantic core entrypoint.
+# Enforced at compile time by `make boundary-check`.
+require "./version"
+require "./platform"
+require "./text"
+require "./runtime"
+require "./syntax"
+require "./macros"
+require "./items"
+require "./hir"
+require "./flow"
+require "./semantics/def_map"
+require "./semantics/def_map_builder"
+require "./semantics/def_id"
+require "./workspace/vfs"
+require "./workspace/project"
+require "./workspace/index"
+require "./types"

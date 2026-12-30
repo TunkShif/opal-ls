@@ -62,7 +62,7 @@ def site(s : JSON::Any, vfs, typing_for, bodies_for) : Nil
   bodies = bodies_for[state.id] ||= IDE::Bodies.new(state)
   offset = state.line_index.offset(LineCol.new((s["line"].as_i - 1).to_u32, (s["col"].as_i - 1).to_u32), PositionEncoding::UTF8)
   node = call_at(state, offset) || return emit(id, "no-call")
-  body, inf = typing.infer_at(state, bodies, node.start_byte) || return emit(id, "no-body")
+  body, inf = typing.infer_at_live(state, bodies, node.start_byte) || return emit(id, "no-body")
   expr = body.exprs.select { |e| e.kind.call? && e.range.covers?(node.range) }.min_by?(&.range.size) ||
          return emit(id, "no-expr")
   type = cname(typing.table, typing.def_map, inf.type_of(expr.id))

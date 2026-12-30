@@ -42,7 +42,7 @@ module Opal::Workspace
     # Invoked on a worker when a library file matches an in-memory `Index#seed`
     # entry. May return a commit token to record non-global path dependencies.
     def on_seed_hit(path : String, size : Int64, mtime : Int64, items : Items::ItemTree) : CommitToken?
-      nil
+      nil.as(CommitToken?)
     end
 
     # Invoked on the indexing fiber for each loaded file that returned a token.
@@ -64,7 +64,7 @@ module Opal::Workspace
       file_path : FileId -> String?,
       id_for_path : String -> FileId,
     ) : Semantics::ExpansionCache::Entry?
-      nil
+      nil.as(Semantics::ExpansionCache::Entry?)
     end
 
     # Optional persisted depth-0 expansion recording for `DefMapBuilder`.
@@ -76,11 +76,11 @@ module Opal::Workspace
     end
 
     def store_memory_stats : StoreMemoryStats?
-      nil
+      nil.as(StoreMemoryStats?)
     end
 
     def local_memory_stats : LocalMemoryStats?
-      nil
+      nil.as(LocalMemoryStats?)
     end
   end
 end

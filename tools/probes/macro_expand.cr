@@ -45,7 +45,7 @@ state.tree.root.walk do |n|
 end
 abort "no call at #{path}:#{line + 1}:#{col + 1}" unless call_node
 
-hit = typing.infer_at(state, bodies, call_node.start_byte) || abort "no body at position"
+hit = typing.infer_at_live(state, bodies, call_node.start_byte) || abort "no body at position"
 body, inf = hit
 
 expr = body.exprs.select { |e| e.kind.call? && e.range.covers?(call_node.range) }
