@@ -159,9 +159,14 @@ crystal build/tool (background fibers) → diagnostics, residual compiler facts,
   always fail closed (e.g. `stdlib/openssl/lib_crypto.cr`); unprovided
   toolchain constants like `Crystal::LLVM_VERSION` (`stdlib/intrinsics.cr`)
   are never guessed or fabricated; and host environment / filesystem queries
-  (`env(...)` such as `stdlib/regex/engine.cr:4`, `read_file`, `file_exists?`)
-  fail closed by default so expansions stay pure and cache-deterministic
-  (explicit opt-in config hooks with cache invalidation keys belong to `#35`).
+  (`env(...)`, `read_file`, `file_exists?`) fail closed by default in the core
+  so expansions stay pure and cache-deterministic. The native toolchain adapter
+  (`Compiler::ProjectDetect`) passes only confirmed-absent stdlib switch names
+  (currently `USE_PCRE1` for `stdlib/regex/engine.cr`, never values) into
+  `Workspace::Project#absent_stdlib_env`, enabled only for depth-0 stdlib files
+  and hashed into `ExpansionCache::Key#macro_fingerprint` so cached expansions
+  stay isolated from workspace macros (explicit opt-in config hooks belong to
+  `#35`).
 - **`forward_missing_to`** lowers to a `macro method_missing` item with
   the target in `detail`; `Infer#forwarded` resolves a call on the
   target when no overload of the receiver fits (`forward_target`:
@@ -585,10 +590,19 @@ big tables via `truncated_value`.
   replacing `Hash(String, JSON::Any)`). The summary takes the call's
   bindings (`free_var_bindings`) first; an open result keeps the
   annotation. So do abstract defs, macro/fact items, bodyless stubs
-  (`body_statements?`), unknown/pending/`NoReturn` summaries, and defs
-  that a descendant of the receiver type overrides
-  (`overridden_below?`: inference does not tell exact from virtual
-  receivers, and only the annotation covers every override).
+  (`body_statements?`), unknown/pending/`NoReturn` summaries, and virtual
+  receivers (`Ty#virtual`: non-leaf restrictions, casts, merged ancestors,
+  generic type arguments, proc parameters/returns, narrowed targets, and
+  rescued exceptions). Exact receivers (`Foo.new`, leaf classes, exact
+  metaclasses) narrow through `overridden_below?` independently; virtual
+  receivers keep static call resolution on the declared contract (for
+  navigation, references, and call hierarchy) while `runtime_dispatch_resolution`
+  specializes return and block/yield types across up to `MAX_VIRTUAL` concrete
+  descendants. Unannotated `@ivar` types are inferred via `Infer.ivar_type`
+  (prioritizing intrinsic fields and ancestor type-body declarations, then
+  summarizing `initialize` writes and path-coverage delegation through
+  `Summaries#ivar_init`), and `compiler.facts` defaults to `false` as an
+  opt-in legacy fallback.
 - `Infer#builtin_typed?`: calls typed by `builtin_return` or the
   `primitive_op` fallback (number operators, `Proc#call`).
   `TypeInfo#method_hover` without a match prints

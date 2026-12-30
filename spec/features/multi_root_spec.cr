@@ -162,7 +162,7 @@ describe "multi-root workspaces" do
       "app/src/app.cr"   => "require \"dep\"\nDep.v1\nclass Gen\n  {% for n in %w(made_in_app) %}\n    def {{n.id}}; 1; end\n  {% end %}\nend\nGen.new.made_in_app\n",
       "tool/src/tool.cr" => "require \"dep\"\nDep.v2\nclass Gen\n  {% for n in %w(made_in_tool) %}\n    def {{n.id}}; 1; end\n  {% end %}\nend\nGen.new.made_in_tool\n",
     })
-    with_folders(files, ["app", "tool"], compiler: compiler) do |c|
+    with_folders(files, ["app", "tool"], compiler: {enabled: true, debounceMs: 0, facts: true}) do |c|
       c.wait_compiler
       app, tool = c.server.indexes
       app.facts.methods.map(&.header).should contain "made_in_app()"

@@ -167,12 +167,12 @@ describe "persistent cache" do
       "src/x.cr"  => "class Crate\n  {% for n in %w(width) %}\n    def {{n.id}} : Int32; 1; end\n  {% end %}\nend\nb = Crate.new\nw = b.width\n",
     }
     with_dirs do |root, cache|
-      session(root, files, cache, compiler: {enabled: true, debounceMs: 0}) do |c|
+      session(root, files, cache, compiler: {enabled: true, debounceMs: 0, facts: true}) do |c|
         c.wait_compiler
         c.server.index.facts.methods.should_not be_empty
       end
       # Compiler on, but nothing checked yet: facts come from the cache.
-      session(root, files, cache, compiler: {enabled: true, debounceMs: 60_000}) do |c|
+      session(root, files, cache, compiler: {enabled: true, debounceMs: 60_000, facts: true}) do |c|
         c.server.index.facts.methods.map(&.header).should contain "width() : Int32"
         u = c.open("src/x.cr")
         hover = c.request("textDocument/hover", {textDocument: {uri: u}, position: c.pos("src/x.cr", "w = b")})

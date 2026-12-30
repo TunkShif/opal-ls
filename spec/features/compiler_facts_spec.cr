@@ -46,9 +46,21 @@ describe "compiler facts" do
       CR
   }
 
+  it "keeps compiler facts disabled by default even when compiler checks are enabled", tags: "slow" do
+    with_client(files, PRELUDE_FILES, compiler: COMPILER_ON) do |c|
+      u = c.open("src/x.cr")
+      c.wait_compiler
+      c.server.index.facts.methods.should be_empty
+      c.server.index.facts.ivars.should be_empty
+      hover = c.request("textDocument/hover", {textDocument: {uri: u}, position: c.pos("src/x.cr", "@label.size")})
+      hover["contents"]["value"].as_s.should contain "@label : String"
+      hover["contents"]["value"].as_s.should_not contain "type from the compiler"
+    end
+  end
+
   it "adds generated methods and ivar types after a check", tags: "slow" do
     # Fake stdlib for the index (Int32, String); the compiler uses the real one.
-    with_client(files, PRELUDE_FILES, compiler: COMPILER_ON) do |c|
+    with_client(files, PRELUDE_FILES, compiler: COMPILER_FACTS_ON) do |c|
       u = c.open("src/x.cr")
       c.wait_compiler
       c.server.index.facts.methods.should_not be_empty
@@ -126,7 +138,7 @@ describe "compiler facts" do
         c.request("textDocument/hover", {textDocument: {uri: u}, position: c.pos("src/x.cr", at)})["contents"]["value"].as_s
       end
     end
-    with_client(gen, PRELUDE_FILES, compiler: COMPILER_ON) do |c|
+    with_client(gen, PRELUDE_FILES, compiler: COMPILER_FACTS_ON) do |c|
       u = c.open("src/x.cr")
       c.wait_compiler
       ivars = c.server.index.facts.ivars
@@ -152,10 +164,10 @@ describe "compiler facts" do
       "src/x.cr"  => "enum Color\n  Red\nend\n\nputs Color::Red.to_i8\n",
     }
     cache_dir = File.tempname("opal-cache")
-    session = ->(compiler : NamedTuple(enabled: Bool, debounceMs: Int32)) do
+    session = ->(compiler : NamedTuple(enabled: Bool, debounceMs: Int32, facts: Bool)) do
       FeatureClient.new(app, compiler: compiler, cache: {enabled: true, dir: cache_dir}, real_stdlib: true)
     end
-    c = session.call({enabled: true, debounceMs: 0})
+    c = session.call({enabled: true, debounceMs: 0, facts: true})
     c.server.index.stdlib_facts.empty?.should be_true
     c.open("src/x.cr")
     c.wait_compiler
@@ -176,7 +188,7 @@ describe "compiler facts" do
 
     # The next session reads the pack before any check (the check waits),
     # and applies it once its headers are parsed.
-    c = session.call({enabled: true, debounceMs: 600_000})
+    c = session.call({enabled: true, debounceMs: 600_000, facts: true})
     deadline = Time.instant + 30.seconds
     while c.server.index.stdlib_facts.empty?
       raise "stdlib facts not restored" if Time.instant > deadline
@@ -185,7 +197,7 @@ describe "compiler facts" do
     c.server.index.stdlib_facts.should eq facts
     c.cleanup
     # Compiler off: no compiler-derived data, even with a pack.
-    c = session.call({enabled: false, debounceMs: 0})
+    c = session.call({enabled: false, debounceMs: 0, facts: true})
     c.server.index.stdlib_facts.empty?.should be_true
     c.cleanup
   ensure
@@ -194,7 +206,7 @@ describe "compiler facts" do
 
   it "asks the client to refresh inlay hints and tokens when facts change", tags: "slow" do
     caps = {inlayHint: {refreshSupport: true}, semanticTokens: {refreshSupport: true}}
-    with_client(files, PRELUDE_FILES, compiler: COMPILER_ON, workspace_caps: caps) do |c|
+    with_client(files, PRELUDE_FILES, compiler: COMPILER_FACTS_ON, workspace_caps: caps) do |c|
       c.open("src/x.cr")
       c.wait_compiler
       c.server_messages("workspace/inlayHint/refresh").size.should eq 1
@@ -202,7 +214,7 @@ describe "compiler facts" do
       c.server_messages("workspace/inlayHint/refresh")[0]["id"]?.should_not be_nil
     end
     # Not advertised: nothing sent.
-    with_client(files, PRELUDE_FILES, compiler: COMPILER_ON) do |c|
+    with_client(files, PRELUDE_FILES, compiler: COMPILER_FACTS_ON) do |c|
       c.open("src/x.cr")
       c.wait_compiler
       c.server_messages("workspace/inlayHint/refresh").should be_empty
@@ -264,7 +276,7 @@ describe "compiler facts with bodies" do
   }
 
   it "types the generated member from the compiler's body", tags: "slow" do
-    with_client(files, PRELUDE_FILES, compiler: COMPILER_ON) do |c|
+    with_client(files, PRELUDE_FILES, compiler: COMPILER_FACTS_ON) do |c|
       u = c.open("src/x.cr")
       c.wait_compiler
       hover = ->(at : String, shift : Int32) do
@@ -306,7 +318,7 @@ describe "compiler facts with bodies" do
         CR
     }
     caps = {completion: {completionItem: {snippetSupport: true}}}
-    c = FeatureClient.new(files, PRELUDE_FILES, COMPILER_ON, text_document_caps: caps)
+    c = FeatureClient.new(files, PRELUDE_FILES, COMPILER_FACTS_ON, text_document_caps: caps)
     begin
       u = c.open("src/x.cr")
       c.wait_compiler
@@ -372,7 +384,7 @@ describe "compiler facts with bodies" do
         made = Custom.new
         CR
     }
-    with_client(files, PRELUDE_FILES, compiler: COMPILER_ON) do |c|
+    with_client(files, PRELUDE_FILES, compiler: COMPILER_FACTS_ON) do |c|
       u = c.open("src/x.cr")
       c.wait_compiler
       hover = ->(at : String) do

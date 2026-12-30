@@ -33,7 +33,7 @@ describe "enum member predicates" do
 
   it "keeps one item per predicate with compiler facts", tags: "slow" do
     valid = APP.merge({"src/app.cr" => APP["src/app.cr"].rchop("c.")})
-    with_client(valid, PRELUDE_FILES, compiler: COMPILER_ON) do |c|
+    with_client(valid, PRELUDE_FILES, compiler: COMPILER_FACTS_ON) do |c|
       c.open("src/app.cr")
       c.wait_compiler
       # The check reported `Color#red?` (at `Red`); it adds nothing.

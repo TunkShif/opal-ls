@@ -33,7 +33,7 @@ def _run_cache_two_pass(
     entry = "src/demo.cr"
     env = profile.build_env(cache_dir=cache_dir)
     init_opts = dict(profile.init_options)
-    init_opts["compiler"] = {"enabled": True, "debounceMs": 0}
+    init_opts["compiler"] = {"enabled": True, "facts": True, "debounceMs": 0}
     init_opts["cache"] = {"enabled": True}
 
     # Pass 1: cold cache + compiler facts populated.
@@ -62,7 +62,7 @@ def _run_cache_two_pass(
     # Pass 2: warm cache on the same workspace + global cache; hover before any compiler check runs.
     log2 = os.path.join(os.path.dirname(work), "pass2.log")
     init_opts2 = dict(init_opts)
-    init_opts2["compiler"] = {"enabled": True, "debounceMs": 60000}
+    init_opts2["compiler"] = {"enabled": True, "facts": True, "debounceMs": 60000}
     c2 = Client(work, cmd=profile.build_cmd(log_path=log2), env=env, init_options=init_opts2, capabilities=SUITE_CAPABILITIES)
     s2 = SuiteSession(c2, work, server_name=profile.name, log_path=log2, strict_unsure=strict_unsure)
     try:
@@ -278,7 +278,7 @@ register_suite(
         entry_file="src/app.cr",
         tags=("opal", "lifecycle", "compiler_facts"),
         server_only=("opal",),
-        init_options_override={"compiler": {"enabled": True, "debounceMs": 0}},
+        init_options_override={"compiler": {"enabled": True, "facts": True, "debounceMs": 0}},
         needs_log=True,
     )
 )
@@ -290,7 +290,7 @@ register_suite(
         entry_file="src/app.cr",
         tags=("opal", "lifecycle", "compiler_facts"),
         server_only=("opal",),
-        init_options_override={"compiler": {"enabled": True, "debounceMs": 0}},
+        init_options_override={"compiler": {"enabled": True, "facts": True, "debounceMs": 0}},
         needs_log=True,
     )
 )

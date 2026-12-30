@@ -8,6 +8,7 @@ describe Settings do
   it "has defaults, applies nested objects and reports changes" do
     s = Settings.new
     s.bool("compiler.enabled").should be_true
+    s.bool("compiler.facts").should be_false
     s.float("budgets.references").should eq 5.0
     s.int("budgets.maxExpansions").should eq 50_000
     s.float("budgets.macroExpansion").should eq 30.0
