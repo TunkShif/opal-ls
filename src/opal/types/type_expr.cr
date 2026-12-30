@@ -815,6 +815,14 @@ module Opal::Types
         if a.kind == p.kind
           p.args.zip?(a.args) { |pp, aa| unify(table, pp, aa, bindings) if aa }
         end
+      when .named_tuple?
+        if a.kind.named_tuple? && p.names.size == a.names.size
+          p.names.each_with_index do |name, i|
+            if j = a.names.index(name)
+              unify(table, p.args[i], a.args[j], bindings)
+            end
+          end
+        end
       when .metaclass?
         # `type : T.class` ~ `Float32` (the constant): T = Float32.
         unify(table, p.args[0], a.args[0], bindings) if a.kind.metaclass?

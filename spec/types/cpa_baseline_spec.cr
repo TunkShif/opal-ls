@@ -129,18 +129,14 @@ describe "CPA inference baseline and solver observability" do
       got["r_wrap"].should eq "Array(Int32 | String)"
       got["r_fallback"].should eq "Int32 | Array(Int32 | String)"
 
-      # Baseline Track B2 gaps (currently CallCandidate retains un-narrowed arg_types):
-      # Target (Track B2): "Int32 | SubA"
-      got["r_pick"].should eq "Int32 | Base"
-      # Target (Track B2): "Int32"
-      got["r_numeric"].should eq "Int32 | Int"
-      # Target (Track B2): "Int32"
-      got["r_broad"].should eq "Int32 | Float64"
-      # Target (Track B2): "Int32 | String" (block param v narrowed per overload)
-      got["v"].should eq "String | Int"
-      got["r_as_block"].should eq "String | Int"
-      # Target (Track B2): "String | Int32"
-      got["r_unbox"].should eq "?"
+      # Track B2: per-overload MatchedCall restriction narrowing feeds body specialization,
+      # block signatures/yield summaries, and forall bindings.
+      got["r_pick"].should eq "Int32 | SubA"
+      got["r_numeric"].should eq "Int32"
+      got["r_broad"].should eq "Int32"
+      got["v"].should eq "Int32 | String"
+      got["r_as_block"].should eq "Int32 | String"
+      got["r_unbox"].should eq "Int32 | String"
     end
   end
 
@@ -501,7 +497,7 @@ describe "CPA inference baseline and solver observability" do
   end
 
   describe "irrelevant unrestricted arguments and MAX_COMBOS" do
-    it "reproduces combo truncation and first-row silent block-param drop on 5 union args" do
+    it "only splits dispatch-relevant positions so irrelevant unrestricted union args do not truncate" do
       src = <<-CR
         def dispatch5(tag : Int32, a, b, c, d)
           yield tag
@@ -521,17 +517,45 @@ describe "CPA inference baseline and solver observability" do
       got = cpa_def_locals(typing, state, "res = dispatch5")
       res = cpa_call_resolution(typing, state, "res = dispatch5", "dispatch5")
 
-      # Baseline Track B2 bug: 2^5 = 32 > MAX_COMBOS(16) truncates even though args a..d
-      # are unrestricted in every overload, marking Ambiguous and dropping String in |v|.
-      # Target (Track B2): combo_truncations == 0, MultipleRuntimeTargets, v == "Int32 | String".
+      typing.summaries.combo_truncations.should eq 0
+      res.kind.should eq Types::ResolutionKind::MultipleRuntimeTargets
+      res.coverage.should eq Types::Coverage::Complete
+      res.uncertainty.should eq Types::UncertaintyReason::None
+      got["v"].should eq "Int32 | String"
+      got["res"].should eq "Int32 | String"
+    end
+
+    it "conservatively joins block parameter rows when genuine restricted combinations truncate at MAX_COMBOS" do
+      src = <<-CR
+        def heavy(a : Int32, b : Int32 | String, c : Int32 | String, d : Int32 | String, e : Int32 | String)
+          yield 1
+        end
+
+        def heavy(a : String, b : Int32 | String, c : Int32 | String, d : Int32 | String, e : Int32 | String)
+          yield "s"
+        end
+
+        def entry(u : Int32 | String)
+          res = heavy(u, u, u, u, u) { |v| v }
+          res
+        end
+        CR
+
+      typing, state, _ = cpa_setup(src)
+      got = cpa_def_locals(typing, state, "res = heavy")
+      res = cpa_call_resolution(typing, state, "res = heavy", "heavy")
+
       typing.summaries.combo_truncations.should be > 0
       res.kind.should eq Types::ResolutionKind::Ambiguous
-      got["v"].should eq "Int32"
+      res.coverage.should eq Types::Coverage::Unknown
+      res.uncertainty.should eq Types::UncertaintyReason::ComboTruncation
+      got["v"].should eq "Int32 | String"
+      got["res"].should eq "Int32 | String"
     end
   end
 
   describe "partial union coverage classification" do
-    it "reproduces partial argument-union and receiver-union coverage misclassified as Unique" do
+    it "preserves navigation targets while reporting Coverage::Partial and avoiding proven return types" do
       src = <<-CR
         class HasFoo
           def foo : Int32
@@ -554,16 +578,252 @@ describe "CPA inference baseline and solver observability" do
         CR
 
       typing, state, _ = cpa_setup(src)
+      got = cpa_def_locals(typing, state, "a = only_int")
       arg_res = cpa_call_resolution(typing, state, "a = only_int", "only_int")
       recv_res = cpa_call_resolution(typing, state, "a = only_int", "foo")
 
-      # Baseline Track B2 bug: single surviving candidate is classified Unique despite
-      # uncovered union member (String for only_int, NoFoo for r.foo).
-      # Target (Track B2): keep navigation target candidate while reporting Coverage::Partial.
       arg_res.candidates.size.should eq 1
       arg_res.kind.should eq Types::ResolutionKind::Unique
+      arg_res.coverage.should eq Types::Coverage::Partial
+      arg_res.complete?.should be_false
+      got["a"].should eq "?"
+
       recv_res.candidates.size.should eq 1
       recv_res.kind.should eq Types::ResolutionKind::Unique
+      recv_res.coverage.should eq Types::Coverage::Partial
+      recv_res.complete?.should be_false
+      got["b"].should eq "?"
+    end
+  end
+
+  describe "tightened CallResolver matching, global ::call, and declaration completeness" do
+    it "matches union-vs-union, generic ancestors, NamedTuple, Proc, autocast targets, and splat restrictions" do
+      src = <<-CR
+        module Seq(T)
+        end
+
+        class IntList
+          include Seq(Int32)
+        end
+
+        class StrList
+          include Seq(String)
+        end
+
+        def uv(x : Int32 | Float64)
+          :num
+        end
+
+        def uv(x : String)
+          :str
+        end
+
+        def seq_pick(xs : Seq(Int))
+          1
+        end
+
+        def seq_pick(xs : Seq(String))
+          "s"
+        end
+
+        def nt_pick(x : NamedTuple(b: String, a: Int))
+          x[:a]
+        end
+
+        def nt_pick(x : NamedTuple(a: String, b: Int))
+          x[:a]
+        end
+
+        def nt_unify(x : NamedTuple(b: U, a: T)) forall T, U
+          {x[:a], x[:b]}
+        end
+
+        def proc_pick(f : Int32 -> String)
+          1
+        end
+
+        def proc_pick(f : Int32 -> Int32)
+          "i"
+        end
+
+        def proc_void(f : Int32 -> )
+          1
+        end
+
+        def u_cast(x : Int64 | String)
+          x
+        end
+
+        def sp_int(*xs : Int)
+          xs
+        end
+
+        def sp_int(*xs)
+          xs
+        end
+
+        def entry(
+          u_nf : Int32 | Float64,
+          il : IntList,
+          sl : StrList,
+          nt1 : NamedTuple(a: Int32, b: String),
+          nt2 : NamedTuple(a: String, b: Int32),
+          f_str : Proc(Int32, String),
+          f_int : Proc(Int32, Int32),
+          f_nr : Proc(Int32, NoReturn),
+          u_is : Int32 | String
+        )
+          r_uv = uv(u_nf)
+          r_seq_i = seq_pick(il)
+          r_seq_s = seq_pick(sl)
+          r_nt1 = nt_pick(nt1)
+          r_nt2 = nt_pick(nt2)
+          r_ntu = nt_unify(nt1)
+          r_p1 = proc_pick(f_str)
+          r_p2 = proc_pick(f_int)
+          r_pnr = proc_pick(f_nr)
+          r_pv = proc_void(f_str)
+          r_cast = u_cast(1)
+          r_sp = sp_int(u_is, 2_i64)
+          {r_uv, r_seq_i, r_seq_s, r_nt1, r_nt2, r_ntu, r_p1, r_p2, r_pnr, r_pv, r_cast, r_sp}
+        end
+        CR
+
+      typing, state, _ = cpa_setup(src)
+      got = cpa_def_locals(typing, state, "r_uv = uv")
+
+      got["r_uv"].should eq "Symbol"
+      got["r_seq_i"].should eq "Int32"
+      got["r_seq_s"].should eq "String"
+      got["r_nt1"].should eq "Int32"
+      got["r_nt2"].should eq "String"
+      got["r_ntu"].should eq "Tuple(Int32, String)"
+      got["r_p1"].should eq "Int32"
+      got["r_p2"].should eq "String"
+      # NoReturn proc matches both overloads -> union of returns.
+      got["r_pnr"].should eq "Int32 | String"
+      got["r_pv"].should eq "Int32"
+      got["r_cast"].should eq "Int64"
+      got["r_sp"].should eq "Tuple(Int32 | String, Int64)"
+    end
+
+    it "does not merge incompatible generic module instantiations in unions" do
+      src = <<-CR
+        module Boxable(T)
+        end
+
+        class PairBox(K, V)
+          include Boxable(Tuple(K, V))
+        end
+
+        class StrBox
+          include Boxable(String)
+        end
+
+        def accept(x : PairBox(String, Int32) | Boxable(String)) : Bool
+          true
+        end
+
+        def entry(p : PairBox(String, Int32), s : StrBox)
+          a = accept(p)
+          b = accept(s)
+          {a, b}
+        end
+        CR
+
+      typing, state, _ = cpa_setup(src)
+      got = cpa_def_locals(typing, state, "a = accept")
+      got["a"].should eq "Bool"
+      got["b"].should eq "Bool"
+    end
+
+    it "resolves top-level ::call syntax to PROGRAM instead of self" do
+      src = <<-CR
+        def boom(msg : String) : NoReturn
+          raise msg
+        end
+
+        class MyLexer
+          def boom(msg)
+            ::boom(msg)
+          end
+
+          def run(x : Int32?)
+            v = x || boom("missing")
+            v
+          end
+        end
+        CR
+
+      typing, state, _ = cpa_setup(src)
+      got = cpa_def_locals(typing, state, "v = x || boom")
+      got["v"].should eq "Int32"
+    end
+
+    it "propagates DefMap declaration incompleteness into DispatchResult coverage" do
+      src = <<-CR
+        macro failing_macro
+          {% raise "boom" %}
+        end
+
+        class IncompleteType
+          failing_macro
+          def ok : Int32
+            1
+          end
+        end
+
+        class CompleteType
+          def ok : Int32
+            1
+          end
+        end
+
+        def entry(inc : IncompleteType, ok : CompleteType)
+          a = inc.missing_generated
+          b = inc.ok
+          c = ok.missing_real
+          d = ok.ok
+          {a, b, c, d}
+        end
+        CR
+
+      parser = Syntax::Parser.new
+      vfs = VFS.new
+      prelude_id = vfs.id_for("file:///prelude.cr")
+      app_uri = "file:///inc_app.cr"
+      app_id = vfs.id_for(app_uri)
+      prelude_tree = Items::Lower.lower(parser.parse(PRELUDE))
+      app_tree = Items::Lower.lower(parser.parse(src))
+      trees = {prelude_id => prelude_tree, app_id => app_tree}
+      texts = {prelude_id => PRELUDE, app_id => src}
+      paths = {prelude_id => "/prelude.cr", app_id => "/inc_app.cr"}
+
+      builder = Semantics::DefMapBuilder.new(
+        Set(String).new,
+        ->(fid : FileId) { trees[fid]? },
+        ->(fid : FileId) { paths[fid]? },
+        ->(fid : FileId) { texts[fid]? },
+        ->(_p : String, _f : String) { [] of FileId },
+      )
+      map = builder.build([prelude_id, app_id])
+      inc_id = map.lookup_path("::IncompleteType").not_nil!
+      ok_id = map.lookup_path("::CompleteType").not_nil!
+      map.declarations_incomplete?(inc_id).should be_true
+      map.declarations_incomplete?(ok_id).should be_false
+
+      typing = Types::Engine.new(map, vfs)
+      state = vfs.open(app_uri, src, 1_i64)
+      res_inc_missing = cpa_call_resolution(typing, state, "a = inc.missing_generated", "missing_generated")
+      res_inc_ok = cpa_call_resolution(typing, state, "a = inc.missing_generated", "ok")
+      res_ok_missing = cpa_call_resolution(typing, state, "a = inc.missing_generated", "missing_real")
+
+      res_inc_missing.coverage.should eq Types::Coverage::Unknown
+      res_inc_missing.uncertainty.should eq Types::UncertaintyReason::IncompleteDeclarations
+      res_inc_ok.coverage.should eq Types::Coverage::Unknown
+      res_inc_ok.uncertainty.should eq Types::UncertaintyReason::IncompleteDeclarations
+      res_ok_missing.coverage.should eq Types::Coverage::Partial
+      res_ok_missing.uncertainty.should eq Types::UncertaintyReason::None
     end
   end
 

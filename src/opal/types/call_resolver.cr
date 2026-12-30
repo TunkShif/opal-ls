@@ -9,12 +9,15 @@ module Opal::Types
   # One call argument as seen by the resolver.
   record CallArg, type : TyId, splat : Bool = false, literal : Syntax::Kind? = nil
 
-  # Shape and argument types of a call site.
-  record CallSite,
+  # Original call site: source positional/named argument order, types, literals,
+  # splats, and block presence before overload matching or restriction narrowing.
+  record OriginalCall,
     args : Array(CallArg),
     named : Array({String, CallArg}),
     double_splat : Bool,
     block : Bool
+
+  alias CallSite = OriginalCall
 
   # Three-valued answer: eliminate a candidate only on proof.
   enum Compatibility
@@ -39,8 +42,33 @@ module Opal::Types
     Unresolved             # no method with this name
   end
 
-  # A candidate bound to a call: which parameter each argument goes to.
-  class CallCandidate
+  # Whether overload dispatch proved coverage across every runtime receiver and
+  # argument type combination. Tracked separately from `ResolutionKind` so a
+  # single surviving candidate with uncovered union cases keeps navigation
+  # targets without claiming complete coverage.
+  enum Coverage
+    Complete # every runtime receiver & dispatch-relevant argument combo covered
+    Partial  # at least one concrete runtime receiver/arg combo has no matching overload
+    Unknown  # cannot be proven (unknown receiver/arg, hidden arity, truncation, ambiguity, incomplete decls)
+  end
+
+  # Explicit reason `DispatchResult#coverage` is `Unknown` (or `None` when
+  # coverage is known to be `Complete` or `Partial`).
+  enum UncertaintyReason
+    None
+    UnknownReceiver
+    UnknownArgument
+    HiddenArity
+    ComboTruncation
+    CandidateCap
+    AmbiguousOverloads
+    IncompleteDeclarations
+  end
+
+  # A matched candidate bound to a call: parameter mapping, per-argument
+  # restricted types routed to this overload, autocast decisions, and omitted
+  # defaulted parameters.
+  class MatchedCall
     getter match : MethodMatch
     # `self` for the candidate's signature (receiver instance type).
     getter self_type : TyId
@@ -54,8 +82,17 @@ module Opal::Types
     property compat = Compatibility::Incompatible
     # Parsed restrictions by parameter index (nil: unrestricted).
     getter restrictions = {} of Int32 => TyId?
-    # Argument types of the call (positional, then named).
+    # Original call argument types (positional, then named).
     property arg_types = [] of TyId
+    # Per-argument restricted/cast types routed to this candidate (same order
+    # as `arg_types`). Unrestricted and bare `forall T` parameters retain the
+    # full original union type, matching Crystal's `restrict` semantics.
+    property matched_arg_types = [] of TyId
+    # Argument indices (in `arg_types` order) matched via autocasting.
+    getter cast_args = Set(Int32).new
+    # Signature parameter indices with defaults omitted at this call site
+    # (empty when `structural` is not `Compatible`).
+    property omitted_params = [] of Int32
     # Names of the call's named arguments (same order as `named_params`).
     property named_names = [] of String
 
@@ -69,43 +106,76 @@ module Opal::Types
     def signature : Items::Signature?
       item.signature
     end
+
+    # Effective argument type routed to this candidate at call-arg index *i*:
+    # the restricted/cast type when computed, else the original call arg type.
+    def effective_arg_type(i : Int32) : TyId?
+      @matched_arg_types[i]? || @arg_types[i]?
+    end
   end
 
-  struct CallResolution
+  alias CallCandidate = MatchedCall
+
+  struct DispatchResult
     getter kind : ResolutionKind
     # Viable candidates (empty for NameOnly / Unresolved).
-    getter candidates : Array(CallCandidate)
+    getter candidates : Array(MatchedCall)
     # Every method with the call's name on the receiver, for display when
     # nothing fits (unfinished calls).
     getter family : Array(MethodMatch)
+    # Whether every runtime receiver/argument combination is covered.
+    getter coverage : Coverage
+    # Why coverage is `Unknown` (or `None`).
+    getter uncertainty : UncertaintyReason
 
-    def initialize(@kind, @candidates, @family)
+    def initialize(
+      @kind : ResolutionKind,
+      @candidates : Array(MatchedCall),
+      @family : Array(MethodMatch),
+      @coverage : Coverage = Coverage::Unknown,
+      @uncertainty : UncertaintyReason = UncertaintyReason::None,
+    )
     end
 
-    def self.unresolved : CallResolution
-      new(ResolutionKind::Unresolved, [] of CallCandidate, [] of MethodMatch)
+    def self.unresolved(
+      coverage : Coverage = Coverage::Unknown,
+      uncertainty : UncertaintyReason = UncertaintyReason::None,
+    ) : DispatchResult
+      new(ResolutionKind::Unresolved, [] of MatchedCall, [] of MethodMatch, coverage, uncertainty)
     end
 
     def matches : Array(MethodMatch)
       candidates.map(&.match)
     end
+
+    def complete? : Bool
+      @coverage.complete?
+    end
+
+    def partial? : Bool
+      @coverage.partial?
+    end
   end
 
+  alias CallResolution = DispatchResult
+
   # Overload resolution: structural argument binding, three-valued type
-  # compatibility, bounded specificity ranking.
+  # compatibility, bounded relevant-dimension specificity ranking, per-overload
+  # restriction narrowing, and coverage tracking.
   #
-  # Union-typed arguments are expanded (up to `MAX_COMBOS` combinations) and
-  # resolved per combination, like the compiler's runtime dispatch; the
-  # winners of every combination are the call's targets. Unknown argument
-  # types keep every structurally viable candidate that a definitely
-  # matching, at least as specific candidate does not shadow.
+  # Union-typed arguments are expanded ONLY at dispatch-relevant positions
+  # (positions where at least one bound candidate has a non-TypeParam type
+  # restriction, mirroring Crystal's `Cover#compute_fast_cover`), up to
+  # `MAX_COMBOS` combinations. Unknown argument types keep every structurally
+  # viable candidate that a definitely matching, at least as specific candidate
+  # does not shadow.
   class CallResolver
     MAX_COMBOS       = 16
     MAX_CANDIDATES   = 32
     EMPTY_INT_PARAMS = [] of Int32?
 
-    # Autocasting allowed in `matches` (off for exact-match passes and
-    # specificity).
+    # Autocasting allowed in `matches` (off for exact-match passes, nested
+    # component checks, and specificity).
     @cast = true
 
     # Reports whether a source def's body yields, so a def with no `&block`
@@ -123,25 +193,62 @@ module Opal::Types
     end
 
     # *groups*: candidates per receiver member type (`self` of each group).
-    def resolve(groups : Array({TyId, Array(MethodMatch)}), site : CallSite) : CallResolution
-      family = groups.flat_map(&.[1])
-      return CallResolution.unresolved if family.empty?
+    # Empty `matches` entries represent receiver union members lacking a method
+    # with this name (contributing to `Coverage::Partial` unless declarations
+    # are incomplete).
+    def resolve(
+      groups : Array({TyId, Array(MethodMatch)}),
+      site : OriginalCall,
+      *,
+      receiver_unknown : Bool = false,
+      uncovered_receivers : Int32 = 0,
+      declarations_incomplete : Bool = false,
+    ) : DispatchResult
+      family = [] of MethodMatch
+      groups.each { |(_, ms)| family.concat(ms) }
+      decl_incomplete = declarations_incomplete || groups_declarations_incomplete?(groups)
+      if family.empty?
+        if receiver_unknown
+          return DispatchResult.unresolved(Coverage::Unknown, UncertaintyReason::UnknownReceiver)
+        elsif decl_incomplete
+          return DispatchResult.unresolved(Coverage::Unknown, UncertaintyReason::IncompleteDeclarations)
+        else
+          return DispatchResult.unresolved(Coverage::Partial, UncertaintyReason::None)
+        end
+      end
+
       arg_types = site_arg_types(site)
       named_names = site_named_names(site)
-      winners = [] of CallCandidate
+      winners = [] of MatchedCall
       all_unique = true
+      any_uncovered = uncovered_receivers > 0
+      any_candidate_cap = false
+      uncertainty = UncertaintyReason::None
+
       groups.each do |(self_t, matches)|
-        bound = [] of CallCandidate
+        if matches.empty?
+          any_uncovered = true
+          next
+        end
+        any_candidate_cap = true if matches.size > MAX_CANDIDATES
+        bound = [] of MatchedCall
         limit = Math.min(matches.size, MAX_CANDIDATES)
         limit.times do |i|
           if c = bind(matches[i], self_t, site, arg_types, named_names)
             bound << c
           end
         end
-        group_winners, unique = rank(bound, site, arg_types)
+        if bound.empty?
+          any_uncovered = true
+          next
+        end
+        group_winners, unique, uncovered, group_uncertainty = rank(bound, site, arg_types)
         all_unique &&= unique
+        any_uncovered ||= uncovered
+        uncertainty = merge_uncertainty(uncertainty, group_uncertainty)
         winners.concat(group_winners)
       end
+
       kind = if winners.empty?
                ResolutionKind::NameOnly
              elsif winners.size == 1
@@ -151,12 +258,58 @@ module Opal::Types
              else
                ResolutionKind::Ambiguous
              end
-      CallResolution.new(kind, winners, family)
+
+      if receiver_unknown
+        uncertainty = UncertaintyReason::UnknownReceiver
+      elsif decl_incomplete
+        uncertainty = UncertaintyReason::IncompleteDeclarations if uncertainty.none?
+      elsif any_candidate_cap
+        uncertainty = UncertaintyReason::CandidateCap if uncertainty.none?
+      elsif !all_unique && !winners.empty? && uncertainty.none?
+        uncertainty = UncertaintyReason::AmbiguousOverloads
+      end
+
+      coverage = if receiver_unknown || decl_incomplete
+                   Coverage::Unknown
+                 elsif any_uncovered || winners.empty?
+                   Coverage::Partial
+                 elsif all_unique && uncertainty.none? && !any_candidate_cap
+                   Coverage::Complete
+                 else
+                   Coverage::Unknown
+                 end
+
+      DispatchResult.new(kind, winners, family, coverage, uncertainty)
+    end
+
+    private def groups_declarations_incomplete?(groups : Array({TyId, Array(MethodMatch)})) : Bool
+      return true if map.stats.any_capped?
+      return false if map.incomplete_types.empty?
+      groups.any? do |(self_t, matches)|
+        st = @table[self_t]
+        case st.kind
+        when .named?
+          id = st.def_id
+          id ? map.declarations_incomplete?(id, class_side: matches.any?(&.class_method)) : false
+        when .metaclass?
+          inner = @table[st.args[0]]
+          id = inner.kind.named? ? inner.def_id : nil
+          id ? map.declarations_incomplete?(id, class_side: true) : false
+        when .unknown?
+          map.declarations_incomplete?(Semantics::DefMap::PROGRAM)
+        else
+          false
+        end
+      end
+    end
+
+    private def merge_uncertainty(a : UncertaintyReason, b : UncertaintyReason) : UncertaintyReason
+      a.none? ? b : a
     end
 
     # -- structural binding ---------------------------------------------------------
 
-    private def site_arg_types(site : CallSite) : Array(TyId)
+    private def site_arg_types(site : OriginalCall) : Array(TyId)
       total = site.args.size + site.named.size
       return EMPTY_ARGS if total == 0
       arr = Array(TyId).new(total)
@@ -165,26 +318,28 @@ module Opal::Types
       arr
     end
 
-    private def site_named_names(site : CallSite) : Array(String)
+    private def site_named_names(site : OriginalCall) : Array(String)
       return EMPTY_NAMES if site.named.empty?
       site.named.map(&.[0])
     end
 
     # Binds arguments to parameters, or nil when the call cannot fit.
-    def bind(m : MethodMatch, self_t : TyId, site : CallSite,
-             arg_types : Array(TyId)? = nil, named_names : Array(String)? = nil) : CallCandidate?
+    def bind(m : MethodMatch, self_t : TyId, site : OriginalCall,
+             arg_types : Array(TyId)? = nil, named_names : Array(String)? = nil) : MatchedCall?
       c = bind_params(m, self_t, site) || return nil
-      c.arg_types = arg_types || site_arg_types(site)
+      at = arg_types || site_arg_types(site)
+      c.arg_types = at
+      c.matched_arg_types = at
       c.named_names = named_names || site_named_names(site)
       c
     end
 
-    private def bind_params(m : MethodMatch, self_t : TyId, site : CallSite) : CallCandidate?
+    private def bind_params(m : MethodMatch, self_t : TyId, site : OriginalCall) : MatchedCall?
       sig = m.site.item.signature
       unless sig
         arg_params = site.args.empty? ? EMPTY_INT_PARAMS : Array(Int32?).new(site.args.size, nil)
         named_params = site.named.empty? ? EMPTY_INT_PARAMS : Array(Int32?).new(site.named.size, nil)
-        return CallCandidate.new(m, self_t, arg_params, named_params, Compatibility::Unknown)
+        return MatchedCall.new(m, self_t, arg_params, named_params, Compatibility::Unknown)
       end
       params = sig.params
       structural = Compatibility::Compatible
@@ -263,56 +418,238 @@ module Opal::Types
         end
       end
 
+      omitted = [] of Int32
       params.each_with_index do |p, i|
-        next unless p.kind.positional? && p.default.nil?
+        next unless p.kind.positional?
         is_bound = if bs = bound_set
                      bs.includes?(i)
                    else
                      (bound_mask & (1_u64 << i)) != 0
                    end
         next if is_bound
-        # Could still come from `*xs` (positional) or `**opts` (by name).
-        named_only = splat_idx && i > splat_idx
-        if site.double_splat || (hidden_positional && !named_only)
-          structural = Compatibility::Unknown
+        if p.default.nil?
+          # Could still come from `*xs` (positional) or `**opts` (by name).
+          named_only = splat_idx && i > splat_idx
+          if site.double_splat || (hidden_positional && !named_only)
+            structural = Compatibility::Unknown
+          else
+            return nil
+          end
         else
-          return nil
+          omitted << i
         end
       end
-      CallCandidate.new(m, self_t, arg_params, named_params, structural)
+      cand = MatchedCall.new(m, self_t, arg_params, named_params, structural)
+      cand.omitted_params = omitted if structural.compatible? && !omitted.empty?
+      cand
     end
 
     # -- ranking --------------------------------------------------------------------
 
-    # Winners over all argument type combinations, and whether every
-    # combination had exactly one definite winner.
-    private def rank(cands : Array(CallCandidate), site : CallSite, arg_types : Array(TyId)) : {Array(CallCandidate), Bool}
-      return {cands, false} if cands.empty?
-      winners = [] of CallCandidate
+    # Winners over all dispatch-relevant argument type combinations, whether
+    # every combination had exactly one definite winner, whether any concrete
+    # combination was uncovered (`kept.empty?`), and the primary uncertainty
+    # reason when coverage is unknown.
+    private def rank(
+      cands : Array(MatchedCall),
+      site : OriginalCall,
+      arg_types : Array(TyId),
+    ) : {Array(MatchedCall), Bool, Bool, UncertaintyReason}
+      return {cands, false, true, UncertaintyReason::None} if cands.empty?
+      winners = [] of MatchedCall
+      cast_winners = Set(MatchedCall).new
       unique = true
-      each_combo(arg_types) do |types|
+      uncovered = false
+      uncertainty = UncertaintyReason::None
+
+      if cands.any?(&.structural.unknown?)
+        uncertainty = UncertaintyReason::HiddenArity
+      end
+
+      relevant = relevant_arg_positions(cands, site, arg_types.size)
+      truncated = each_relevant_combo(arg_types, relevant) do |types|
         # A candidate the arguments fit without autocasting wins over those
         # that need a cast (`f(x : Int64)` vs `f(x)` with `1` picks `f(x)`);
         # several cast-only fits stay ambiguous, like the compiler's error.
+        used_cast = false
         comps = viable(cands, site, types, cast: false)
-        comps = viable(cands, site, types, cast: true) unless comps.any?(&.[1].compatible?)
+        unless comps.any?(&.[1].compatible?)
+          cast_comps = viable(cands, site, types, cast: true)
+          if !cast_comps.empty? && (comps.empty? || cast_comps.any?(&.[1].compatible?))
+            comps = cast_comps
+            used_cast = true
+          end
+        end
         kept = comps.reject do |(c, _)|
           comps.any? do |(d, dk)|
             d != c && ((dk.compatible? && shadows?(d, c, cands, site)) || overrides?(d, c, cands, site))
           end
         end
-        kept.each do |(c, k)|
-          c.compat = c.compat.best(k)
-          winners << c unless winners.includes?(c)
+        if kept.empty?
+          uncovered = true
+          unique = false
+        else
+          kept.each do |(c, k)|
+            c.compat = c.compat.best(k)
+            cast_winners << c if used_cast
+            winners << c unless winners.includes?(c)
+          end
+          unless kept.size == 1 && kept[0][1].compatible?
+            unique = false
+            if uncertainty.none?
+              if types.any? { |t| @table.unknown?(t) }
+                uncertainty = UncertaintyReason::UnknownArgument
+              else
+                uncertainty = UncertaintyReason::AmbiguousOverloads
+              end
+            end
+          end
         end
-        unique = false unless kept.size == 1 && kept[0][1].compatible?
       end
+
+      if truncated
+        unique = false
+        uncertainty = UncertaintyReason::ComboTruncation
+      end
+
       # Declaration order, not combination order.
       winners.sort_by! { |c| cands.index!(c) } if winners.size > 1
-      {winners, unique}
+      # Populate per-candidate narrowed/cast argument types (Crystal `restrict`).
+      winners.each do |c|
+        populate_matched_args(c, site, arg_types, allow_cast: cast_winners.includes?(c))
+      end
+      {winners, unique, uncovered, uncertainty}
     end
 
-    private def viable(cands : Array(CallCandidate), site : CallSite, types : Array(TyId), cast : Bool) : Array({CallCandidate, Compatibility})
+    # Dispatch-relevant argument positions: indices where at least one bound
+    # candidate has a non-TypeParam restriction (mirroring Crystal's
+    # `Cover#compute_fast_cover`). Unrestricted and bare `forall T` positions
+    # never split combinations.
+    private def relevant_arg_positions(cands : Array(MatchedCall), site : OriginalCall, total : Int32) : Array(Bool)
+      rel = Array(Bool).new(total, false)
+      return rel if total == 0
+      cands.each do |c|
+        sig = c.signature || next
+        c.arg_params.each_with_index do |pi, i|
+          next unless pi && !rel[i]
+          if rt = restriction(c, pi)
+            rel[i] = true unless @table[rt].kind.type_param?
+          end
+        end
+        c.named_params.each_with_index do |pi, j|
+          idx = site.args.size + j
+          next unless pi && !rel[idx]
+          next if sig.params[pi].kind.double_splat?
+          if rt = restriction(c, pi)
+            rel[idx] = true unless @table[rt].kind.type_param?
+          end
+        end
+      end
+      rel
+    end
+
+    # Computes per-argument restricted/cast types routed to *c* according to
+    # Crystal's `restrict(original_arg, param_restriction)` rules:
+    # - Unrestricted params and bare `forall T` keep the full original union.
+    # - Restricted params filter union members to those satisfying the
+    #   restriction (`pick(SubA | String)` -> `SubA`, `unbox(Box(String) | Int32)` -> `Box(String)`).
+    # - Autocast matches bind to the matched cast target (`u_cast(1)` -> `Int64`)
+    #   and record the index in `c.cast_args`.
+    private def populate_matched_args(c : MatchedCall, site : OriginalCall, arg_types : Array(TyId), *, allow_cast : Bool) : Nil
+      return if arg_types.empty?
+      sig = c.signature || return
+      matched : Array(TyId)? = nil
+      splat_tuples = nil.as(Hash(Int32, Array(Int32))?)
+
+      c.arg_params.each_with_index do |pi, i|
+        next unless pi
+        p = sig.params[pi]
+        if p.kind.splat? && p.restriction.try(&.lstrip.starts_with?('*'))
+          rt = restriction(c, pi) || next
+          rty = @table[rt]
+          if rty.kind.tuple?
+            splat_tuples ||= begin
+              h = {} of Int32 => Array(Int32)
+              c.arg_params.each_with_index { |pidx, idx| (h[pidx] ||= [] of Int32) << idx if pidx }
+              h
+            end
+            pos = splat_tuples[pi].index(i)
+            if pos && (elem_rt = rty.args[pos]?)
+              restricted, was_cast = restrict_arg(arg_types[i], elem_rt, site.args[i].literal, allow_cast: allow_cast)
+              if restricted != arg_types[i]
+                matched ||= arg_types.dup
+                matched[i] = restricted
+              end
+              c.cast_args << i if was_cast
+            end
+          end
+          next
+        end
+        rt = restriction(c, pi) || next
+        restricted, was_cast = restrict_arg(arg_types[i], rt, site.args[i].literal, allow_cast: allow_cast)
+        if restricted != arg_types[i]
+          matched ||= arg_types.dup
+          matched[i] = restricted
+        end
+        c.cast_args << i if was_cast
+      end
+
+      c.named_params.each_with_index do |pi, j|
+        next unless pi
+        next if sig.params[pi].kind.double_splat?
+        rt = restriction(c, pi) || next
+        idx = site.args.size + j
+        restricted, was_cast = restrict_arg(arg_types[idx], rt, site.named[j][1].literal, allow_cast: allow_cast)
+        if restricted != arg_types[idx]
+          matched ||= arg_types.dup
+          matched[idx] = restricted
+        end
+        c.cast_args << idx if was_cast
+      end
+
+      c.matched_arg_types = matched || arg_types
+    end
+
+    # Restricts *actual* against *rt* (Crystal's `Type#restrict`), returning
+    # `{restricted_type, used_autocast}`.
+    private def restrict_arg(actual : TyId, rt : TyId, literal : Syntax::Kind?, *, allow_cast : Bool) : {TyId, Bool}
+      return {actual, false} if @table.unknown?(actual) || @table.unknown?(rt)
+      rty = @table[rt]
+      return {actual, false} if rty.kind.type_param?
+
+      kept = [] of TyId
+      @table.each_member(actual) do |m|
+        k = without_cast { matches(m, rt, nil) }
+        next if k.incompatible?
+        # Coerce Proc return type to Nil when matched against `-> ` / `Proc(..., Nil)`
+        # (matching Crystal's `ProcInstanceType#restrict`).
+        mt = @table[m]
+        if mt.kind.proc? && rty.kind.proc? && mt.args.size == rty.args.size &&
+           (rty.args.last == @table.void || @table.nil_type?(rty.args.last)) &&
+           !@table.nil_type?(mt.args.last)
+          kept << @table.proc(mt.args[0...-1], @table.named!("Nil"))
+        else
+          kept << m
+        end
+      end
+      return {@table.union(kept), false} unless kept.empty?
+
+      if allow_cast && !@table[actual].kind.union?
+        a = @table[actual]
+        cast_targets = [] of TyId
+        @table.each_member(rt) do |rm|
+          r = @table[rm]
+          next unless r.kind.named? && a.kind.named?
+          if autocast?(a, r, literal) || (literal.try(&.symbol_node?) && map[r.def_id.not_nil!].kind.enum?)
+            cast_targets << rm
+          end
+        end
+        return {@table.union(cast_targets), true} unless cast_targets.empty?
+      end
+      {actual, false}
+    end
+
+    private def viable(cands : Array(MatchedCall), site : OriginalCall, types : Array(TyId), cast : Bool) : Array({MatchedCall, Compatibility})
       without_cast(!cast) do
         cands.compact_map do |c|
           k = compat(c, site, types)
@@ -346,7 +683,7 @@ module Opal::Types
 
     # Does definite candidate *d* hide *c*: at least as specific, and
     # strictly more specific or earlier (nearer ancestor: an override)?
-    private def shadows?(d : CallCandidate, c : CallCandidate, order : Array(CallCandidate), site : CallSite) : Bool
+    private def shadows?(d : MatchedCall, c : MatchedCall, order : Array(MatchedCall), site : OriginalCall) : Bool
       return false unless at_least_as_specific?(d, c, site)
       !at_least_as_specific?(c, d, site) || order.index!(d) < order.index!(c)
     end
@@ -354,21 +691,21 @@ module Opal::Types
     # *d* redefines *c* in a nearer ancestor with the same restrictions
     # (an override or an abstract def's implementation): whatever the
     # argument types, *c* is never called.
-    private def overrides?(d : CallCandidate, c : CallCandidate, order : Array(CallCandidate), site : CallSite) : Bool
+    private def overrides?(d : MatchedCall, c : MatchedCall, order : Array(MatchedCall), site : OriginalCall) : Bool
       return false unless d.match.owner != c.match.owner && order.index!(d) < order.index!(c)
       at_least_as_specific?(d, c, site) && at_least_as_specific?(c, d, site)
     end
 
     # Every argument's restriction in *a* is within *b*'s (no restriction is
     # the widest).
-    private def at_least_as_specific?(a : CallCandidate, b : CallCandidate, site : CallSite) : Bool
+    private def at_least_as_specific?(a : MatchedCall, b : MatchedCall, site : OriginalCall) : Bool
       params_at_least_as_specific?(a, a.arg_params, b, b.arg_params) &&
         params_at_least_as_specific?(a, a.named_params, b, b.named_params)
     end
 
     private def params_at_least_as_specific?(
-      a : CallCandidate, pa_list : Array(Int32?),
-      b : CallCandidate, pb_list : Array(Int32?),
+      a : MatchedCall, pa_list : Array(Int32?),
+      b : MatchedCall, pb_list : Array(Int32?),
     ) : Bool
       n = Math.min(pa_list.size, pb_list.size)
       n.times do |i|
@@ -391,10 +728,12 @@ module Opal::Types
       true
     end
 
-    # Yields argument type combinations: union members expanded when bounded.
-    private def each_combo(all : Array(TyId), & : Array(TyId) ->) : Nil
+    # Yields argument type combinations expanded ONLY over *relevant* union
+    # positions (bounded by `MAX_COMBOS`). Returns `true` if truncated.
+    private def each_relevant_combo(all : Array(TyId), relevant : Array(Bool), & : Array(TyId) ->) : Bool
       count = 1
-      all.each do |t|
+      all.each_with_index do |t, i|
+        next unless relevant[i]
         n = @table.member_count(t)
         if n > 1
           count *= n
@@ -402,24 +741,29 @@ module Opal::Types
             @combo_truncations += 1
             @on_combo_truncation.try(&.call)
             yield all
-            return
+            return true
           end
         end
       end
       if count == 1
         yield all
-        return
+        return false
       end
       result = [[] of TyId]
-      all.each do |t|
-        opts = @table.members(t)
-        result = result.flat_map { |prefix| opts.map { |o| prefix + [o] } }
+      all.each_with_index do |t, i|
+        if relevant[i] && @table.member_count(t) > 1
+          opts = @table.members(t)
+          result = result.flat_map { |prefix| opts.map { |o| prefix + [o] } }
+        else
+          result.each { |prefix| prefix << t }
+        end
       end
       result.each { |combo| yield combo }
+      false
     end
 
     # Compatibility of *c* with one type combination.
-    def compat(c : CallCandidate, site : CallSite, types : Array(TyId)) : Compatibility
+    def compat(c : MatchedCall, site : OriginalCall, types : Array(TyId)) : Compatibility
       result = c.structural
       splat_checked = false
       c.arg_params.each_with_index do |pi, i|
@@ -488,7 +832,7 @@ module Opal::Types
     # bindings applied; nil when unrestricted. A class method called on a
     # bare generic (`Set.new([1])`) leaves the receiver's own params free:
     # the arguments bind them, so `Indexable(T)` fits any Indexable.
-    def restriction(c : CallCandidate, pi : Int32) : TyId?
+    def restriction(c : MatchedCall, pi : Int32) : TyId?
       c.restrictions.fetch(pi) do
         c.restrictions[pi] = begin
           sig = c.signature.not_nil!
@@ -506,7 +850,7 @@ module Opal::Types
     # Bindings without the receiver's own type params, for a class method
     # (or constructor) of the receiver's type called on it bare; nil for
     # other calls.
-    private def free_owner_params(c : CallCandidate, sig : Items::Signature) : Hash(TyId, TyId)?
+    private def free_owner_params(c : MatchedCall, sig : Items::Signature) : Hash(TyId, TyId)?
       return nil unless sig.receiver || c.match.class_method || c.item.name == "initialize"
       st = @table[c.self_type]
       return nil unless st.kind.named? && st.args.empty? && st.def_id == c.match.owner
@@ -527,21 +871,27 @@ module Opal::Types
       a = @table[actual]
       r = @table[restriction]
       return Compatibility::Compatible if a.kind.no_return? || r.kind.type_param?
-      if r.kind.union?
-        return r.args.reduce(Compatibility::Incompatible) { |acc, m| acc.best(matches(actual, m, literal)) }
-      end
+      # Check union *actual* BEFORE union *restriction* so union-vs-union
+      # (`Int32 | Float64` against `Int | Float`) tests each actual member
+      # against the entire restriction union (Crystal never autocasts union
+      # expressions member-by-member).
       if a.kind.union?
         all_compat = true
         all_incompat = true
-        a.args.each do |m|
-          k = matches(m, restriction, literal)
-          all_compat = false unless k.compatible?
-          all_incompat = false unless k.incompatible?
-          return Compatibility::Unknown if !all_compat && !all_incompat
+        without_cast do
+          a.args.each do |m|
+            k = matches(m, restriction, nil)
+            all_compat = false unless k.compatible?
+            all_incompat = false unless k.incompatible?
+            return Compatibility::Unknown if !all_compat && !all_incompat
+          end
         end
         return Compatibility::Compatible if all_compat
         return Compatibility::Incompatible if all_incompat
         return Compatibility::Unknown
+      end
+      if r.kind.union?
+        return r.args.reduce(Compatibility::Incompatible) { |acc, m| acc.best(matches(actual, m, literal)) }
       end
       # Autocasting (skipped in exact passes): numbers, and `:sym` literals
       # to enums.
@@ -557,20 +907,47 @@ module Opal::Types
         nominal(aid, a.kind.named? ? a.args : EMPTY_ARGS, rid, r.args)
       when .metaclass?
         return Compatibility::Incompatible unless a.kind.metaclass?
-        matches(a.args[0], r.args[0], nil)
+        without_cast { matches(a.args[0], r.args[0], nil) }
       when .tuple?
         return Compatibility::Incompatible unless a.kind.tuple?
         return Compatibility::Incompatible unless a.args.size == r.args.size
         acc = Compatibility::Compatible
-        a.args.size.times do |i|
-          acc = acc.worst(matches(a.args[i], r.args[i], nil))
-          return acc if acc.incompatible?
+        without_cast do
+          a.args.size.times do |i|
+            acc = acc.worst(matches(a.args[i], r.args[i], nil))
+            return acc if acc.incompatible?
+          end
         end
         acc
       when .named_tuple?
-        a.kind.named_tuple? ? Compatibility::Unknown : Compatibility::Incompatible
+        return Compatibility::Incompatible unless a.kind.named_tuple?
+        return Compatibility::Incompatible unless a.names.size == r.names.size
+        acc = Compatibility::Compatible
+        without_cast do
+          r.names.each_with_index do |rname, i|
+            j = a.names.index(rname)
+            return Compatibility::Incompatible unless j
+            acc = acc.worst(matches(a.args[j], r.args[i], nil))
+            return acc if acc.incompatible?
+          end
+        end
+        acc
       when .proc?
-        a.kind.proc? ? Compatibility::Compatible : Compatibility::Incompatible
+        return Compatibility::Incompatible unless a.kind.proc?
+        return Compatibility::Incompatible unless a.args.size == r.args.size
+        acc = Compatibility::Compatible
+        without_cast do
+          (0...(a.args.size - 1)).each do |i|
+            acc = acc.worst(matches(a.args[i], r.args[i], nil))
+            return acc if acc.incompatible?
+          end
+          a_ret = a.args.last
+          r_ret = r.args.last
+          unless @table[a_ret].kind.no_return? || r_ret == @table.void || @table.nil_type?(r_ret)
+            acc = acc.worst(matches(a_ret, r_ret, nil))
+          end
+        end
+        acc
       when .number?
         a.kind.number? && a.number == r.number ? Compatibility::Compatible : Compatibility::Incompatible
       else
@@ -583,15 +960,29 @@ module Opal::Types
         return Compatibility::Compatible if rargs.empty? || aargs.empty?
         return Compatibility::Unknown unless aargs.size == rargs.size
         acc = Compatibility::Compatible
-        aargs.size.times do |i|
-          acc = acc.worst(matches(aargs[i], rargs[i], nil))
-          return acc if acc.incompatible?
+        without_cast do
+          aargs.size.times do |i|
+            acc = acc.worst(matches(aargs[i], rargs[i], nil))
+            return acc if acc.incompatible?
+          end
         end
         return acc
       end
       return Compatibility::Incompatible unless map.ancestors(aid).includes?(rid)
-      # Mapping generic args through ancestors is not modelled.
-      rargs.all? { |x| @table[x].kind.type_param? } ? Compatibility::Compatible : Compatibility::Unknown
+      return Compatibility::Compatible if rargs.empty? || rargs.all? { |x| @table[x].kind.type_param? }
+      return Compatibility::Unknown if aargs.empty? && !map[aid].type_params.empty?
+      r_params = map[rid].type_params
+      return Compatibility::Unknown unless r_params.size == rargs.size
+      gb = @table.generic_bindings_for(aid, aargs, rid)
+      acc = Compatibility::Compatible
+      without_cast do
+        r_params.each_with_index do |tp_name, i|
+          mapped = gb[@table.type_param(tp_name, rid)]? || @table.unknown
+          acc = acc.worst(matches(mapped, rargs[i], nil))
+          return acc if acc.incompatible?
+        end
+      end
+      acc
     end
 
     # Nominal type of a structural type (`{Int32}` is a `Tuple`).

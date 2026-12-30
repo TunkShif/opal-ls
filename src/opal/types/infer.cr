@@ -73,7 +73,7 @@ module Opal::Types
       res = @resolutions[call.id]? || return nil
       inits = res.candidates.select(&.item.name.== "initialize")
       return nil if inits.empty?
-      CallResolution.new(res.kind, inits, res.family.select(&.site.item.name.== "initialize"))
+      CallResolution.new(res.kind, inits, res.family.select(&.site.item.name.== "initialize"), res.coverage, res.uncertainty)
     end
 
     # The type a call gets from this def's body when it is narrower than
@@ -2818,11 +2818,19 @@ module Opal::Types
       # summaries whose arguments depend on it (`reduce(memo) { |acc, x| }`).
       block_ret = call.block.try { |b| block_value(b) }
       res = resolve_call(call)
-      # A union receiver dispatches to every member at runtime, so each
-      # block arg is the join over the targets, unpacked per target so
-      # `|k, v|` over `{K, A} | {K, B}` still splits.
-      if res.kind.multiple_runtime_targets?
-        rows = res.candidates.map { |c| unpack(block_types_for([c], block_ret), arity) }
+      # Multiple viable targets (union dispatch, ambiguous overloads, or
+      # truncated union combinations): conservatively join every defensible
+      # candidate's block param row rather than silently taking the first
+      # candidate. When some candidates are definite (`Compatible`) and others
+      # are only `Unknown` (without combo truncation), join the definite ones.
+      if res.candidates.size > 1
+        cands = if !res.uncertainty.combo_truncation?
+                  definite = res.candidates.select(&.compat.compatible?)
+                  definite.empty? ? res.candidates : definite
+                else
+                  res.candidates
+                end
+        rows = cands.map { |c| unpack(block_types_for([c], block_ret), arity) }
         return join_block_rows(rows)
       end
       # An abstract def without a block restriction gives the block args
@@ -2864,7 +2872,7 @@ module Opal::Types
         site_owner = owner_of(d, site)
         sub = @table.named(d, @table.owner_type_params(d))
         cand = resolver.bind(MethodMatch.new(site, site_owner, generic_bindings_for(d, EMPTY_ARGS, site_owner)), sub,
-          CallSite.new(c.arg_types[0, c.arg_params.size].map { |t| CallArg.new(t) }, [] of {String, CallArg}, false, !block_ret.nil?)) || next
+          CallSite.new(c.matched_arg_types[0, c.arg_params.size].map { |t| CallArg.new(t) }, [] of {String, CallArg}, false, !block_ret.nil?)) || next
         rows << unpack(block_types_for([cand], block_ret), arity)
         return nil if rows.size > MAX_VIRTUAL
       end
@@ -3026,7 +3034,7 @@ module Opal::Types
       res = @resolutions[call.id]? || return nil
       inits = res.candidates.select(&.item.name.== "initialize")
       return nil if inits.empty?
-      CallResolution.new(res.kind, inits, res.family.select(&.site.item.name.== "initialize"))
+      CallResolution.new(res.kind, inits, res.family.select(&.site.item.name.== "initialize"), res.coverage, res.uncertainty)
     end
 
     private def instance_from_initialize(call : HIR::Expr, inst : TyId) : TyId
@@ -3046,7 +3054,7 @@ module Opal::Types
         sig = c.match.site.item.signature || next
         tscope = @table.param_scope(c.match.owner, sig.free_vars, c.match.site.item.object_id)
         (c.arg_params + c.named_params).each_with_index do |pi, i|
-          next unless pi && (r = sig.params[pi].restriction) && (a = c.arg_types[i]?)
+          next unless pi && (r = sig.params[pi].restriction) && (a = c.effective_arg_type(i))
           next if @table.unknown?(a) || !sig.params[pi].kind.positional?
           pattern = TypeExprParser.parse(r, @table, c.match.owner, tscope, file: c.match.site.file)
           pattern = Subst.apply(@table, pattern, c.match.bindings) if c.match.owner != def_id
@@ -3122,7 +3130,7 @@ module Opal::Types
       arg_params = Array(Int32?).new(n) { |i| i.as(Int32?) }
       c = CallCandidate.new(m, self_t, arg_params, Array(Int32?).new, Compatibility::Compatible)
       c.compat = Compatibility::Compatible
-      @resolutions[e.id] = CallResolution.new(ResolutionKind::Unique, [c], [m])
+      @resolutions[e.id] = CallResolution.new(ResolutionKind::Unique, [c], [m], Coverage::Complete, UncertaintyReason::None)
     end
 
     # A type written inside a lib (`Point*`, `Size`, `Int32 -> Int32`).
@@ -3494,9 +3502,10 @@ module Opal::Types
     getter resolutions = {} of HIR::ExprId => CallResolution
 
     # Union of the viable candidates' declared returns; unknown when any of
-    # them has none.
+    # them has none or when coverage is proven Partial (an uncovered runtime
+    # union member has no valid overload, so no proven return type exists).
     private def return_type_of(res : CallResolution, block_ret : TyId?) : TyId
-      return @table.unknown if res.candidates.empty?
+      return @table.unknown if res.candidates.empty? || res.coverage.partial?
       results = res.candidates.map do |c|
         declared_return(c, block_ret) || return @table.unknown
       end
@@ -3650,15 +3659,35 @@ module Opal::Types
         s.note_call_name(name)
         s.note_call_name("initialize") if name == "new"
       end
+      site = call_site(call)
+      if call.global?
+        top = top_level_sites(name)
+        groups = top.empty? ? [] of {TyId, Array(MethodMatch)} : [{@table.unknown, top}]
+        decl_inc = map.declarations_incomplete?(Semantics::DefMap::PROGRAM)
+        return resolver.resolve(groups, site, declarations_incomplete: decl_inc)
+      end
       recv_t = call.receiver.try { |r| operand(r) } || implicit_receiver(call)
       receiver = recv_t || implicit_self(call)
-      groups = method_groups(receiver, name, allow_private_macro: call.receiver.nil?)
+      receiver_unknown = @table.unknown?(receiver) && !(recv_t.nil? && @ctx.ns == Semantics::DefMap::PROGRAM)
+      groups, uncovered_receivers, decl_inc = receiver_dispatch_info(receiver, name, allow_private_macro: call.receiver.nil?)
       if groups.empty? && recv_t.nil?
         top = top_level_sites(name)
-        groups = [{@table.unknown, top}] unless top.empty?
+        unless top.empty?
+          groups = [{@table.unknown, top}]
+          uncovered_receivers = 0
+          receiver_unknown = false
+          decl_inc ||= map.declarations_incomplete?(Semantics::DefMap::PROGRAM)
+        else
+          decl_inc ||= map.declarations_incomplete?(Semantics::DefMap::PROGRAM)
+        end
       end
-      site = call_site(call)
-      res = resolver.resolve(groups, site)
+      res = resolver.resolve(
+        groups,
+        site,
+        receiver_unknown: receiver_unknown,
+        uncovered_receivers: uncovered_receivers,
+        declarations_incomplete: decl_inc,
+      )
       recv_t ? forwarded(res, recv_t, name, site) : res
     end
 
@@ -3673,7 +3702,14 @@ module Opal::Types
       FORWARD_DEPTH.times do
         return res unless res.candidates.empty?
         recv = forward_target(recv) || return res
-        fwd = resolver.resolve(method_groups(recv, name), site)
+        groups, uncovered, decl_inc = receiver_dispatch_info(recv, name, allow_private_macro: false)
+        fwd = resolver.resolve(
+          groups,
+          site,
+          receiver_unknown: @table.unknown?(recv),
+          uncovered_receivers: uncovered,
+          declarations_incomplete: decl_inc,
+        )
         res = fwd unless fwd.candidates.empty? && fwd.family.empty?
       end
       res
@@ -3820,148 +3856,205 @@ module Opal::Types
       a.file == b.file ? a.item.range.start > b.item.range.start : a.file.value > b.file.value
     end
 
+    # Methods named *name* per receiver member type, together with the count
+    # of receiver union members that had zero candidate methods and whether any
+    # receiver member (or its ancestors/extends) had incomplete declaration
+    # expansion in `DefMap`.
+    private def receiver_dispatch_info(
+      receiver_type : TyId,
+      name : String,
+      allow_private_macro : Bool = true,
+    ) : {Array({TyId, Array(MethodMatch)}), Int32, Bool}
+      if s = @summaries
+        s.note_call_name(name)
+        s.note_call_name("initialize") if name == "new"
+      end
+      groups = [] of {TyId, Array(MethodMatch)}
+      uncovered = 0
+      decl_incomplete = map.stats.any_capped?
+      @table.each_member(receiver_type) do |member|
+        t = @table[member]
+        next if t.kind.unknown? || t.kind.pending? || t.kind.no_return?
+        decl_incomplete ||= member_declarations_incomplete?(t)
+        before = groups.size
+        too_many = append_member_groups(groups, member, t, name, allow_private_macro)
+        uncovered += 1 if groups.size == before && !too_many && !t.kind.type_param?
+      end
+      {without_redefined(groups), uncovered, decl_incomplete}
+    end
+
+    private def member_declarations_incomplete?(t : Ty) : Bool
+      return true if map.stats.any_capped?
+      return false if map.incomplete_types.empty?
+      case t.kind
+      when .named?
+        id = t.def_id
+        id ? map.declarations_incomplete?(id) : false
+      when .metaclass?
+        inner = @table[t.args[0]]
+        id = inner.kind.named? ? inner.def_id : nil
+        id ? map.declarations_incomplete?(id, class_side: true) : false
+      else
+        id = Types.structural_def(map, t)
+        id ? map.declarations_incomplete?(id) : false
+      end
+    end
+
     private def method_groups_all(receiver_type : TyId, name : String, allow_private_macro : Bool = true) : Array({TyId, Array(MethodMatch)})
       groups = [] of {TyId, Array(MethodMatch)}
       @table.each_member(receiver_type) do |member|
-        t = @table[member]
-        ms = [] of MethodMatch
-        case t.kind
-        when .named?
-          def_id = t.def_id.not_nil!
-          map.lookup_member(def_id, name).each do |site|
+        append_member_groups(groups, member, @table[member], name, allow_private_macro)
+      end
+      groups
+    end
+
+    # Appends method match group(s) for one concrete receiver member *member*
+    # (`t = @table[member]`). Returns `true` only when an abstract receiver hit
+    # `MAX_VIRTUAL` so callers know coverage is capped rather than uncovered.
+    private def append_member_groups(
+      groups : Array({TyId, Array(MethodMatch)}),
+      member : TyId,
+      t : Ty,
+      name : String,
+      allow_private_macro : Bool,
+    ) : Bool
+      ms = [] of MethodMatch
+      case t.kind
+      when .named?
+        def_id = t.def_id.not_nil!
+        map.lookup_member(def_id, name).each do |site|
+          next unless site.item.kind.def? || site.item.kind.macro?
+          next unless member_macro_visible?(site, allow_private_macro)
+          owner = owner_of(def_id, site)
+          ms << MethodMatch.new(site, owner, generic_bindings_for(def_id, t.args, owner))
+        end
+        # A call on an abstract class with no matching member dispatches
+        # to every concrete descendant that defines it (the compiler
+        # rejects a program where one lacks it; those are skipped).
+        if ms.empty? && map.abstract?(def_id)
+          impls = [] of {TyId, Array(MethodMatch)}
+          too_many = false
+          map.descendants(def_id).each do |d|
+            next if map.abstract?(d)
+            sites = map.lookup_member(d, name).select do |s|
+              (s.item.kind.def? || s.item.kind.macro?) && member_macro_visible?(s, allow_private_macro) && !s.item.signature.try(&.is_abstract)
+            end
+            next if sites.empty?
+            sub = @table.named(d, @table.owner_type_params(d))
+            impls << {sub, sites.map { |s| owner = owner_of(d, s); MethodMatch.new(s, owner, generic_bindings_for(d, [] of TyId, owner)) }}
+            if impls.size > MAX_VIRTUAL
+              too_many = true
+              break
+            end
+          end
+          impls.each { |g| groups << g } unless too_many
+          return too_many
+        end
+      when .tuple?, .named_tuple?, .proc?
+        # Structural types resolve through their nominal type
+        # (`{Int32}` → `Tuple`). Splat type params cannot be bound
+        # positionally, so own params stay unknown — except `Proc`'s
+        # `R` (the proc's return type) and `Tuple`'s `T` (the element
+        # union used by `Union(*T)` and `Indexable(Union(*T))`).
+        def_id = Types.structural_def(map, t) || return false
+        elem_u = t.kind.tuple? && !t.args.empty? ? union_or_unknown(t.args) : nil
+        proc_r = t.kind.proc? && !t.args.empty? ? t.args.last : nil
+        map.lookup_member(def_id, name).each do |site|
+          next unless site.item.kind.def? || site.item.kind.macro?
+          next unless member_macro_visible?(site, allow_private_macro)
+          owner = owner_of(def_id, site)
+          bindings = generic_bindings_for(def_id, EMPTY_ARGS, owner)
+          if proc_r && owner == def_id
+            bindings = bindings.dup
+            bindings[@table.type_param("R", def_id)] = proc_r
+          elsif elem_u
+            bindings = bindings.dup
+            bindings[@table.type_param("T", def_id)] = elem_u if owner == def_id
+            map.ancestors(owner).each do |anc|
+              map[anc].type_params.each do |p|
+                bindings[@table.type_param(p, anc)] = elem_u if p == "T"
+              end
+            end
+          end
+          ms << MethodMatch.new(site, owner, bindings)
+        end
+      when .type_param?
+        if obj = map.lookup_path("::Object")
+          map.lookup_member(obj, name).each do |site|
             next unless site.item.kind.def? || site.item.kind.macro?
             next unless member_macro_visible?(site, allow_private_macro)
-            owner = owner_of(def_id, site)
-            ms << MethodMatch.new(site, owner, generic_bindings_for(def_id, t.args, owner))
+            ms << MethodMatch.new(site, owner_of(obj, site), Subst::EMPTY)
           end
-          # A call on an abstract class with no matching member dispatches
-          # to every concrete descendant that defines it (the compiler
-          # rejects a program where one lacks it; those are skipped).
-          if ms.empty? && map.abstract?(def_id)
-            impls = [] of {TyId, Array(MethodMatch)}
-            too_many = false
-            map.descendants(def_id).each do |d|
-              next if map.abstract?(d)
-              sites = map.lookup_member(d, name).select do |s|
-                (s.item.kind.def? || s.item.kind.macro?) && member_macro_visible?(s, allow_private_macro) && !s.item.signature.try(&.is_abstract)
-              end
-              next if sites.empty?
-              info = map[d]
-              sub = @table.named(d, @table.owner_type_params(d))
-              impls << {sub, sites.map { |s| owner = owner_of(d, s); MethodMatch.new(s, owner, generic_bindings_for(d, [] of TyId, owner)) }}
-              if impls.size > MAX_VIRTUAL
-                too_many = true
-                break
-              end
+        end
+      when .metaclass?
+        inst = @table[t.args[0]]
+        if inst.kind.named?
+          def_id = inst.def_id.not_nil!
+          if name == "new"
+            # Hand-written and generated (`initialize`) constructors.
+            Constructors.of(map, def_id).each do |ctor|
+              ms << MethodMatch.new(ctor.site || next, ctor.owner, generic_bindings_for(def_id, inst.args, ctor.owner),
+                class_method: !ctor.generated?)
             end
-            impls.each { |g| groups << g } unless too_many
-          end
-        when .tuple?, .named_tuple?, .proc?
-          # Structural types resolve through their nominal type
-          # (`{Int32}` → `Tuple`). Splat type params cannot be bound
-          # positionally, so own params stay unknown — except `Proc`'s
-          # `R` (the proc's return type) and `Tuple`'s `T` (the element
-          # union used by `Union(*T)` and `Indexable(Union(*T))`).
-          def_id = Types.structural_def(map, t) || next
-          elem_u = t.kind.tuple? && !t.args.empty? ? union_or_unknown(t.args) : nil
-          proc_r = t.kind.proc? && !t.args.empty? ? t.args.last : nil
-          map.lookup_member(def_id, name).each do |site|
-            next unless site.item.kind.def? || site.item.kind.macro?
-            next unless member_macro_visible?(site, allow_private_macro)
-            owner = owner_of(def_id, site)
-            bindings = generic_bindings_for(def_id, EMPTY_ARGS, owner)
-            if proc_r && owner == def_id
-              bindings = bindings.dup
-              bindings[@table.type_param("R", def_id)] = proc_r
-            elsif elem_u
-              bindings = bindings.dup
-              bindings[@table.type_param("T", def_id)] = elem_u if owner == def_id
-              map.ancestors(owner).each do |anc|
-                map[anc].type_params.each do |p|
-                  bindings[@table.type_param(p, anc)] = elem_u if p == "T"
-                end
-              end
-            end
-            ms << MethodMatch.new(site, owner, bindings)
-          end
-        when .type_param?
-          if obj = map.lookup_path("::Object")
-            map.lookup_member(obj, name).each do |site|
-              next unless site.item.kind.def? || site.item.kind.macro?
-              next unless member_macro_visible?(site, allow_private_macro)
-              ms << MethodMatch.new(site, owner_of(obj, site), Subst::EMPTY)
-            end
-          end
-        when .metaclass?
-          inst = @table[t.args[0]]
-          if inst.kind.named?
-            def_id = inst.def_id.not_nil!
-            if name == "new"
-              # Hand-written and generated (`initialize`) constructors.
-              Constructors.of(map, def_id).each do |ctor|
-                ms << MethodMatch.new(ctor.site || next, ctor.owner, generic_bindings_for(def_id, inst.args, ctor.owner),
-                  class_method: !ctor.generated?)
-              end
-              map.superclass_chain(def_id).each do |tid|
-                map.extends(tid).reverse_each do |ext|
-                  map.ancestors(ext).each do |anc|
-                    map[anc].members["new"]?.try &.each do |site|
-                      next unless site.item.kind.def? || site.item.kind.macro?
-                      next unless member_macro_visible?(site, allow_private_macro)
-                      ms << MethodMatch.new(site, anc, class_generic_bindings_for(def_id, inst.args, anc),
-                        class_method: true)
-                    end
+            map.superclass_chain(def_id).each do |tid|
+              map.extends(tid).reverse_each do |ext|
+                map.ancestors(ext).each do |anc|
+                  map[anc].members["new"]?.try &.each do |site|
+                    next unless site.item.kind.def? || site.item.kind.macro?
+                    next unless member_macro_visible?(site, allow_private_macro)
+                    ms << MethodMatch.new(site, anc, class_generic_bindings_for(def_id, inst.args, anc),
+                      class_method: true)
                   end
                 end
               end
-            else
-              class_members = map.lookup_class_member(def_id, name)
-              class_members.each do |(site, owner)|
-                next unless site.item.kind.def? || site.item.kind.macro?
-                next unless member_macro_visible?(site, allow_private_macro)
-                ms << MethodMatch.new(site, owner, class_generic_bindings_for(def_id, inst.args, owner),
-                  class_method: true)
-              end
-              # Macros are metaclass members in the compiler (`Type#lookup_macro`
-              # walks the instance parents); here they are instance members, so a
-              # type-body call (`namespace :dian`) only finds them this way. That
-              # walk stops at a type that defines the method: the nearer level
-              # wins and a macro wins at its own level. `self.` defs count;
-              # extended modules are not on that path.
-              macros = macro_sites(def_id, name, allow_private_macro).map do |site, owner|
-                MethodMatch.new(site, owner, generic_bindings_for(def_id, inst.args, owner))
-              end
-              unless macros.empty?
-                ancestors = map.ancestors(def_id)
-                level = ->(owner : Semantics::TypeId) { ancestors.index(owner) || ancestors.size }
-                macro_level = macros.min_of { |m| level.call(m.owner) }
-                def_level = class_members.select { |(s, _)| s.item.kind.def? }
-                  .compact_map { |(_, o)| ancestors.index(o) }
-                  .min?
-                if def_level.nil? || macro_level <= def_level
-                  ms = macros
-                end
-              end
             end
-          elsif !inst.kind.type_param?
-            next
-          end
-          # A type is also a `Class` instance (`Foo.name`, `Foo.class`, `T.name`, `T.class`).
-          if ms.empty? && (cls = map.lookup_path("::Class"))
-            map.lookup_member(cls, name).each do |site|
+          else
+            class_members = map.lookup_class_member(def_id, name)
+            class_members.each do |(site, owner)|
               next unless site.item.kind.def? || site.item.kind.macro?
               next unless member_macro_visible?(site, allow_private_macro)
-              ms << MethodMatch.new(site, owner_of(cls, site), Subst::EMPTY)
+              ms << MethodMatch.new(site, owner, class_generic_bindings_for(def_id, inst.args, owner),
+                class_method: true)
             end
-            unless ms.empty?
-              groups << {member, ms}
-              next
+            # Macros are metaclass members in the compiler (`Type#lookup_macro`
+            # walks the instance parents); here they are instance members, so a
+            # type-body call (`namespace :dian`) only finds them this way. That
+            # walk stops at a type that defines the method: the nearer level
+            # wins and a macro wins at its own level. `self.` defs count;
+            # extended modules are not on that path.
+            macros = macro_sites(def_id, name, allow_private_macro).map do |site, owner|
+              MethodMatch.new(site, owner, generic_bindings_for(def_id, inst.args, owner))
+            end
+            unless macros.empty?
+              ancestors = map.ancestors(def_id)
+              level = ->(owner : Semantics::TypeId) { ancestors.index(owner) || ancestors.size }
+              macro_level = macros.min_of { |m| level.call(m.owner) }
+              def_level = class_members.select { |(s, _)| s.item.kind.def? }
+                .compact_map { |(_, o)| ancestors.index(o) }
+                .min?
+              if def_level.nil? || macro_level <= def_level
+                ms = macros
+              end
             end
           end
+        elsif !inst.kind.type_param?
+          return false
         end
-        groups << {self_for(member), ms} unless ms.empty?
+        # A type is also a `Class` instance (`Foo.name`, `Foo.class`, `T.name`, `T.class`).
+        if ms.empty? && (cls = map.lookup_path("::Class"))
+          map.lookup_member(cls, name).each do |site|
+            next unless site.item.kind.def? || site.item.kind.macro?
+            next unless member_macro_visible?(site, allow_private_macro)
+            ms << MethodMatch.new(site, owner_of(cls, site), Subst::EMPTY)
+          end
+          unless ms.empty?
+            groups << {member, ms}
+            return false
+          end
+        end
       end
-      groups
+      groups << {self_for(member), ms} unless ms.empty?
+      false
     end
 
     # A `private macro` on a type is callable without an explicit receiver
@@ -4116,7 +4209,7 @@ module Opal::Types
       def_scope = m.site.item.object_id
       tparams = CallResolver.signature_tparams(map, @table, m.owner, sig, m.bindings, def_scope)
       (c.arg_params + c.named_params).each_with_index do |pi, i|
-        next unless pi && (r = sig.params[pi].restriction) && (a = c.arg_types[i]?)
+        next unless pi && (r = sig.params[pi].restriction) && (a = c.effective_arg_type(i))
         next if sig.params[pi].kind.double_splat?
         pattern = TypeExprParser.parse(r, @table, m.owner, tparams, c.self_type, file: m.site.file)
         Subst.unify(@table, pattern, as_ancestor(a, pattern), bindings)
@@ -4131,7 +4224,7 @@ module Opal::Types
     # n)` with an unknown `msg` also fits `new(size, value : T)`).
     private def close_owner_params(c : CallCandidate, bindings : Hash(TyId, TyId)) : Nil
       open = open_owner_params(c) || return
-      ambiguous = c.arg_types.any? { |t| @table.unknown?(t) }
+      ambiguous = c.matched_arg_types.any? { |t| @table.unknown?(t) }
       open.each do |p|
         tp = @table.type_param(p, c.match.owner)
         bindings[tp] = @table.unknown if ambiguous || !bindings.has_key?(tp)
@@ -4340,7 +4433,7 @@ module Opal::Types
         sub = @table.named(d, @table.owner_type_params(d))
         bindings = class_side ? class_generic_bindings_for(d, EMPTY_ARGS, site_owner) : generic_bindings_for(d, EMPTY_ARGS, site_owner)
         cand = resolver.bind(MethodMatch.new(site, site_owner, bindings, class_method: class_side), sub,
-          CallSite.new(c.arg_types[0, c.arg_params.size].map { |t| CallArg.new(t) }, [] of {String, CallArg}, false, !block_ret.nil?)) || next
+          CallSite.new(c.matched_arg_types[0, c.arg_params.size].map { |t| CallArg.new(t) }, [] of {String, CallArg}, false, !block_ret.nil?)) || next
         t = declared_return(cand, block_ret) || return nil
         impls << t
         return nil if impls.size > MAX_VIRTUAL
@@ -4497,16 +4590,14 @@ module Opal::Types
         (c.arg_params + c.named_params).each_with_index do |pi, i|
           next unless pi
           bound << pi
-          next unless t = c.arg_types[i]?
+          next unless t = c.effective_arg_type(i)
           next unless sig.params[pi].kind.positional?
-          # Restricted params also take the argument type: the compiler
-          # instantiates the def for it (`other : Int::Primitive` with an
-          # Int32 argument is an Int32 inside), when it definitely fits.
+          # Restricted params take their narrowed/cast MatchedCall type:
+          # `pick(x : Base)` with `SubA | String` specializes with `SubA`,
+          # and `u_cast(x : Int64 | String)` with `1` specializes with `Int64`.
           if sig.params[pi].restriction
             next if @table.unknown?(t)
             rt = resolver.restriction(c, pi) || next
-            # Without autocasting: `x : Int64` called with an Int32 is an
-            # Int64 inside.
             next unless resolver.matches_exactly(t, rt).compatible?
           end
           args[pi] = t
@@ -4517,7 +4608,9 @@ module Opal::Types
         # Omitted params with defaults: let `inner`'s lowered default
         # expressions flow into their parameter bindings (only when no
         # splat/double-splat hides whether the param was supplied).
-        if c.structural.compatible?
+        if !c.omitted_params.empty?
+          omitted = c.omitted_params
+        elsif c.structural.compatible?
           sig.params.each_with_index do |p, i|
             next if bound.includes?(i) || !p.kind.positional? || p.default.nil?
             omitted << i
@@ -4689,7 +4782,7 @@ module Opal::Types
         next unless p.name
         case p.kind
         when .splat?
-          elems = c.arg_params.each_with_index.select { |(x, _)| x == pi }.map { |(_, i)| c.arg_types[i] }.to_a
+          elems = c.arg_params.each_with_index.select { |(x, _)| x == pi }.map { |(_, i)| c.effective_arg_type(i) || @table.unknown }.to_a
           result[pi] = @table.tuple(elems)
         when .double_splat?
           names = [] of String
@@ -4698,7 +4791,7 @@ module Opal::Types
           site_named.each_with_index do |x, i|
             next unless x == pi
             names << (c.named_names[i]? || "?")
-            types << c.arg_types[c.arg_params.size + i]
+            types << (c.effective_arg_type(c.arg_params.size + i) || @table.unknown)
           end
           result[pi] = @table.named_tuple(names, types)
         end

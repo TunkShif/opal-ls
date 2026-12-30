@@ -168,11 +168,13 @@ module Opal::HIR
     # a `Const`/`generic_instance_type` name): lowered so their locals are
     # read and their types feed the type-expression parser.
     getter type_ofs : Array(ExprId)
+    # True for top-level-qualified calls (`::raise ...`, `::foo(...)`).
+    getter? global : Bool
 
     def initialize(@id, @kind, @range, @scope, *, @syntax = Syntax::Kind::Unknown, @name = nil, @name_range = nil,
                    @binding = nil, @receiver = nil, @children = [] of ExprId, @named_args = [] of {String, ExprId},
                    @block = nil, @text = nil, @type_text = nil, @type_text2 = nil, @cond = nil,
-                   @type_ofs = [] of ExprId)
+                   @type_ofs = [] of ExprId, @global = false)
     end
 
     # Call with no receiver, arguments, or block: `foo`. Ambiguous between a

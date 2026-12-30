@@ -108,6 +108,11 @@ module Opal::Semantics
     # Totals from the `DefMapBuilder#build` that produced this map. Zero for
     # a map assembled without expansion.
     property stats : BuildStats = BuildStats::ZERO
+    # Types/namespaces where declaration-level macro expansion, inline macro
+    # evaluation, or hooks failed or hit a budget cap during build. Carried into
+    # `Types::DispatchResult(Coverage)` so diagnostics never claim complete
+    # coverage over an incomplete type.
+    getter incomplete_types = Set(TypeId).new
     getter types = [] of TypeInfo
     # Top-level file-private types per file (mirroring Crystal's FileModule).
     @file_types = Hash(FileId, Hash(String, TypeId)).new
@@ -240,6 +245,28 @@ module Opal::Semantics
 
     def program : TypeInfo
       @types[0]
+    end
+
+    # Records that declaration expansion inside *id* failed or hit a budget cap.
+    def mark_type_incomplete(id : TypeId) : Nil
+      @incomplete_types << id
+    end
+
+    # True when *type_id* (or any ancestor / extended module for class-side
+    # lookups) had a failed or capped declaration-level expansion, or the whole
+    # build hit a global expansion cap.
+    def declarations_incomplete?(type_id : TypeId, *, class_side : Bool = false) : Bool
+      return true if @stats.any_capped?
+      return false if @incomplete_types.empty?
+      return true if ancestors(type_id).any? { |a| @incomplete_types.includes?(a) }
+      if class_side
+        superclass_chain(type_id).each do |tid|
+          extends(tid).each do |ext|
+            return true if ancestors(ext).any? { |a| @incomplete_types.includes?(a) }
+          end
+        end
+      end
+      false
     end
 
     # Top-level file-private types declared in *file*, if any.

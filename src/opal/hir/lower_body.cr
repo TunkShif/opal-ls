@@ -489,9 +489,10 @@ module Opal::HIR
       # `super()` / `previous_def(x)`: explicit (possibly empty) arguments,
       # unlike bare `super`, which forwards the def's own arguments.
       text = name.in?("super", "previous_def") && node.field(Syntax::Field::Arguments) ? "()" : nil
+      global = receiver.nil? && node.kind.call? && node.child(0).try { |c| !c.named? && c.type == "::" } || false
       add(ExprKind::Call, node.range, syntax: node.kind, name: name, name_range: method.try(&.range),
         receiver: receiver, children: args, named_args: named, block: block, type_text: type_arg, text: text,
-        type_ofs: lower_type_ofs(type_arg_node))
+        type_ofs: lower_type_ofs(type_arg_node), global: global)
     end
 
     TYPE_ARG_METHODS = %w(as as? is_a? nilable? responds_to?).to_set

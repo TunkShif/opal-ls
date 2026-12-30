@@ -370,8 +370,12 @@ module Opal::Types
       if ka.module? || kb.module?
         # One member IS the module; two types sharing an included module
         # do not merge (their superclass chains only meet at Reference).
-        return a if ka.module? && @def_map.ancestors(db).includes?(da)
-        return b if kb.module? && @def_map.ancestors(da).includes?(db)
+        # For a generic module instance (`Enumerable(String)`), only merge
+        # when the other type actually implements that instantiation (mirroring
+        # Crystal's `Type.least_common_ancestor` / `implements?`), so e.g.
+        # `Hash(String, TyId) | Enumerable(String)` stays a union.
+        return a if ka.module? && implements_module?(db, tb.args, da, ta.args)
+        return b if kb.module? && implements_module?(da, ta.args, db, tb.args)
         return nil
       end
       achain = instantiated_chain(da, ta.args)
@@ -380,6 +384,22 @@ module Opal::Types
         return named(d, args) if bchain.includes?({d, args})
       end
       nil
+    end
+
+    private def implements_module?(
+      sub_id : Semantics::TypeId,
+      sub_args : Array(TyId),
+      mod_id : Semantics::TypeId,
+      mod_args : Array(TyId),
+    ) : Bool
+      return false unless @def_map.ancestors(sub_id).includes?(mod_id)
+      return true if mod_args.empty?
+      m_params = @def_map[mod_id].type_params
+      return false unless m_params.size == mod_args.size
+      gb = generic_bindings_for(sub_id, sub_args, mod_id)
+      m_params.each_with_index.all? do |tp_name, i|
+        gb[type_param(tp_name, mod_id)]? == mod_args[i]
+      end
     end
 
     # The type and its superclasses as (def_id, concrete args) pairs,

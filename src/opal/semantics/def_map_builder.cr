@@ -375,9 +375,11 @@ module Opal::Semantics
       snippet : String? = nil,
       *,
       output_capped : Bool = false,
+      scope : TypeId? = nil,
     ) : Nil
       @failed_expansions += 1
       @output_capped_expansions += 1 if output_capped
+      @def_map.mark_type_incomplete(scope) if scope
       cb = @on_failure || return
       call_path = @file_path.call(call_file)
       macro_path = macro_file.try { |f| @file_path.call(f) }
@@ -1911,33 +1913,41 @@ module Opal::Semantics
     # expansion. `capped` is set only by build-wide caps (main-walk count,
     # total bytes, or timeout); depth and per-root fan-out stops isolate the
     # offending call without halting the rest of the workspace.
-    private def expansion_budget_exhausted?(depth : Int32, name : String, file : FileId) : Bool
+    private def expansion_budget_exhausted?(depth : Int32, name : String, file : FileId, scope : TypeId? = nil) : Bool
       if deadline_exceeded?
         @timed_out = true
         @expansions_capped = true
         @hooks_capped = true if @in_finished_hooks
+        @def_map.mark_type_incomplete(scope) if scope
         return true
       end
       if @max_expansion_bytes > 0 && @expansion_bytes >= @max_expansion_bytes
         @bytes_capped = true
         @expansions_capped = true
         @hooks_capped = true if @in_finished_hooks
+        @def_map.mark_type_incomplete(scope) if scope
         return true
       end
       if @in_finished_hooks
         if @max_finished_expansions > 0 && @finished_expansions >= @max_finished_expansions
           @hooks_capped = true
+          @def_map.mark_type_incomplete(scope) if scope
           return true
         end
       else
         if @max_expansions > 0 && @main_expansions >= @max_expansions
           @expansions_capped = true
+          @def_map.mark_type_incomplete(scope) if scope
           return true
         end
       end
-      return true if depth >= MAX_DEPTH
+      if depth >= MAX_DEPTH
+        @def_map.mark_type_incomplete(scope) if scope
+        return true
+      end
       if depth > 0 && @max_nested_per_root > 0 && @root_nested_expansions >= @max_nested_per_root
         @root_capped = true
+        @def_map.mark_type_incomplete(scope) if scope
         unless @root_capped_this_root
           @root_capped_this_root = true
           path = @file_path.call(file) || file.to_s
@@ -1990,7 +2000,7 @@ module Opal::Semantics
       parent_exp_id : UInt32? = nil,
     ) : Bool
       maybe_yield
-      return false if expansion_budget_exhausted?(depth, call.name, call_file)
+      return false if expansion_budget_exhausted?(depth, call.name, call_file, ns)
 
       with_root_budget(depth) do
         real_call_file, real_call_range = if psm = parent_span_map
@@ -2028,7 +2038,7 @@ module Opal::Semantics
             if hit = lookup_cached_expansion(cache, cache_key, persistable: persistable)
               if hit.failed
                 record_method_reflection_reads(hit.reads)
-                record_failure("call_cached_failure", "cached failure", call.name, macro_site.file, real_call_file, real_call_range, depth, output_capped: hit.output_capped)
+                record_failure("call_cached_failure", "cached failure", call.name, macro_site.file, real_call_file, real_call_range, depth, output_capped: hit.output_capped, scope: ns)
                 return false
               end
               text = hit.text
@@ -2080,7 +2090,7 @@ module Opal::Semantics
           unless res.ok?
             out_cap = !!(res.failure.try(&.output_limit?))
             record_method_reflection_reads(all_reads)
-            record_failure("call_eval", res.failure.try(&.message), call.name, macro_site.file, real_call_file, real_call_range, depth, output_capped: out_cap)
+            record_failure("call_eval", res.failure.try(&.message), call.name, macro_site.file, real_call_file, real_call_range, depth, output_capped: out_cap, scope: ns)
             if depth == 0 && cache_key && (cache = @cache)
               cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, all_reads, failed: true, output_capped: out_cap))
             end
@@ -2098,7 +2108,7 @@ module Opal::Semantics
         record_method_reflection_reads(reads || cached_reads)
         lowered = lowered_expansion(text.not_nil!, ns, cached_tree)
         unless lowered
-          record_failure("call_invalid_syntax", "invalid expansion syntax", call.name, macro_site.file, real_call_file, real_call_range, depth, text)
+          record_failure("call_invalid_syntax", "invalid expansion syntax", call.name, macro_site.file, real_call_file, real_call_range, depth, text, scope: ns)
           if depth == 0 && cache_key && reads && (cache = @cache)
             cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, reads, failed: true))
           end
@@ -2114,7 +2124,7 @@ module Opal::Semantics
             begin
               mutated_constants = ch.commit_constants(@pinned_tree_ids)
             rescue ex : Macros::Failed
-              record_failure("call_const_commit", ex.message, call.name, macro_site.file, real_call_file, real_call_range, depth)
+              record_failure("call_const_commit", ex.message, call.name, macro_site.file, real_call_file, real_call_range, depth, scope: ns)
               return false
             end
           end
@@ -2122,7 +2132,7 @@ module Opal::Semantics
             begin
               mutated_constants = dh.commit_constants(@pinned_tree_ids) || mutated_constants
             rescue ex : Macros::Failed
-              record_failure("call_const_commit", ex.message, call.name, macro_site.file, real_call_file, real_call_range, depth)
+              record_failure("call_const_commit", ex.message, call.name, macro_site.file, real_call_file, real_call_range, depth, scope: ns)
               return false
             end
           end
@@ -2603,7 +2613,7 @@ module Opal::Semantics
     ) : Bool
       return false if Items::Cond.all(im.conditions, @flags) == false
       maybe_yield
-      return false if expansion_budget_exhausted?(depth, inline_label(im.kind), file)
+      return false if expansion_budget_exhausted?(depth, inline_label(im.kind), file, ns)
 
       with_root_budget(depth) do
         real_file, real_range = if psm = parent_span_map
@@ -2636,7 +2646,7 @@ module Opal::Semantics
           if hit = lookup_cached_expansion(cache, cache_key, persistable: true)
             if hit.failed
               record_method_reflection_reads(hit.reads)
-              record_failure("inline_cached_failure", "cached failure", inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: hit.output_capped)
+              record_failure("inline_cached_failure", "cached failure", inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: hit.output_capped, scope: ns)
               return false
             end
             text = hit.text
@@ -2675,7 +2685,7 @@ module Opal::Semantics
             out_cap = !!(res.failure.try(&.output_limit?))
             deduped = DeclHost.dedupe_reads(decl_host.reads)
             record_method_reflection_reads(deduped)
-            record_failure("inline_eval", res.failure.try(&.message), inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: out_cap)
+            record_failure("inline_eval", res.failure.try(&.message), inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: out_cap, scope: ns)
             if depth == 0 && cache_key && (cache = @cache)
               cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true, output_capped: out_cap))
             end
@@ -2696,7 +2706,7 @@ module Opal::Semantics
             begin
               mutated_constants = dh.commit_constants(@pinned_tree_ids)
             rescue ex : Macros::Failed
-              record_failure("inline_const_commit", ex.message, inline_label(im.kind), real_file, real_file, real_range, depth)
+              record_failure("inline_const_commit", ex.message, inline_label(im.kind), real_file, real_file, real_range, depth, scope: ns)
               return false
             end
           end
@@ -2715,7 +2725,7 @@ module Opal::Semantics
 
         lowered = lowered_expansion(body, ns, cached_tree)
         unless lowered
-          record_failure("inline_invalid_syntax", "invalid expansion syntax", inline_label(im.kind), real_file, real_file, real_range, depth, body)
+          record_failure("inline_invalid_syntax", "invalid expansion syntax", inline_label(im.kind), real_file, real_file, real_range, depth, body, scope: ns)
           if depth == 0 && cache_key && reads && (cache = @cache)
             cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, reads, failed: true))
           end
@@ -2730,7 +2740,7 @@ module Opal::Semantics
             if t = exp_tree_cst
               t.dispose unless @pinned_tree_ids.includes?(t.object_id)
             end
-            record_failure("inline_const_commit", ex.message, inline_label(im.kind), real_file, real_file, real_range, depth)
+            record_failure("inline_const_commit", ex.message, inline_label(im.kind), real_file, real_file, real_range, depth, scope: ns)
             return false
           end
         end
@@ -2786,7 +2796,7 @@ module Opal::Semantics
       parent_exp_id : UInt32? = nil,
     ) : Nil
       maybe_yield
-      return if expansion_budget_exhausted?(depth, hook_name, trigger_file)
+      return if expansion_budget_exhausted?(depth, hook_name, trigger_file, ns)
 
       with_root_budget(depth) do
         real_trigger_file, real_trigger_range = if psm = parent_span_map
@@ -2823,7 +2833,7 @@ module Opal::Semantics
             if hit = lookup_cached_expansion(cache, cache_key, persistable: persistable)
               if hit.failed
                 record_method_reflection_reads(hit.reads)
-                record_failure("hook_cached_failure", "cached failure", hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, output_capped: hit.output_capped)
+                record_failure("hook_cached_failure", "cached failure", hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, output_capped: hit.output_capped, scope: ns)
                 return
               end
               text = hit.text
@@ -2858,7 +2868,7 @@ module Opal::Semantics
             out_cap = !!(res.failure.try(&.output_limit?))
             deduped = DeclHost.dedupe_reads(decl_host.reads)
             record_method_reflection_reads(deduped)
-            record_failure("hook_eval", res.failure.try(&.message), hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, output_capped: out_cap)
+            record_failure("hook_eval", res.failure.try(&.message), hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, output_capped: out_cap, scope: ns)
             if depth == 0 && cache_key && (cache = @cache)
               cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true, output_capped: out_cap))
             end
@@ -2880,7 +2890,7 @@ module Opal::Semantics
             begin
               mutated_constants = dh.commit_constants(@pinned_tree_ids)
             rescue ex : Macros::Failed
-              record_failure("hook_const_commit", ex.message, hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth)
+              record_failure("hook_const_commit", ex.message, hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, scope: ns)
               return
             end
           end
@@ -2898,7 +2908,7 @@ module Opal::Semantics
 
         lowered = lowered_expansion(body, ns, cached_tree)
         unless lowered
-          record_failure("hook_invalid_syntax", "invalid expansion syntax", hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, body)
+          record_failure("hook_invalid_syntax", "invalid expansion syntax", hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, body, scope: ns)
           if depth == 0 && cache_key && reads && (cache = @cache)
             cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, reads, failed: true))
           end
@@ -2913,7 +2923,7 @@ module Opal::Semantics
             if t = exp_tree_cst
               t.dispose unless @pinned_tree_ids.includes?(t.object_id)
             end
-            record_failure("hook_const_commit", ex.message, hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth)
+            record_failure("hook_const_commit", ex.message, hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, scope: ns)
             return
           end
         end
