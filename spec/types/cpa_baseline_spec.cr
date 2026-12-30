@@ -971,6 +971,29 @@ describe "CPA inference baseline and solver observability" do
       typing.summaries.size.should be <= 6
     end
 
+    it "retains the seed of a feedback loop while the block result is unresolved" do
+      src = <<-CR
+        def step(memo, run : Bool)
+          while run
+            memo = yield memo
+            run = false
+          end
+          memo
+        end
+
+        def entry(run : Bool, input)
+          a = step(1, run) { |acc| input }
+          b = step(1, run) { |other| "s" }
+          {a, b}
+        end
+        CR
+
+      typing, state, _ = cpa_setup(src)
+      got = cpa_def_locals(typing, state, "a = step")
+      got["acc"].should eq "Int32"
+      got["b"].should eq "Int32 | String"
+    end
+
     it "distinguishes assigned block values even after an earlier discarded yield" do
       src = <<-CR
         def assigned

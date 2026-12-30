@@ -1589,10 +1589,10 @@ module Opal::Types
           end
         end
       end
-      # Include the block's return type in the call shape only when the callee
-      # actually observes the yielded value (skipping statement-only yielders
-      # such as `times`, `tap`, and `while`-loop `each` methods).
-      known_block = if block_ret && block_ret != @table.pending && block_value_used?(m.site, sig)
+      # An unresolved block has no slot yet. Its Pending yield must let a
+      # loop's initial accumulator seed the next iteration. Only widening
+      # an observed return value may put explicit Unknown in this slot.
+      known_block = if block_ret && !@table.unknown?(block_ret) && block_ret != @table.pending && block_value_used?(m.site, sig)
                       block_ret
                     else
                       nil
