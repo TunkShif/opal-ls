@@ -21,7 +21,7 @@ class FeatureClient
   def initialize(files : Hash(String, String), stdlib : Hash(String, String)? = nil, compiler = {enabled: false}, workspace_caps = {} of String => String, references = {includePossible: false}, budgets = {} of String => Float64,
                  cache = {enabled: false}, root : String? = nil, warmup = {enabled: false}, crystal_version : String? = nil,
                  text_document_caps = {} of String => String, real_stdlib = false, folders : Array(String)? = nil,
-                 diagnostics = {debounceMs: 0})
+                 diagnostics = {enabled: false})
     @root = root || File.tempname("opal-feat")
     files.each do |path, text|
       full = File.join(@root, path)
@@ -222,7 +222,7 @@ class FeatureClient
   end
 end
 
-def with_client(files, stdlib = nil, compiler = {enabled: false}, workspace_caps = {} of String => String, references = {includePossible: false}, budgets = {} of String => Float64, *, real_stdlib = false, diagnostics = {debounceMs: 0}, &)
+def with_client(files, stdlib = nil, compiler = {enabled: false}, workspace_caps = {} of String => String, references = {includePossible: false}, budgets = {} of String => Float64, *, real_stdlib = false, diagnostics = {enabled: false}, &)
   c = FeatureClient.new(files, stdlib, compiler, workspace_caps, references, budgets, real_stdlib: real_stdlib, diagnostics: diagnostics)
   yield c
 ensure

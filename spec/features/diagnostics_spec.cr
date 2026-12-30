@@ -7,7 +7,7 @@ describe "native diagnostics" do
     with_client({
       "src/app.cr"    => "require \"./helper\"\nputs 1\n",
       "src/helper.cr" => "x = 1\n",
-    }, PRELUDE_FILES) do |c|
+    }, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 0}) do |c|
       u = c.open("src/app.cr")
       # Clean file never emits spurious empty publishDiagnostics notifications.
       c.notifications("textDocument/publishDiagnostics").should be_empty
@@ -63,7 +63,7 @@ describe "native diagnostics" do
   it "respects diagnostics.enabled and diagnostics.disabledRules live via didChangeConfiguration" do
     with_client({
       "src/app.cr" => "require \"./missing\"\ndef broken(\n",
-    }, PRELUDE_FILES) do |c|
+    }, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 0}) do |c|
       c.open("src/app.cr")
       diags = c.diagnostics("src/app.cr").not_nil!
       diags.map(&.["code"].as_s).sort.should eq ["syntax.error", "workspace.unresolved_require"]
@@ -93,7 +93,7 @@ describe "native diagnostics" do
   it "re-evaluates open buffers when a required file is created on disk" do
     with_client({
       "src/app.cr" => "require \"./later\"\n",
-    }, PRELUDE_FILES) do |c|
+    }, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 0}) do |c|
       c.open("src/app.cr")
       c.diagnostics("src/app.cr").not_nil!.map(&.["code"].as_s).should eq ["workspace.unresolved_require"]
 
@@ -135,7 +135,7 @@ describe "native diagnostics" do
     with_client({
       "shard.yml" => "name: x\ntargets:\n  x:\n    main: src/x.cr\n",
       "src/x.cr"  => "require \"./missing\"\n",
-    }, compiler: COMPILER_ON) do |c|
+    }, compiler: COMPILER_ON, diagnostics: {enabled: true, debounceMs: 0}) do |c|
       c.wait_compiler
       c.open("src/x.cr")
       c.wait_compiler
@@ -146,6 +146,33 @@ describe "native diagnostics" do
       line0 = diags.select { |d| d["range"]["start"]["line"].as_i == 0 }
       line0.size.should eq 1
       line0.first["source"].should eq "crystal"
+    end
+  end
+
+  it "publishes live declaration and control-flow diagnostics with related information" do
+    with_client({
+      "src/a.cr" => "class Model; end\n",
+      "src/b.cr" => "require \"./a\"\nclass Model; end\n",
+    }, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      u = c.open("src/b.cr")
+      c.notifications("textDocument/publishDiagnostics").should be_empty
+
+      # Introduce reopen kind mismatch, duplicate param, invalid visibility, and invalid jump unsaved.
+      c.notify("textDocument/didChange", {
+        textDocument:   {uri: u, version: 2},
+        contentChanges: [{text: "require \"./a\"\nmodule Model; end\nprotected CONST = 1\ndef bad(x, x)\n  break\nend\n"}],
+      })
+      diags = c.diagnostics("src/b.cr").not_nil!
+      codes = diags.map(&.["code"].as_s).sort
+      codes.should eq [
+        "decl.duplicate_param",
+        "decl.invalid_visibility",
+        "decl.reopen_kind_mismatch",
+        "flow.invalid_jump",
+      ]
+      reopen = diags.find! { |d| d["code"].as_s == "decl.reopen_kind_mismatch" }
+      reopen["relatedInformation"].as_a.size.should eq 1
+      reopen["relatedInformation"][0]["location"]["uri"].as_s.should eq c.uri("src/a.cr")
     end
   end
 end

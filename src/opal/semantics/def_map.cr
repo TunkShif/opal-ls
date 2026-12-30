@@ -718,7 +718,7 @@ module Opal::Semantics
       parent = self[ns]
       if found = parent.types[name]?
         info = self[found]
-        info.kind = kind if declaring && info.sites.empty?
+        info.kind = kind if declaring && info.sites.empty? && !info.intrinsic?
         return found
       end
       begin
@@ -1093,9 +1093,19 @@ module Opal::Semantics
       index[file]? || [] of {TextRange, TypeId}
     end
 
-    # Types declared (or reopened) in *file*.
+    # Types declared (or reopened) in *file* (namespaces only).
     def types_in(file : FileId) : Array(TypeId)
       namespace_sites(file).map(&.[1]).uniq
+    end
+
+    # All type declarations (including `alias` and `type_def`) with a site in *file*.
+    def declared_types_in(file : FileId) : Array(TypeId)
+      result = [] of TypeId
+      @types.each do |t|
+        next if t.id == PROGRAM
+        result << t.id if t.sites.any? { |s| s.file == file }
+      end
+      result
     end
 
     # Members named *name* visible on *id*, nearest ancestor first.

@@ -107,6 +107,14 @@ module Opal::IDE
         check_requires(diags, audit)
       end
 
+      # Declarations and local control flow.
+      if @options.max_tier >= 2
+        Cooperative.checkpoint
+        check_declarations(diags, audit)
+        Cooperative.checkpoint
+        check_control_flow(diags, audit)
+      end
+
       diags.sort_by! { |d| {d.range.start, d.range.end, d.code, d.message} }
       DiagnosticsResult.new(diags, audit)
     end
@@ -406,3 +414,6 @@ module Opal::IDE
     end
   end
 end
+
+require "./diagnostics/declarations"
+require "./diagnostics/control_flow"
