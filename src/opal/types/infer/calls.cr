@@ -280,16 +280,50 @@ module Opal::Types
         sig = c.match.site.item.signature || next
         tscope = @table.param_scope(c.match.owner, sig.free_vars, c.match.site.item.object_id)
         (c.arg_params + c.named_params).each_with_index do |pi, i|
-          next unless pi && (r = sig.params[pi].restriction) && (a = c.effective_arg_type(i))
-          next if @table.unknown?(a) || !sig.params[pi].kind.positional?
-          pattern = TypeExprParser.parse(r, @table, c.match.owner, tscope, file: c.match.site.file)
-          pattern = Subst.apply(@table, pattern, c.match.bindings) if c.match.owner != def_id
-          Subst.unify(@table, pattern, a, bindings)
+          next unless pi && (a = c.effective_arg_type(i))
+          param = sig.params[pi]
+          next if @table.unknown?(a) || !param.kind.positional?
+          if r = param.restriction
+            pattern = TypeExprParser.parse(r, @table, c.match.owner, tscope, file: c.match.site.file)
+            pattern = Subst.apply(@table, pattern, c.match.bindings) if c.match.owner != def_id
+          elsif c.match.owner == def_id && (name = param.name)
+            pattern = constructor_field_pattern(c.match.site, def_id, name) || next
+          else
+            next
+          end
+          Subst.unify(@table, pattern, as_ancestor(a, pattern), bindings)
         end
       end
       args = tparams.map { |p| bindings[@table.type_param(p, def_id)]? }
       return inst if args.any?(&.nil?)
       @table.named(def_id, args.compact)
+    end
+
+    # An unrestricted constructor parameter can still determine the
+    # owner's type arguments through a declared field. Only direct writes
+    # from that parameter count, never an unrelated local of the same name.
+    private def constructor_field_pattern(site : Semantics::Site, owner : Semantics::TypeId, name : String) : TyId?
+      field = name
+      unless name.starts_with?('@')
+        node = @source_loader.try(&.call(site)) || return nil
+        body = @summaries.try(&.prepared_bodies.fetch(site.file, node, map.flags).body) || HIR::LowerBody.lower(node)
+        binding = body.bindings.find { |b| b.kind.param? && b.name == name } || return nil
+        return nil if binding.references.any?(&.kind.write?)
+        write = body.exprs.find do |e|
+          e.kind.assign? && e.children.size == 2 && body.expr(e.children.first).kind.instance_var? &&
+            body.expr(e.children.last).binding == binding.id
+        end
+        return nil unless write
+        field = body.expr(write.children.first).name || return nil
+      end
+      info = map[owner]
+      info.members[field]?.try &.each do |decl|
+        item = decl.item
+        next unless item.kind.instance_var? && !item.origin.assigned_or_param? && !item.initializer?
+        text = item.detail || next
+        return TypeExprParser.parse(text, @table, owner, info.type_params, file: decl.file)
+      end
+      nil
     end
 
     private def receiver_type_of(e : HIR::Expr) : TyId?

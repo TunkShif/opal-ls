@@ -387,6 +387,36 @@ describe Types::Infer do
     type_of_local(r, "i").should eq "Box(Int32)"
   end
 
+  it "infers generic constructors from declared fields and direct parameter writes" do
+    r = infer(<<-CR, -1)
+      class Crate(T)
+        @value : T
+        def initialize(@value = 1); end
+      end
+      class Wrapped(T)
+        @items : Array(T)
+        def initialize(values)
+          @items = values
+        end
+      end
+      class Child(T) < Crate(T); end
+      def test
+        direct = Crate.new(1)
+        named = Crate.new(value: "x")
+        nested = Wrapped.new([true])
+        omitted = Crate.new
+        inherited = Child.new(1)
+        explicit = Crate(String).new("x")
+      end
+      CR
+    type_of_local(r, "direct").should eq "Crate(Int32)"
+    type_of_local(r, "named").should eq "Crate(String)"
+    type_of_local(r, "nested").should eq "Wrapped(Bool)"
+    type_of_local(r, "omitted").should eq "Crate"
+    type_of_local(r, "inherited").should eq "Child"
+    type_of_local(r, "explicit").should eq "Crate(String)"
+  end
+
   it "separates exact, cast, restricted and merged receivers across summary calls" do
     r = infer(<<-CR, 3)
       class Parent
