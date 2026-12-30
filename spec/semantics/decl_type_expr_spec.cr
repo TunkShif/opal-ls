@@ -180,4 +180,33 @@ describe DeclTypeExpr do
     DeclTypeExpr.parse("Hash(String, self)", map, parent_id).not_nil!.to_s(map).should eq "Hash(String, Parent)"
     DeclTypeExpr.parse("self?", map, parent_id).not_nil!.to_s(map).should eq "(Parent | Nil)"
   end
+
+  it "guards mutual recursion between alias expansion and inherited generic bindings" do
+    src = <<-CR
+      class Int32; end
+      class String; end
+      class Array(T); end
+
+      module GenericMod(T)
+      end
+
+      class CyclicAlias < GenericMod(CyclicAlias::Item)
+        alias Item = Int32 | String | MissingInner
+      end
+
+      class DeepCycle
+        include GenericMod(LocalAlias)
+        alias LocalAlias = Array(LocalAlias) | UnknownType
+      end
+      CR
+    map = build_type_expr_map(src)
+    cyclic_id = map.lookup_path("CyclicAlias").not_nil!
+    deep_id = map.lookup_path("DeepCycle").not_nil!
+
+    # Neither resolving inherited bindings nor expanding the alias may recurse infinitely.
+    DeclTypeExpr.inherited_type_param_bindings(map, cyclic_id)
+    DeclTypeExpr.parse("Item", map, cyclic_id)
+    DeclTypeExpr.inherited_type_param_bindings(map, deep_id)
+    DeclTypeExpr.parse("LocalAlias", map, deep_id)
+  end
 end

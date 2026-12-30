@@ -294,13 +294,26 @@ module Opal::Semantics
       def_map : DefMap,
       scope : TypeId,
       resolving_ancestors : Set(TypeId) = Set(TypeId).new,
+      *,
+      alias_depth : Int32 = 0,
+      in_generic_args : Int32 = 0,
+      expanding : Hash(TypeId, Int32) = {} of TypeId => Int32,
+      cycles_hit : Set(TypeId) = Set(TypeId).new,
+      parse_depth : Int32 = 0,
     ) : Hash(String, ResolvedType)
       bindings = {} of String => ResolvedType
       return bindings if scope == DefMap::PROGRAM
       info = def_map[scope]
       return bindings if info.include_refs.empty? && info.superclass_refs.empty?
       visited = Set{scope}
-      walk_inherited_bindings(def_map, scope, {} of String => ResolvedType, visited, bindings, resolving_ancestors, 0)
+      walk_inherited_bindings(
+        def_map, scope, {} of String => ResolvedType, visited, bindings, resolving_ancestors, 0,
+        alias_depth: alias_depth,
+        in_generic_args: in_generic_args,
+        expanding: expanding,
+        cycles_hit: cycles_hit,
+        parse_depth: parse_depth,
+      )
       bindings
     end
 
@@ -312,6 +325,12 @@ module Opal::Semantics
       bindings : Hash(String, ResolvedType),
       resolving_ancestors : Set(TypeId),
       depth : Int32,
+      *,
+      alias_depth : Int32 = 0,
+      in_generic_args : Int32 = 0,
+      expanding : Hash(TypeId, Int32) = {} of TypeId => Int32,
+      cycles_hit : Set(TypeId) = Set(TypeId).new,
+      parse_depth : Int32 = 0,
     ) : Nil
       return if depth >= MAX_GENERIC_DEPTH
       info = def_map[cur_id]
@@ -319,10 +338,20 @@ module Opal::Semantics
 
       # Included modules (last included first), then superclass.
       info.include_refs.reverse_each do |(text, site)|
-        walk_parent_binding(def_map, text, cur_id, ns, cur_local, visited, bindings, resolving_ancestors, depth, is_super: false, file: site.file)
+        walk_parent_binding(
+          def_map, text, cur_id, ns, cur_local, visited, bindings, resolving_ancestors, depth,
+          is_super: false, file: site.file,
+          alias_depth: alias_depth, in_generic_args: in_generic_args,
+          expanding: expanding, cycles_hit: cycles_hit, parse_depth: parse_depth,
+        )
       end
       info.superclass_refs.each do |(text, site)|
-        walk_parent_binding(def_map, text, cur_id, ns, cur_local, visited, bindings, resolving_ancestors, depth, is_super: true, file: site.file)
+        walk_parent_binding(
+          def_map, text, cur_id, ns, cur_local, visited, bindings, resolving_ancestors, depth,
+          is_super: true, file: site.file,
+          alias_depth: alias_depth, in_generic_args: in_generic_args,
+          expanding: expanding, cycles_hit: cycles_hit, parse_depth: parse_depth,
+        )
       end
     end
 
@@ -339,22 +368,42 @@ module Opal::Semantics
       *,
       is_super : Bool,
       file : FileId? = nil,
+      alias_depth : Int32 = 0,
+      in_generic_args : Int32 = 0,
+      expanding : Hash(TypeId, Int32) = {} of TypeId => Int32,
+      cycles_hit : Set(TypeId) = Set(TypeId).new,
+      parse_depth : Int32 = 0,
     ) : Nil
       return unless resolving_ancestors.add?(cur_id)
       resolved = begin
         res = new(text, def_map, cur_id,
+          alias_depth: alias_depth,
+          in_generic_args: in_generic_args,
+          expanding: expanding,
+          cycles_hit: cycles_hit,
+          parse_depth: parse_depth,
           resolving_ancestors: resolving_ancestors,
           preserve_identity_args: true,
           file: file,
         ).run
         if is_super && res.is_a?(ResolvedNamed) && res.id == cur_id && fallback_ns != cur_id
           res = new(text, def_map, fallback_ns,
+            alias_depth: alias_depth,
+            in_generic_args: in_generic_args,
+            expanding: expanding,
+            cycles_hit: cycles_hit,
+            parse_depth: parse_depth,
             resolving_ancestors: resolving_ancestors,
             preserve_identity_args: true,
             file: file,
           ).run
         elsif res.nil? && fallback_ns != cur_id
           res = new(text, def_map, fallback_ns,
+            alias_depth: alias_depth,
+            in_generic_args: in_generic_args,
+            expanding: expanding,
+            cycles_hit: cycles_hit,
+            parse_depth: parse_depth,
             resolving_ancestors: resolving_ancestors,
             preserve_identity_args: true,
             file: file,
@@ -408,7 +457,14 @@ module Opal::Semantics
         end
       end
 
-      walk_inherited_bindings(def_map, parent_id, next_local, visited, bindings, resolving_ancestors, depth + 1)
+      walk_inherited_bindings(
+        def_map, parent_id, next_local, visited, bindings, resolving_ancestors, depth + 1,
+        alias_depth: alias_depth,
+        in_generic_args: in_generic_args,
+        expanding: expanding,
+        cycles_hit: cycles_hit,
+        parse_depth: parse_depth,
+      )
     end
 
     def self.combine_union(def_map : DefMap, items : Array(ResolvedType), metaclass : Bool = false) : ResolvedType?
@@ -631,7 +687,16 @@ module Opal::Semantics
     end
 
     private def inherited_binding(name : String) : ResolvedType?
-      bindings = @inherited_bindings ||= DeclTypeExpr.inherited_type_param_bindings(@def_map, @scope, @resolving_ancestors)
+      bindings = @inherited_bindings ||= DeclTypeExpr.inherited_type_param_bindings(
+        @def_map,
+        @scope,
+        @resolving_ancestors,
+        alias_depth: @alias_depth,
+        in_generic_args: @in_generic_args,
+        expanding: @expanding,
+        cycles_hit: @cycles_hit,
+        parse_depth: @parse_depth,
+      )
       bindings[name]?
     end
 
@@ -708,6 +773,7 @@ module Opal::Semantics
           @expanding,
           @cycles_hit,
           @parse_depth,
+          resolving_ancestors: @resolving_ancestors,
           file: site.file,
         ).run
       ensure
