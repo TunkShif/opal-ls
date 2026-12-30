@@ -1,6 +1,5 @@
 require "../hir"
 require "../flow"
-require "../workspace/index"
 require "../runtime/cooperative"
 require "./type_expr"
 require "./call_resolver"

@@ -40,7 +40,7 @@ OPAL_VALUE = ROOT / "src/opal/macros/value.cr"
 OPAL_INTERP = ROOT / "src/opal/macros/interpreter.cr"
 OPAL_METHODS = ROOT / "src/opal/macros/methods.cr"
 OPAL_DECL_HOST = ROOT / "src/opal/semantics/decl_host.cr"
-OPAL_MACRO_TYPES = ROOT / "src/opal/ide/macro_types.cr"
+OPAL_MACRO_TYPES = ROOT / "src/opal/types/macro_host.cr"
 DEFAULT_SURVEY = ROOT / "tools/macros/survey/out/records.jsonl"
 
 # Crystal defines `class MetaMacroVar` in methods.cr, registered as `MetaVar` in types.cr.

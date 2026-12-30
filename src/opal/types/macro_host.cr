@@ -9,9 +9,10 @@
 # unsupported; `<`/`<=`/`>`/`>=` fail on non-named types (type params)
 # instead of the compiler's implements?.
 require "../semantics/decl_host"
+require "./infer"
 
 module Opal
-  module IDE
+  module Types
     module ConstantStager
       abstract def staged_constants : Hash({Semantics::TypeId, String}, Macros::Value)
     end
@@ -953,6 +954,77 @@ module Opal
       private def annotation_matches?(name : String, match : MacroTypeRef) : Bool
         resolved = MacroTypeRef.resolve(@table, @def_map, @node_loader, name, @owner_ty, file_path: @file_path, ivar_typer: @ivar_typer)
         resolved.is_a?(MacroTypeRef) && resolved == match
+      end
+    end
+
+    # `Macros::Host` backed by `Types::Engine` for value-position macro calls
+    # and inline `def`-body macro expansion.
+    class MacroHost < Macros::Host
+      include ConstantStager
+
+      getter staged_constants : Hash({Semantics::TypeId, String}, Macros::Value) = {} of {Semantics::TypeId, String} => Macros::Value
+
+      def initialize(
+        @engine : Engine,
+        @locals : Set(String),
+        @scope : TyId,
+        @owner_ns : Semantics::TypeId? = nil,
+        @def_node : Syntax::Node? = nil,
+        @bindings : Hash(String, TyId)? = nil,
+        @file : FileId? = nil,
+      )
+      end
+
+      def local?(name : String) : Bool
+        @locals.includes?(name)
+      end
+
+      def flag?(name : String) : Bool?
+        @engine.def_map.flags.includes?(name)
+      end
+
+      def crystal_version : String?
+        @engine.crystal_version
+      end
+
+      # `@type` is the expansion scope's instance type.
+      def at_type : Macros::Value?
+        return nil if @engine.table[@scope].kind.unknown?
+        Macros::TypeNodeV.new(type_ref(@scope))
+      end
+
+      def at_top_level : Macros::Value?
+        Macros::TypeNodeV.new(type_ref(@engine.table.named(Semantics::DefMap::PROGRAM)))
+      end
+
+      def at_def : Macros::Value?
+        @def_node.try { |n| Macros::NodeV.new(n, "Def") }
+      end
+
+      def resolve_path(text : String) : Macros::TypeRef | Macros::Value | Syntax::Node | Nil
+        return nil if @engine.table[@scope].kind.unknown?
+        MacroTypeRef.resolve(@engine.table, @engine.def_map, node_loader, text, @scope,
+          owner_ns: @owner_ns, bindings: @bindings, staged: @staged_constants,
+          file_path: file_path_loader, file: @file, ivar_typer: ivar_typer)
+      end
+
+      private def type_ref(ty : TyId) : Macros::TypeRef
+        MacroTypeRef.new(@engine.table, @engine.def_map, node_loader, ty, file_path: file_path_loader, ivar_typer: ivar_typer)
+      end
+
+      private def ivar_typer : MacroTypeRef::IvarTyper
+        ->(owner : Semantics::TypeId, name : String) {
+          ctx = DefContext.new(owner, @engine.self_type(owner), @engine.def_map[owner].type_params)
+          @engine.ivar_type(owner, name, false, ctx)
+        }
+      end
+
+      private def node_loader : Semantics::Site -> Syntax::Node?
+        ->(site : Semantics::Site) { @engine.def_node(site) }
+      end
+
+      private def file_path_loader : FileId -> String?
+        ->(file : FileId) { @engine.file_path(file) }
       end
     end
   end
