@@ -1,4 +1,5 @@
 require "./project"
+require "./cache_adapter"
 require "../platform/memory"
 require "../platform/parallel"
 require "../runtime/phase_timer"
@@ -6,9 +7,6 @@ require "./vfs"
 require "../semantics/def_map"
 require "../semantics/def_map_builder"
 require "../semantics/def_id"
-require "./compiler_facts"
-require "../cache/store"
-require "../cache/local"
 
 module Opal::Workspace
   # Item trees for every indexed file, and `DefMap`s over program views.
@@ -114,10 +112,9 @@ module Opal::Workspace
     getter last_update_detail : String? = nil
     @update_reason_counts = Hash(UpdateReason, Int64).new(0_i64)
     @invalidation_events = Deque(InvalidationEvent).new(MAX_INVALIDATION_EVENTS)
-    # Persistent item trees of the stdlib and shards, and of everything
-    # else (nil: no cache). See design/persistent-cache.md.
-    property store : Cache::Store? = nil
-    property local : Cache::Local? = nil
+    # Optional persistent cache adapter attached by a native host (nil: no disk
+    # cache). See `Cache::IndexAdapter` and `design/persistent-cache.md`.
+    property cache_adapter : CacheAdapter? = nil
     # Library item trees another root's index already has (path → size,
     # mtime, tree): reused while the file is unchanged on disk, so a
     # second root doesn't parse the stdlib again. Read-only during `#load`.
@@ -132,19 +129,17 @@ module Opal::Workspace
     # `max_non_project_views` have their `def_map` dropped and rebuilt on demand.
     @non_project_lru = [] of View
     property max_non_project_views : Int32 = 4
-    @facts = CompilerFacts.new
     # Session-level cache of declaration-level macro expansions across DefMap rebuilds.
     getter expansion_cache = Semantics::ExpansionCache.new
-    # Members added from compiler facts in the last built DefMap.
-    getter fact_members = 0
     property max_expansions : Int32 = Semantics::DefMapBuilder::MAX_EXPANSIONS
     property max_finished_hooks : Int32 = Semantics::DefMapBuilder::MAX_FINISHED_HOOKS
     property max_expansion_time : Time::Span? = Semantics::DefMapBuilder::MAX_EXPANSION_TIME
     property on_expansion_failure : Proc(Semantics::ExpansionFailure, Nil)? = nil
     property macro_stdout_io : IO? = nil
-    property facts_delta : FactsDelta? = nil
-    property on_facts_delta : Proc(FactsDelta, Nil)? = nil
     property on_def_map_capped : Proc(Semantics::BuildStats, Nil)? = nil
+    # Optional post-build hooks invoked after a view's `DefMap` is built and
+    # its visible file closure is finalized, before publishing `view.def_map`.
+    @post_build_hooks = [] of Proc(Semantics::DefMap, Set(FileId), Nil)
     # Optional cooperative yield hook invoked periodically during `DefMap`
     # builds (e.g. `LSP::Job.checkpoint` / `Cooperative.checkpoint_now`).
     property on_build_yield : Proc(Nil)? = nil
@@ -164,27 +159,13 @@ module Opal::Workspace
       invalidate_maps(UpdateReason::InvalidateExpansionBudgets)
     end
 
-    getter facts
-
-    # Replaces the compiler facts; rebuilds the DefMaps when they changed.
-    def facts=(facts : CompilerFacts) : Nil
-      return if facts == @facts
-      @facts = facts
-      invalidate_maps(UpdateReason::InvalidateCompilerFacts)
+    # Registers a post-build hook invoked after each view's `DefMap` is built
+    # and its visible file closure is finalized, before publishing `view.def_map`.
+    def on_def_map_built(&hook : Semantics::DefMap, Set(FileId) -> Nil) : Nil
+      @post_build_hooks << hook
     end
 
     def initialize(@project : Project, @vfs : VFS)
-    end
-
-    # The stdlib's compiler facts (`Compiler::StdlibExport`), shared by
-    # the indexes of one stdlib and target. Applied before the entry
-    # facts.
-    getter stdlib_facts = CompilerFacts.new
-
-    def stdlib_facts=(facts : CompilerFacts) : Nil
-      return if facts == @stdlib_facts
-      @stdlib_facts = facts
-      invalidate_maps(UpdateReason::InvalidateStdlibFacts)
     end
 
     # The project view's DefMap.
@@ -419,7 +400,7 @@ module Opal::Workspace
         next unless library_path?(e.path)
         next if @vfs.open?(@vfs.uri(id))
         info = File.info?(e.path) || next
-        out[e.path] = {info.size, Cache::Local.mtime(info), e.items}
+        out[e.path] = {info.size, Index.mtime(info), e.items}
       end
       out
     end
@@ -517,20 +498,7 @@ module Opal::Workspace
             view.files = builder.visited.dup
             visible = view.files.not_nil!
           end
-          unless @facts.empty? && @stdlib_facts.empty?
-            delta = @facts_delta || (@on_facts_delta ? FactsDelta.new(detailed: false) : nil)
-            tree_for = delta ? ->(id : FileId) { @entries[id]?.try(&.items) } : nil
-            path_for = delta && delta.detailed? ? ->(id : FileId) { VFS.path_for(@vfs.uri(id)) } : nil
-            elapsed = Time.measure do
-              file_id = ->(path : String) { @vfs.id_for(VFS.uri_for(path)) }
-              @fact_members = @stdlib_facts.apply(candidate, file_id, ->saved_text(String), visible, delta: delta, file_tree: tree_for, file_path: path_for, producer: "stdlib") +
-                              @facts.apply(candidate, file_id, ->saved_text(String), visible, delta: delta, file_tree: tree_for, file_path: path_for, producer: "project")
-            end
-            if d = delta
-              @on_facts_delta.try &.call(d)
-            end
-            Log.debug { "applied compiler facts: #{@fact_members} members in #{elapsed.total_milliseconds.round(1)}ms" }
-          end
+          @post_build_hooks.each &.call(candidate, visible)
           raise StaleBuild.new if @tree_generation != build_gen
           view.def_map = candidate
           built = candidate
@@ -582,15 +550,24 @@ module Opal::Workspace
     end
 
     private def make_builder(*, on_yield : Proc(Nil)? = nil) : Semantics::DefMapBuilder
-      store = @store
-      persistent_lookup = if store
+      adapter = @cache_adapter
+      persistent_lookup = if adapter
                             ->(key : Semantics::ExpansionCache::Key, validator : Array(Semantics::HostRead) -> Bool) do
-                              persistent_lookup_expansion(store, key, validator)
+                              adapter.lookup_expansion(
+                                key,
+                                validator,
+                                ->(id : FileId) { file_path_for(id) },
+                                ->(path : String) { id_of(path) },
+                              )
                             end
                           end
-      persistent_record = if store
+      persistent_record = if adapter
                             ->(key : Semantics::ExpansionCache::Key, entry : Semantics::ExpansionCache::Entry) do
-                              persistent_record_expansion(store, key, entry)
+                              adapter.record_expansion(
+                                key,
+                                entry,
+                                ->(id : FileId) { file_path_for(id) },
+                              )
                             end
                           end
       Semantics::DefMapBuilder.new(
@@ -617,133 +594,6 @@ module Opal::Workspace
     private def file_path_for(id : FileId) : String?
       return nil if id == Semantics::DefMapBuilder::VIRTUAL_FILE_ID
       @entries[id]?.try(&.path) || VFS.path_for(@vfs.uri(id))
-    end
-
-    private def persistent_lookup_expansion(
-      store : Cache::Store,
-      key : Semantics::ExpansionCache::Key,
-      validator : Array(Semantics::HostRead) -> Bool,
-    ) : Semantics::ExpansionCache::Entry?
-      macro_path = file_path_for(key.macro_file) || return nil
-      call_path = file_path_for(key.call_file) || return nil
-      found = store.lookup_expansions(
-        macro_path,
-        key.macro_range,
-        key.macro_fingerprint,
-        call_path,
-        key.call_range,
-        key.call_text_hash,
-        key.scope_full_name,
-        key.owner_kind,
-      ) || return nil
-
-      prefix, variants = found
-      virtual = Semantics::DefMapBuilder::VIRTUAL_FILE_ID
-      variants.each do |variant|
-        host_reads = Array(Semantics::HostRead).new(variant.reads.size)
-        variant.reads.each do |r|
-          case r.kind
-          in .flag?
-            name = r.text || next
-            host_reads << Semantics::FlagRead.new(name, r.flag_value)
-          in .version?
-            host_reads << Semantics::VersionRead.new(r.text)
-          end
-        end
-        next unless validator.call(host_reads)
-
-        call_file = (cp = variant.span_map.call_path) ? id_of(prefix + cp) : virtual
-        segments = Array(Macros::SpanSegment).new(variant.span_map.segments.size)
-        variant.span_map.segments.each do |seg|
-          seg_file = (sp = seg.path) ? id_of(prefix + sp) : virtual
-          segments << Macros::SpanSegment.new(
-            seg.out_start,
-            seg.out_end,
-            seg_file,
-            seg.src_start,
-            seg.src_end,
-            seg.kind,
-            seg.from_yield,
-          )
-        end
-        span_map = Macros::SpanMap.new(call_file, variant.span_map.call_range, segments)
-        return Semantics::ExpansionCache::Entry.new(
-          variant.text,
-          span_map,
-          variant.raw_fingerprint,
-          host_reads,
-          failed: false,
-          skipped_file: variant.skipped_file,
-          raw_tree: variant.raw_tree,
-        )
-      end
-      nil
-    end
-
-    private def persistent_record_expansion(
-      store : Cache::Store,
-      key : Semantics::ExpansionCache::Key,
-      entry : Semantics::ExpansionCache::Entry,
-    ) : Nil
-      text = entry.text || return
-      span_map = entry.span_map || return
-      macro_path = file_path_for(key.macro_file) || return
-      call_path = file_path_for(key.call_file) || return
-
-      persisted_reads = Array(Cache::PersistedRead).new(entry.reads.size)
-      entry.reads.each do |r|
-        case r
-        when Semantics::FlagRead
-          persisted_reads << Cache::PersistedRead.flag(r.name, r.value)
-        when Semantics::VersionRead
-          persisted_reads << Cache::PersistedRead.version(r.value)
-        else
-          return
-        end
-      end
-
-      virtual = Semantics::DefMapBuilder::VIRTUAL_FILE_ID
-      sm_call_path = if span_map.call_file == virtual
-                       nil
-                     else
-                       file_path_for(span_map.call_file) || return
-                     end
-      segments = Array(Cache::PersistedSpanSegment).new(span_map.segments.size)
-      span_map.segments.each do |seg|
-        seg_path = if seg.file == virtual
-                     nil
-                   else
-                     file_path_for(seg.file) || return
-                   end
-        segments << Cache::PersistedSpanSegment.new(
-          seg.out_start,
-          seg.out_end,
-          seg_path,
-          seg.src_start,
-          seg.src_end,
-          seg.kind,
-          seg.from_yield,
-        )
-      end
-
-      store.record_expansion(
-        macro_path: macro_path,
-        macro_range: key.macro_range,
-        macro_fingerprint: key.macro_fingerprint,
-        call_path: call_path,
-        call_range: key.call_range,
-        call_text_hash: key.call_text_hash,
-        scope_full_name: key.scope_full_name,
-        owner_kind: key.owner_kind,
-        text: text,
-        span_map_call_path: sm_call_path,
-        span_map_call_range: span_map.call_range,
-        span_map_segments: segments,
-        raw_fingerprint: entry.raw_fingerprint,
-        skipped_file: entry.skipped_file,
-        reads: persisted_reads,
-        raw_tree: entry.raw_tree,
-      )
     end
 
     private def current_text(id : FileId) : String?
@@ -795,7 +645,7 @@ module Opal::Workspace
     # Drops every DefMap and view closure (declarations or requires
     # changed somewhere). When *reason* is given, records the non-edit
     # invalidation in the index's telemetry counters and ring buffer.
-    private def invalidate_maps(reason : UpdateReason? = nil, file_path : String? = nil) : Nil
+    def invalidate_maps(reason : UpdateReason? = nil, file_path : String? = nil) : Nil
       @tree_generation &+= 1_u64
       @project_view.def_map = nil
       @project_view.files = nil
@@ -933,20 +783,11 @@ module Opal::Workspace
 
     getter load_stats = LoadStats.new
 
-    # Which cache layer a file belongs to, and whether it came from it.
-    enum Cached
-      None
-      GlobalHit
-      GlobalMiss
-      LocalHit
-      LocalMiss
-    end
-
     # What a worker produces for one file. `words` is nil for library files
-    # (not searched for references). `meta` is set for cache misses (the
-    # entry to record).
+    # (not searched for references). `cache_token` is opaque adapter state
+    # committed on the indexing fiber.
     record Loaded, path : String, entry : Entry?, words : Set(UInt64)?,
-      cached : Cached = Cached::None, meta : Cache::FileMeta? = nil
+      cache_token : CacheAdapter::CommitToken? = nil
 
     # Indexes the prelude closure and workspace files from disk, then their
     # require closure, on *workers* threads. A shared work queue: each
@@ -1012,52 +853,23 @@ module Opal::Workspace
     private def load_file(parser : Syntax::Parser, path : String) : Loaded
       if (seed = @seed) && (s = seed[path]?) && library_path?(path)
         info = File.info(path)
-        if info.size == s[0] && Cache::Local.mtime(info) == s[1]
+        if info.size == s[0] && Index.mtime(info) == s[1]
           @seed_hits.add(1)
-          # Not in the global layer (a path dependency): this root's
-          # local cache still records it.
-          if @local && !@store.try(&.global?(path))
-            meta = Cache::FileMeta.new(path, s[0], s[1], 0_u64)
-            return Loaded.new(path, make_entry(path, s[2]), nil, Cached::LocalMiss, meta)
-          end
-          return Loaded.new(path, make_entry(path, s[2]), nil)
+          token = @cache_adapter.try(&.on_seed_hit(path, s[0], s[1], s[2]))
+          return Loaded.new(path, make_entry(path, s[2]), nil, token)
         end
+      end
+      if adapter = @cache_adapter
+        items, words, did_parse, token = adapter.load_file(
+          path,
+          library_path?(path),
+          ->(text : String) { parse_and_lower(parser, text) },
+          ->(text : String) { Index.words(text) },
+        )
+        @parsed.add(1) if did_parse
+        return Loaded.new(path, make_entry(path, items), words, token)
       end
       @parsed.add(1)
-      store = @store
-      if store && store.global?(path)
-        # Global entries are shared between checkouts: unchanged by size
-        # and mtime (no read), else validated by content. Stat before
-        # reading: a write in between makes the next lookup miss.
-        info = File.info(path)
-        mtime = Cache::Local.mtime(info)
-        if library_path?(path) && (tree = store.lookup_unchanged(path, info.size, mtime))
-          @parsed.sub(1)
-          return Loaded.new(path, make_entry(path, tree), nil, Cached::GlobalHit)
-        end
-        text = File.read(path)
-        words = library_path?(path) ? nil : Index.words(text)
-        hash = StableHash.hash(text)
-        if tree = store.lookup(path, text.bytesize.to_i64, hash)
-          @parsed.sub(1)
-          return Loaded.new(path, make_entry(path, tree), words, Cached::GlobalHit)
-        end
-        meta = Cache::FileMeta.new(path, text.bytesize.to_i64, mtime, hash)
-        return Loaded.new(path, make_entry(path, parse_and_lower(parser, text)), words, Cached::GlobalMiss, meta)
-      end
-      if local = @local
-        # Local entries: size + mtime, so a hit doesn't read the file.
-        # Stat before reading: a write in between makes the next lookup miss.
-        info = File.info(path)
-        if hit = local.lookup(path, info)
-          @parsed.sub(1)
-          return Loaded.new(path, make_entry(path, hit.tree), hit.words, Cached::LocalHit)
-        end
-        text = File.read(path)
-        words = library_path?(path) ? nil : Index.words(text)
-        meta = Cache::FileMeta.new(path, info.size, Cache::Local.mtime(info), 0_u64)
-        return Loaded.new(path, make_entry(path, parse_and_lower(parser, text)), words, Cached::LocalMiss, meta)
-      end
       text = File.read(path)
       words = library_path?(path) ? nil : Index.words(text)
       Loaded.new(path, make_entry(path, parse_and_lower(parser, text)), words)
@@ -1067,6 +879,10 @@ module Opal::Workspace
     rescue ex
       Log.error(exception: ex) { "failed to index #{path}" }
       Loaded.new(path, nil, nil)
+    end
+
+    protected def self.mtime(info : File::Info) : Int64
+      info.modification_time.to_unix_ns.to_i64
     end
 
     private def parse_and_lower(parser : Syntax::Parser, text : String) : Items::ItemTree
@@ -1080,25 +896,21 @@ module Opal::Workspace
 
     # Hands a loaded file to its cache layer (indexing fiber only).
     private def record_cached(l : Loaded, entry : Entry) : Nil
-      case l.cached
-      in .global_miss? then @store.try(&.record(l.path, l.meta.not_nil!, entry.items))
-      in .local_miss?  then @local.try(&.record(l.path, l.meta.not_nil!, entry.items, l.words))
-      in .local_hit?   then @local.try(&.use(l.path))
-      in .global_hit?, .none?
+      if (adapter = @cache_adapter) && (token = l.cache_token)
+        adapter.commit(token, entry.items, l.words)
       end
     end
 
     # Writes cache entries of files indexed since the last flush (after
     # `#load`, and at shutdown for files indexed later).
     def flush_cache : Nil
-      @store.try(&.flush)
-      @local.try(&.flush)
+      @cache_adapter.try(&.flush)
     end
 
     # Writes newly persisted depth-0 macro expansion packs (after the
     # initial `#def_map` build).
     def flush_expansion_cache : Nil
-      @store.try(&.flush_expansions)
+      @cache_adapter.try(&.flush_expansions)
     end
 
     # Re-lowers an open/changed file from its current VFS state. Returns true
@@ -1500,8 +1312,8 @@ module Opal::Workspace
           persistent_hits: @expansion_cache.persistent_hits,
         },
         built_def_maps: built,
-        store_cache:    @store.try(&.memory_stats),
-        local_cache:    @local.try(&.memory_stats),
+        store_cache:    @cache_adapter.try(&.store_memory_stats),
+        local_cache:    @cache_adapter.try(&.local_memory_stats),
       }
     end
 

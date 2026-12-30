@@ -2,6 +2,7 @@ require "../items"
 require "../text/stable_hash"
 require "../semantics/def_map"
 require "../compiler/exporter"
+require "./index"
 
 module Opal::Workspace
   # Opt-in passive telemetry collected during `CompilerFacts#apply` to surface
@@ -808,6 +809,70 @@ module Opal::Workspace
       end
       stop = offset + 1 if stop == offset && offset < bytes.size
       TextRange.new(offset, stop)
+    end
+  end
+
+  # Native extension attaching `CompilerFacts` onto `Workspace::Index` via
+  # `Index#on_def_map_built` and `Index#invalidate_maps`. Loaded only by the
+  # native/LSP entrypoints so `core.cr` and `ide.cr` stay compiler-free.
+  class Index
+    @facts : CompilerFacts? = nil
+    @stdlib_facts : CompilerFacts? = nil
+    @facts_hook_installed = false
+    # Members added from compiler facts in the last built DefMap.
+    getter fact_members = 0
+    property facts_delta : FactsDelta? = nil
+    property on_facts_delta : Proc(FactsDelta, Nil)? = nil
+
+    def facts : CompilerFacts
+      @facts ||= CompilerFacts.new
+    end
+
+    # Replaces the compiler facts; rebuilds the DefMaps when they changed.
+    def facts=(facts : CompilerFacts) : Nil
+      return if facts == self.facts
+      @facts = facts
+      install_facts_hook
+      invalidate_maps(UpdateReason::InvalidateCompilerFacts)
+    end
+
+    # The stdlib's compiler facts (`Compiler::StdlibExport`), shared by
+    # the indexes of one stdlib and target. Applied before the entry
+    # facts.
+    def stdlib_facts : CompilerFacts
+      @stdlib_facts ||= CompilerFacts.new
+    end
+
+    def stdlib_facts=(facts : CompilerFacts) : Nil
+      return if facts == self.stdlib_facts
+      @stdlib_facts = facts
+      install_facts_hook
+      invalidate_maps(UpdateReason::InvalidateStdlibFacts)
+    end
+
+    private def install_facts_hook : Nil
+      return if @facts_hook_installed
+      @facts_hook_installed = true
+      on_def_map_built { |candidate, visible| apply_compiler_facts(candidate, visible) }
+    end
+
+    private def apply_compiler_facts(candidate : Semantics::DefMap, visible : Set(FileId)) : Nil
+      f = @facts
+      sf = @stdlib_facts
+      return if (f.nil? || f.empty?) && (sf.nil? || sf.empty?)
+      delta = @facts_delta || (@on_facts_delta ? FactsDelta.new(detailed: false) : nil)
+      tree_for = delta ? ->(id : FileId) { entry?(id).try(&.items) } : nil
+      path_for = delta && delta.detailed? ? ->(id : FileId) { VFS.path_for(@vfs.uri(id)) } : nil
+      elapsed = Time.measure do
+        file_id = ->(path : String) { @vfs.id_for(VFS.uri_for(path)) }
+        stdlib_added = sf ? sf.apply(candidate, file_id, ->saved_text(String), visible, delta: delta, file_tree: tree_for, file_path: path_for, producer: "stdlib") : 0
+        project_added = f ? f.apply(candidate, file_id, ->saved_text(String), visible, delta: delta, file_tree: tree_for, file_path: path_for, producer: "project") : 0
+        @fact_members = stdlib_added + project_added
+      end
+      if d = delta
+        @on_facts_delta.try &.call(d)
+      end
+      Log.debug { "applied compiler facts: #{@fact_members} members in #{elapsed.total_milliseconds.round(1)}ms" }
     end
   end
 end
