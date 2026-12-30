@@ -131,9 +131,9 @@ module Opal::Types
       # Built-in pseudo-methods.
       case name
       when "as"
-        return e.type_text.try { |t| parse_type(t, e) } || @table.unknown
+        return e.type_text.try { |t| @table.virtualize(parse_type(t, e)) } || @table.unknown
       when "as?"
-        return e.type_text.try { |t| @table.nilable(parse_type(t, e)) } || @table.unknown
+        return e.type_text.try { |t| @table.nilable(@table.virtualize(parse_type(t, e))) } || @table.unknown
       when "is_a?", "nil?", "responds_to?", "==", "!=", "===", "<", ">", "<=", ">=", "!"
         if name.in?("is_a?", "nil?", "responds_to?")
           return @table.named!("Bool")
@@ -841,12 +841,59 @@ module Opal::Types
       @table.each_member(receiver_type) do |member|
         t = @table[member]
         next if t.kind.unknown? || t.kind.pending? || t.kind.no_return?
-        decl_incomplete ||= member_declarations_incomplete?(t)
-        before = groups.size
-        too_many = append_member_groups(groups, member, t, name, allow_private_macro)
-        uncovered += 1 if groups.size == before && !too_many && !t.kind.type_param?
+        targets = runtime_receivers(member, name)
+        decl_incomplete = true unless targets
+        (targets || [member]).each do |target|
+          tt = @table[target]
+          decl_incomplete ||= member_declarations_incomplete?(tt)
+          before = groups.size
+          capped = append_member_groups(groups, target, tt, name, allow_private_macro)
+          decl_incomplete ||= capped
+          uncovered += 1 if groups.size == before && !capped && !tt.kind.type_param?
+        end
       end
       {without_redefined(groups), uncovered, decl_incomplete}
+    end
+
+    # Bound traversal itself, including abstract nodes. Never dispatch
+    # just a prefix of the hierarchy. A nil result retains the declaration
+    # for navigation but prevents a claim of complete coverage.
+    private def runtime_receivers(member : TyId, name : String) : Array(TyId)?
+      t = @table[member]
+      meta = t.kind.metaclass?
+      t = @table[t.args.first] if meta
+      return [member] unless t.virtual
+      root = t.def_id.not_nil!
+      # Abstract roots without this declaration use the existing
+      # implementation search. Its candidates are useful for navigation
+      # even when a standalone body lacks call-site restrictions.
+      return nil if !meta && map.abstract?(root) && map.lookup_member(root, name).empty?
+      queue = [root]
+      targets = [] of TyId
+      queue.each do |d|
+        map.subtypes(d).each do |child|
+          next if queue.includes?(child)
+          return nil if queue.size > MAX_VIRTUAL
+          queue << child
+        end
+        next if map.abstract?(d)
+        args = t.args
+        if d != root
+          params = @table.owner_type_params(d)
+          inherited = @table.generic_bindings_for(d, params, root)
+          bound = {} of TyId => TyId
+          @table.owner_type_params(root).each_with_index do |p, i|
+            actual = args[i]? || return nil
+            pattern = inherited[p]? || return nil
+            Subst.unify(@table, pattern, actual, bound)
+          end
+          args = params.map { |p| bound[p]? || return nil }
+          next unless @table.owner_type_params(root).each_with_index.all? { |p, i| Subst.apply(@table, inherited[p], bound) == t.args[i] }
+        end
+        exact = @table.named(d, args)
+        targets << (meta ? @table.metaclass(exact) : exact)
+      end
+      targets.empty? ? nil : targets
     end
 
     private def member_declarations_incomplete?(t : Ty) : Bool
@@ -1249,6 +1296,11 @@ module Opal::Types
       owner = map[m.owner]
       self_t = c.self_type
       text = sig.return_type
+      # A capped hierarchy may still inherit a single body. An override
+      # without a shared contract cannot establish a result for all targets.
+      if @table[self_t].virtual && text.nil? && (sig.is_abstract || overridden_below?(c))
+        return nil
+      end
       if text.nil? && sig.is_abstract
         # An abstract def without a return type returns what its
         # implementations in concrete subtypes do.
@@ -1307,12 +1359,13 @@ module Opal::Types
       ret = TypeExprParser.parse(text, @table, m.owner, tparams, self_t, file: m.site.file)
       # `def f : Void` returns nil (the compiler's `Void` return).
       return nil_t if ret == @table.void
-      declared = Subst.apply(@table, ret, free_var_bindings(c, block_ret))
+      declared = Subst.apply(@table, @table.virtualize(ret), free_var_bindings(c, block_ret))
       return nil if still_open?(declared, c)
       # An abstract def with an annotation narrows to the join of its
       # implementations' returns when the annotation could be narrowed
       # (`abstract def area : Number` with Float64 impls gives Float64);
       # otherwise the annotation.
+      return declared if @table[self_t].virtual
       if sig.is_abstract
         if narrowed_by_body?(declared) && (vr = virtual_return(c, block_ret)) &&
            !@table.unknown?(vr) && !still_open?(vr, c) && !bare_generic?(vr) &&
@@ -1488,15 +1541,14 @@ module Opal::Types
 
     # Whether a descendant of the receiver's type overrides the called
     # def (own defs, included modules, reopenings and macro-generated
-    # overrides count). Inference does not tell an exact receiver from a
-    # virtual one, and an override's body may return another subtype of
-    # the annotation; the annotation covers all of them.
+    # overrides count). Exact runtime targets can narrow independently.
     private def overridden_below?(c : CallCandidate) : Bool
       # A top-level def has no receiver to override it through; its call
       # sites bind an unknown self type.
       return false if c.match.owner == Semantics::DefMap::PROGRAM
       recv = @table[c.self_type]
       return true unless recv.kind.named?
+      return false unless recv.virtual || map[recv.def_id.not_nil!].kind.module?
       name = c.match.site.item.name
       class_side = !!(c.match.site.item.signature.try(&.receiver) || c.match.class_method)
       key = class_side ? "self.#{name}" : name
@@ -1652,7 +1704,7 @@ module Opal::Types
     ) : Bool
       pscope = @table.param_scope(m.owner, sig.free_vars, m.site.item.object_id)
       raw = TypeExprParser.parse(rtext, @table, m.owner, pscope, body_self, file: m.site.file)
-      raw == t
+      @table.virtualize(raw) == t
     end
 
     private def infer_summary_node(

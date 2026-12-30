@@ -85,7 +85,7 @@ module Opal::Types
                     v = TypeExprParser.parse(d, table, anc, info.type_params, file: site.file)
                     table.unknown?(v) ? value_text_type(d, table, anc, info.type_params, source_loader: source_loader, file: site.file) : v
                   end
-              types << t unless table.unknown?(t)
+              types << table.virtualize(t) unless table.unknown?(t)
             end
           end
         end
@@ -96,7 +96,7 @@ module Opal::Types
             site.item.signature.try &.params.each do |p|
               next unless p.name == name && (r = p.restriction)
               t = TypeExprParser.parse(r, table, anc, info.type_params, file: site.file)
-              types << t unless table.unknown?(t)
+              types << table.virtualize(t) unless table.unknown?(t)
             end
           end
         end

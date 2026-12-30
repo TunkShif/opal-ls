@@ -359,7 +359,7 @@ module Opal::Types
           TypeExprParser.parse(target, @table, info.namespace || Semantics::DefMap::PROGRAM, file: site.file)
         end
       end
-      @table.named(def_id, args)
+      @table.named(def_id, args.empty? ? args : args.map { |arg| @table.virtualize(arg) })
     end
 
     # The alias item *path* names (not followed), if it is one.
@@ -773,7 +773,7 @@ module Opal::Types
         bindings[id]? || id
       when .named?
         return id if t.args.empty?
-        table.named(t.def_id.not_nil!, t.args.map { |a| apply(table, a, bindings) })
+        table.named(t.def_id.not_nil!, t.args.map { |a| apply(table, a, bindings) }, virtual: t.virtual)
       when .union?
         table.union(t.args.map { |a| apply(table, a, bindings) })
       when .tuple?

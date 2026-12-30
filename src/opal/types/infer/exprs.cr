@@ -295,7 +295,7 @@ module Opal::Types
       when .array_node?
         elem = e.type_text.try { |t| parse_type(t, e) } || (elems.empty? ? @table.unknown : union_or_unknown(elems))
         return @table.pending if e.type_text.nil? && elem == @table.pending
-        @table.named!("Array", [elem])
+        @table.named!("Array", [@table.virtualize(elem)])
       when .hash_node?
         if k = e.type_text
           @table.named!("Hash", [parse_type(k, e), e.type_text2.try { |v| parse_type(v, e) } || @table.unknown])
@@ -915,7 +915,7 @@ module Opal::Types
       end
       @declared_local_cache.fetch(b) do
         t = parse_type(r)
-        @declared_local_cache[b] = @table.unknown?(t) ? nil : t
+        @declared_local_cache[b] = @table.unknown?(t) ? nil : @table.virtualize(t)
       end
     end
 

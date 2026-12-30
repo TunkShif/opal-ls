@@ -387,6 +387,90 @@ describe Types::Infer do
     type_of_local(r, "i").should eq "Box(Int32)"
   end
 
+  it "separates exact, cast, restricted and merged receivers across summary calls" do
+    r = infer(<<-CR, 3)
+      class Parent
+        def value : Number
+          1
+        end
+      end
+      class Child < Parent
+        def value : Number
+          1.0
+        end
+      end
+      def read(x : Parent)
+        x.value
+      end
+      def test(x : Parent, flag : Bool)
+        exact = read(Parent.new)
+        cast = read(Parent.new.as(Parent))
+        restricted = x.value
+        merged = (flag ? Parent.new : Child.new).value
+        leaf = Child.new.value
+      end
+      CR
+    type_of_local(r, "exact").should eq "Int32"
+    type_of_local(r, "leaf").should eq "Float64"
+    %w(cast restricted merged).each do |name|
+      type_of_local(r, name).split(" | ").sort.should eq %w(Float64 Int32)
+    end
+  end
+
+  it "binds inherited generic parameters and ranks each runtime overload" do
+    r = infer(<<-CR, 3)
+      class Parent(T)
+        def value(x : T); x; end
+        def value(x : Bool); false; end
+      end
+      class Child(T) < Parent(T)
+        def value(x : T); "changed"; end
+      end
+      def test(p : Parent(Int32))
+        varied = p.value(1)
+        fixed = p.value(true)
+      end
+      CR
+    type_of_local(r, "varied").split(" | ").sort.should eq %w(Int32 String)
+    type_of_local(r, "fixed").should eq "Bool"
+  end
+
+  it "dispatches extended methods on merged metaclasses while retaining exact class calls" do
+    r = infer(<<-CR, 2)
+      class Parent
+        def self.value : Number; 1; end
+      end
+      module Methods
+        def value : Number; 1.0; end
+      end
+      class Child < Parent
+        extend Methods
+      end
+      def test(flag : Bool)
+        exact = Parent.value
+        varied = (flag ? Parent : Child).value
+      end
+      CR
+    type_of_local(r, "exact").should eq "Int32"
+    type_of_local(r, "varied").split(" | ").sort.should eq %w(Float64 Int32)
+  end
+
+  it "keeps an exact result when virtual dispatch exceeds the descendant budget" do
+    children = (1..10).map { |i| "class Child#{i} < Parent; def value; 1.0; end; end" }.join("\n")
+    r = infer(<<-CR, 11)
+      class Parent
+        def value; 1; end
+      end
+      #{children}
+      def test(x : Parent)
+        exact = Parent.new.value
+        broad = x.value
+      end
+      CR
+    type_of_local(r, "exact").should eq "Int32"
+    type_of_local(r, "broad").should eq "?"
+  end
+
   it "keeps the annotation when a subclass overrides the def" do
     r = infer(<<-CR, 2)
       abstract class Storage

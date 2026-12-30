@@ -538,7 +538,7 @@ module Opal::Types
         ty = if given_known
                given.not_nil!
              elsif r = b.restriction
-               parse_type(r)
+               @table.virtualize(parse_type(r))
              else
                @table.unknown
              end

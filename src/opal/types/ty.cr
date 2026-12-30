@@ -44,8 +44,9 @@ module Opal::Types
     getter def_scope : UInt64
     # Integer value for `TyKind::Number`; 0 for all other kinds.
     getter number : Int64
+    getter virtual : Bool
 
-    def initialize(@kind, @def_id = nil, @args = EMPTY_ARGS, @names = EMPTY_NAMES, @param = nil, @def_scope = 0_u64, @number = 0_i64)
+    def initialize(@kind, @def_id = nil, @args = EMPTY_ARGS, @names = EMPTY_NAMES, @param = nil, @def_scope = 0_u64, @number = 0_i64, @virtual = false)
     end
   end
 
@@ -129,7 +130,7 @@ module Opal::Types
         metaclass(truncate_depth(inner, next_max))
       when .named?
         return id if t.args.empty?
-        named(t.def_id.not_nil!, t.args.map { |a| truncate_depth(a, max_depth - 1) })
+        named(t.def_id.not_nil!, t.args.map { |a| truncate_depth(a, max_depth - 1) }, virtual: t.virtual)
       when .tuple?
         tuple(t.args.map { |a| truncate_depth(a, max_depth - 1) })
       when .named_tuple?
@@ -147,11 +148,30 @@ module Opal::Types
       args.map { |a| truncate_depth(a, MAX_TYPE_DEPTH - 1) }
     end
 
-    def named(def_id : Semantics::TypeId, args = EMPTY_ARGS) : TyId
-      if args.empty?
+    def named(def_id : Semantics::TypeId, args = EMPTY_ARGS, *, virtual = false) : TyId
+      if args.empty? && !virtual
         return @bare_named[def_id] ||= intern(Ty.new(TyKind::Named, def_id, EMPTY_ARGS))
       end
-      intern(Ty.new(TyKind::Named, def_id, cap_args(args)))
+      intern(Ty.new(TyKind::Named, def_id, cap_args(args), virtual: virtual))
+    end
+
+    # A restriction admits descendants, while a constructor produces an
+    # exact instance. Keep that distinction on the inner type of Foo.class.
+    def virtualize(id : TyId) : TyId
+      t = self[id]
+      case t.kind
+      when .named?
+        d = t.def_id.not_nil!
+        return id if t.virtual || !class_or_struct?(d)
+        return id if !@def_map.abstract?(d) && (@def_map[d].kind.struct? || @def_map.subtypes(d).empty?)
+        named(d, t.args, virtual: true)
+      when .metaclass?
+        metaclass(virtualize(t.args.first))
+      when .union?
+        union(t.args.map { |m| virtualize(m) })
+      else
+        id
+      end
     end
 
     # Looks a stdlib/top-level type up by name (`String`, `Int32`, `Nil`).
@@ -303,8 +323,8 @@ module Opal::Types
         t2 = members[idx]
         merged = false
         combined.each_with_index do |t1, i|
-          if (l = lca(t1, t2)) && virtual_root?(l)
-            combined[i] = l
+          if (l = lca(t1, t2)) && (virtual_root?(l) || covers_virtual?(t1, l) || covers_virtual?(t2, l))
+            combined[i] = virtualize(l)
             merged = true
             break
           end
@@ -312,6 +332,14 @@ module Opal::Types
         combined << t2 unless merged
       end
       combined
+    end
+
+    # Number itself covers Float64, even though two numeric siblings
+    # deliberately remain a union.
+    private def covers_virtual?(member : TyId, ancestor : TyId) : Bool
+      t = self[member]
+      t = self[t.args.first] if t.kind.metaclass?
+      t.virtual && virtualize(ancestor) == member
     end
 
     # Can take part in ancestor merging: a named class, struct or module,
