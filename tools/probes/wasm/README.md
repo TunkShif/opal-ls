@@ -1,0 +1,98 @@
+# WASM session probe
+
+Run this one-shot check in an isolated environment. It uses a synthetic
+two-file project, no stdlib, a search path containing only the project’s lib
+directory and a fixed Linux analysis triple. The native and WASM runs should
+give the same answers. A full stdlib, browser compatibility, heap stability
+and the production bridge need separate tests.
+
+## Inputs
+
+- Native reference compiler Crystal 1.22.3. Use the repo's vendored C libraries.
+- Cross-compiler [sol-vin/crystal](https://github.com/sol-vin/crystal/tree/40e4003db3d4938905545bd2e48ce7328d02c65c)
+  at 40e4003db3d4938905545bd2e48ce7328d02c65c built against LLVM 24.0.0.
+  Verify with `"$CROSS" --version`. The fork's `src/raise.cr` traps on LLVM 23.
+- [Wavellite toolchain-sdk](https://github.com/sol-vin/wavellite/releases/tag/toolchain-sdk)
+  Linux x86_64 compiler archive SHA-256
+  `de2a31c15ca3489b26ec87666092c66a814862dbb6e7b96240183ec08c298b61`.
+  SDK `llvm-24-emscripten-sdk-emsdk-6.0.12.tar.zst` SHA-256
+  `3e208f6ecc220675f037cfcdce04c04e48ab0a9b8d81107f3dbeefcd52473410`.
+  Only the non-threaded runtime archives are needed from the second download.
+- Emscripten 6.0.12. The local probe image included LLVM 24 host libraries
+  on top of `emscripten/emsdk@sha256:77638e6c215a65f25a704c0c831d5c2463a8c0468a58c6cb82489dbe621dfa05`.
+  Check the compiler's dynamic dependencies separately.
+- [libyaml 0.2.5](https://pyyaml.org/download/libyaml/yaml-0.2.5.tar.gz)
+  source SHA-256 `c642ae9b75fee120b2d96c712538bd2cf283228d2337df2cf2988e3c02678ef4`.
+
+## Apple Silicon
+
+The Linux binary needs x86-64-v3. Rosetta rejected it on the test machine.
+The working fallback used Ubuntu 26.04 arm64 QEMU user mode with
+`qemu-x86_64 -cpu max -L /path/to/amd64-sysroot` and the Linux compiler.
+The sysroot needs the ELF loader, libLLVM.so.24.0 and all dependencies from
+`ldd`. QEMU from Ubuntu 24.04 crashed reading /proc/self/maps.
+
+For a native compiler, test a private arm64 build of LLVM 24 with
+`-DLLVM_TARGETS_TO_BUILD="AArch64;WebAssembly"` and point the fork's
+`LLVM_CONFIG` at its llvm-config when building the compiler with host
+Crystal. Candidate LLVM revision `46a4d89434f409f4f9e0912592ea1d1556ab1304`
+reports 24.0.0git. This route is unverified. Check the version gate,
+both backends and the tests below before adopting it. Keep the native Opal
+toolchain unchanged.
+
+## Run from the repository root
+
+Use absolute paths for the scratch directory `D`, extracted compiler
+directory `FORK`, cross-compiler executable or wrapper `CROSS`, extracted
+SDK `SDK` and libyaml source `YAML_SRC`. Keep generated files outside the
+source tree. Preserve paths across containers or copy the intermediates.
+
+```sh
+set -eu
+export CRYSTAL_CACHE_DIR=$PWD/.crystal-cache PKG_CONFIG_PATH=$PWD/build/pkgconfig
+P=$PWD/tools/probes/wasm
+mkdir -p "$D"
+crystal run -Dwithout_mt -Dcrystal_tree_sitter_no_init "$P/session.cr" > "$D/native.txt"
+
+ts=$PWD/vendor/tree-sitter/lib
+g=$PWD/vendor/tree-sitter-crystal/src
+emcc -O2 -fPIC -fwasm-exceptions -I"$ts/include" -I"$ts/src" -c "$ts/src/lib.c" -o "$D/ts.o"
+for f in parser scanner; do
+  emcc -O2 -fPIC -fwasm-exceptions -I"$g" -c "$g/$f.c" -o "$D/$f.o"
+done
+(
+  mkdir -p "$D/yaml"
+  cd "$D/yaml"
+  emcc -O2 -fwasm-exceptions -I"$YAML_SRC/include" -DYAML_VERSION_MAJOR=0 \
+    -DYAML_VERSION_MINOR=2 -DYAML_VERSION_PATCH=5 '-DYAML_VERSION_STRING="0.2.5"' \
+    -c "$YAML_SRC"/src/*.c
+  emar rcs "$D/libyaml.a" ./*.o
+)
+
+export CRYSTAL_PATH="$PWD/src:$PWD/lib:$FORK/src"
+for mode in debug release; do
+  opt=
+  if [ "$mode" = release ]; then opt=--release; fi
+  CRYSTAL_CACHE_DIR="$D/cache-$mode" "$CROSS" build "$P/session.cr" $opt \
+    --cross-compile --target=wasm32-unknown-emscripten --single-module --no-debug \
+    --mattr=+mutable-globals,+bulk-memory,+sign-ext,+nontrapping-fptoint \
+    -Dweb -Dwithout_mt -Dwithout_main -Dno_crash_handler -Dcrystal_tree_sitter_no_init \
+    -o "$D/$mode"
+  em++ --js-library "$P/traps.js" -O0 -sASSERTIONS=0 --profiling-funcs \
+    -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 -sMODULARIZE=1 -sINVOKE_RUN=0 \
+    -sNO_EXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 \
+    -sSTACK_SIZE=16777216 -Wl,--gc-sections -sFILESYSTEM=1 \
+    -sEXPORTED_FUNCTIONS=_opal_probe_run --no-entry "$D/$mode.o" "$D/ts.o" \
+    "$D/parser.o" "$D/scanner.o" "$D/libyaml.a" "$SDK"/wasm-deps/nothreads/*.a \
+    -o "$D/$mode.js"
+  wasm-opt --all-features --metrics "$D/$mode.wasm" -o /dev/null
+  node "$P/verify.cjs" "$D/$mode" "$D/native.txt"
+done
+```
+
+Use the SDK's upstream/bin directory for wasm-opt. Keep the linker at -O0
+in both runs to isolate Crystal optimization. The script checks the Node
+engine's module validation, nested exception recovery, hover before and
+after 100 edits and collection, definition count, token count, hint count
+and clean diagnostics. Fiber switches throw immediately. A successful run
+prints `WASM session matches native output`.

@@ -72,22 +72,27 @@ starting result was zero findings over 972 files. Investigate any corpus change.
 
 ## Validate the browser toolchain · #90
 
-The native host reports Crystal 1.22.3 and LLVM 23.1.8. emcc is absent from
-the host PATH. The earlier #90 probe used Docker. Keep the cross-build isolated
-and record compiler revision, LLVM version, SDK image digest and archive flags.
-Start from sol-vin/crystal at 40e4003 and emsdk 6.0.12, rebuilding the fork
-against LLVM 24. Repeat the earlier probes before committing to the bridge.
+Keep stock Crystal 1.22.3 and LLVM 23.1.8 for native development. The
+[isolated session probe](../../../tools/probes/wasm/README.md) records the
+LLVM 24 compiler, SDK checksums, Apple Silicon options and test commands.
+Use its native output as the reference for the same fixture in Node.
 
-- Check TSNode struct returns, nested raise/rescue recovery and a subsequent
-  successful query. Validate debug and release modules in Node and Binaryen,
-  including the previous MacroTypeRef.resolve_constant_in failure.
-- Exercise macro expansion, repeated open/edit/close, explicit tree disposal
-  and GC under load. Capture compressed size, cold start and steady heap.
-- Once these pass, build src/wasm.cr over src/opal/ide.cr with without_main,
-  without_mt and crystal_tree_sitter_no_init. Use a single worker, MEMFS
-  workspace and stdlib, and a versioned JSON bridge for init/open/change/close/query.
-  Specify buffer ownership, error envelopes and document revisions. Compare
-  native and WASM answers on the same fixture before adding editor bindings.
+1. Validate both Crystal optimization modes with Binaryen and Node, including
+   the previous MacroTypeRef.resolve_constant_in failure. Keep the linker
+   settings fixed. Require nested exception recovery and a successful query
+   after collection. Trap unexpected fiber switches.
+2. Before designing the bridge, repeat open/edit/close across multiple files
+   with a mounted stdlib. Compare diagnostic creation and clearing, completion,
+   references, definition locations and UTF-16 conversion against native.
+   Exercise parser disposal and measure cold start, compressed assets and
+   retained heap across batches. Separate compiler optimization from link
+   optimization. Compare source-only startup with cached declarations only
+   after establishing this baseline.
+3. Once these checks pass, build src/wasm.cr over src/opal/ide.cr with
+   without_main, without_mt and crystal_tree_sitter_no_init. Keep one worker
+   and use MEMFS for workspace and stdlib. Define a versioned JSON interface
+   for init/open/change/close/query with explicit buffer ownership, structured
+   errors and document revisions. Run the same tests through the bridge.
 
 ## Deliver the interactive showcase · #19
 
