@@ -1,8 +1,6 @@
-class MathDemo
-  def self.double(n : Int32) : Int32
-    n * 2
-  end
+def double(n : Int32) : Int32
+  n * 2
 end
 
-result = MathDemo.double("not a number")
+result = double("not a number")
 puts result
