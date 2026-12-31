@@ -47,6 +47,27 @@ The step is expected to fail on 40e4003. Its failure propagates to the job,
 and `wasm-closure-evidence` preserves the LLVM IR and module for diagnosis.
 This test alone cannot establish full session release compatibility.
 
+## Worker boundary replay
+
+The [v1 contract](../../../docs/dev/design/wasm-bridge.md) is exercised by
+a separate module. From the repository root, after building the session
+probe, use the same scratch directory and compiler environment. The native
+runner expects the staged stdlib at `$D/stdlib`.
+
+```sh
+crystal build -Dwithout_mt -Dcrystal_tree_sitter_no_init tools/probes/wasm/bridge.cr -o "$D/native-bridge"
+node tools/probes/wasm/bridge.cjs native "$D"
+bash tools/probes/wasm/compile.sh "$D" bridge
+# Inside the pinned SDK image with the repo as working directory
+bash tools/probes/wasm/link.sh "$D" bridge
+```
+
+The native run saves expected JSON responses. The link step uses the
+session probe's C objects, validates the WASM module and runs the Node
+replay. To repeat from the workflow artifact, place the matching stdlib
+sources in `build/wasm/stdlib` and run
+`node tools/probes/wasm/bridge.cjs wasm "$PWD/build/wasm"`.
+
 ## Inputs
 
 - Local reference compiler Crystal 1.22.3. Use the repo's vendored C libraries.

@@ -90,7 +90,8 @@ Use its native output as the reference for the same fixture in Node.
    after establishing this baseline.
 3. Once these checks pass, build src/wasm.cr over src/opal/ide.cr with
    without_main, without_mt and crystal_tree_sitter_no_init. Keep one worker
-   and use MEMFS for workspace and stdlib. Define a versioned JSON interface
+   and use MEMFS for workspace and stdlib. Follow the experimental
+   [worker contract](wasm-bridge.md)
    for init/open/change/close/query with explicit buffer ownership, structured
    errors and document revisions. Run the same tests through the bridge.
 

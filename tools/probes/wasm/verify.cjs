@@ -33,17 +33,11 @@ function mountStdlib(mem, root) {
   console.log("METRIC files=%d bytes=%d mount_ms=%d", files, bytes, performance.now() - start);
 }
 
-async function verify(prefix, baseline, stdlib) {
+async function loadModule(prefix, stdlib, output) {
   const start = performance.now();
   let memory;
   const bytes = fs.readFileSync(prefix + ".wasm");
   const module = new WebAssembly.Module(bytes);
-  const expected = answers(fs.readFileSync(baseline, "utf8"));
-  assert.match(expected, /^recovered\n/);
-  assert.match(expected, /value : Int32/);
-  assert.match(expected, /SESSION_OK$/);
-  if (stdlib) assert.match(expected, /LIFECYCLE_OK/);
-  const output = [];
   const create = require(path.resolve(prefix + ".js"));
   const instance = await create({
     print(line) {
@@ -67,12 +61,25 @@ async function verify(prefix, baseline, stdlib) {
   });
   console.log("METRIC load_ms=%d", performance.now() - start);
   if (stdlib) mountStdlib(instance.FS, stdlib);
+  return { instance, memory };
+}
+
+async function verify(prefix, baseline, stdlib) {
+  const expected = answers(fs.readFileSync(baseline, "utf8"));
+  assert.match(expected, /^recovered\n/);
+  assert.match(expected, /value : Int32/);
+  assert.match(expected, /SESSION_OK$/);
+  if (stdlib) assert.match(expected, /LIFECYCLE_OK/);
+  const output = [];
+  const { instance } = await loadModule(prefix, stdlib, output);
   instance._opal_probe_run();
   assert.equal(answers(output.join("\n")), expected);
   console.log("WASM session matches native output");
 }
 
-verify(...process.argv.slice(2)).catch(error => {
+module.exports = { loadModule };
+
+if (require.main === module) verify(...process.argv.slice(2)).catch(error => {
   console.error(error);
   process.exitCode = 1;
 });

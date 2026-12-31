@@ -4,7 +4,7 @@ set -euo pipefail
 d=${1:?expected absolute scratch path}
 mode=${2:-session}
 case "$mode" in
-  session) flags=() ;;
+  session|bridge) flags=() ;;
   closure) flags=(--release --emit llvm-ir) ;;
   *) exit 2 ;;
 esac

@@ -45,6 +45,8 @@ jobs:
           crystal build -Dwithout_mt -Dcrystal_tree_sitter_no_init tools/probes/wasm/session.cr -o "$D/reference"
           "$D/reference" > "$D/native.txt"
           "$D/reference" "$D/stdlib" | tee "$D/native-full.txt"
+          crystal build -Dwithout_mt -Dcrystal_tree_sitter_no_init tools/probes/wasm/bridge.cr -o "$D/native-bridge"
+          node tools/probes/wasm/bridge.cjs native "$D"
       - name: Install isolated LLVM 24 toolchain
         run: |
           sudo apt-get install -y --no-install-recommends libz3-4 libedit2 libxml2 libpcre2-8-0 zstd
@@ -55,6 +57,11 @@ jobs:
           bash tools/probes/wasm/compile.sh "$D" session
           docker run --rm --network none -v "$PWD:/repo:ro" -v "$D:/probe" -w /repo \
             "$EMSDK" bash tools/probes/wasm/link.sh /probe session
+      - name: Replay native requests across the WASM boundary
+        run: |
+          bash tools/probes/wasm/compile.sh "$D" bridge
+          docker run --rm --network none -v "$PWD:/repo:ro" -v "$D:/probe" -w /repo \
+            "$EMSDK" bash tools/probes/wasm/link.sh /probe bridge
       - uses: actions/upload-artifact@v7
         with:
           name: wasm-session-probe
@@ -67,6 +74,10 @@ jobs:
             build/wasm/compiler.txt
             build/wasm/lifecycle.txt
             tools/probes/wasm/verify.cjs
+            tools/probes/wasm/bridge.cjs
+            build/wasm/bridge.js
+            build/wasm/bridge.wasm
+            build/wasm/bridge.json
       - name: Verify optimized closure calls
         if: inputs.check_release
         run: |
