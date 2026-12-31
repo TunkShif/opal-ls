@@ -96,3 +96,37 @@ engine's module validation, nested exception recovery, hover before and
 after 100 edits and collection, definition count, token count, hint count
 and clean diagnostics. Fiber switches throw immediately. A successful run
 prints `WASM session matches native output`.
+
+## LLVM 24 validation results
+
+The single-worker session matched native output on Node 24.19.0 and 26.15.1
+with default Crystal optimization. Relinking the same object at -O2 passed
+both engines and reduced the gzipped module from 8,252,479 to 5,161,287
+bytes. These figures exclude the JS loader and stdlib.
+
+Crystal `--release` with the linker at -O0 produced invalid WebAssembly.
+The initial session fixture failed in `DefMapBuilder#non_empty_macro_body_in?`.
+Two calls to the same loader supplied three and four arguments respectively.
+Node required four. Binaryen rejected the first call with an empty stack.
+Keep this gate open even when the link-only optimization passes.
+
+### Standalone regression check
+
+Use the same cross-compile command with `closure.cr` in place of `session.cr`.
+At link time keep the Crystal object and libgc.a as the only object and
+archive inputs. Run Binaryen and check the module directly without the
+session comparison script.
+
+```sh
+node -e 'new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]))' "$D/$mode.wasm"
+```
+
+On fork 40e4003 the captured proc validates without optimization and
+prints `captured` when invoked. With `--release`, Node rejects the call in
+`lookup` with the same three-versus-four argument error. As a control,
+replace the last argument of `Node.new` with `s.name` to remove the capture.
+That variant validates under `--release` and prints `abc`.
+
+Next compare unoptimized and optimized LLVM IR for the proc context and
+struct return arguments. Verify any compiler fix against both variants,
+then repeat the full session matrix before accepting release builds.
