@@ -6,9 +6,35 @@ directory and a fixed Linux analysis triple. The native and WASM runs should
 give the same answers. A full stdlib, browser compatibility, heap stability
 and the production bridge need separate tests.
 
+## GitHub Actions
+
+[WASM readiness](../../../.github/workflows/wasm.yml) runs manually or via
+`workflow_call` on Ubuntu 24.04 x86_64. Use this workflow for the eventual
+browser target build. Keep the current one-shot session artifact separate
+from any distributable browser module. The workflow has read-only repository
+access and publishes no releases.
+
+The native reference uses the repository's Crystal setup action. The cross
+compiler, SDK, libLLVM and libyaml downloads are checksum verified. The
+snapshot libLLVM package can disappear from the LLVM apt mirror. If it
+does, verify a replacement with the compiler and both probes before updating
+its URL and digest in `setup.sh`.
+
+The default job uses the fork's default optimization and em++ -O2. Download
+`wasm-session-probe` and run the following from its extracted root with Node 24.
+
+```sh
+node tools/probes/wasm/verify.cjs build/wasm/session build/wasm/native.txt
+```
+
+Enable `check_release` to additionally test the optimized closure reproducer.
+The step is expected to fail on 40e4003. Its failure propagates to the job,
+and `wasm-closure-evidence` preserves the LLVM IR and module for diagnosis.
+This test alone cannot establish full session release compatibility.
+
 ## Inputs
 
-- Native reference compiler Crystal 1.22.3. Use the repo's vendored C libraries.
+- Local reference compiler Crystal 1.22.3. Use the repo's vendored C libraries.
 - Cross-compiler [sol-vin/crystal](https://github.com/sol-vin/crystal/tree/40e4003db3d4938905545bd2e48ce7328d02c65c)
   at 40e4003db3d4938905545bd2e48ce7328d02c65c built against LLVM 24.0.0.
   Verify with `"$CROSS" --version`. The fork's `src/raise.cr` traps on LLVM 23.
@@ -127,6 +153,10 @@ prints `captured` when invoked. With `--release`, Node rejects the call in
 replace the last argument of `Node.new` with `s.name` to remove the capture.
 That variant validates under `--release` and prints `abc`.
 
-Next compare unoptimized and optimized LLVM IR for the proc context and
-struct return arguments. Verify any compiler fix against both variants,
+With `--emit llvm-ir`, the unoptimized lookup calls through a function
+pointer with either Site alone or context plus Site. The optimized IR
+inlines the non-null context branch. The null branch directly calls the
+capturing function with Site alone even though its definition requires
+context plus Site. This mismatch is present before linking and accounts for
+the missing WebAssembly argument. Verify any compiler fix against both variants,
 then repeat the full session matrix before accepting release builds.
