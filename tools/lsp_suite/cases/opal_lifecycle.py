@@ -73,7 +73,7 @@ def _run_cache_native_two_pass(
 
 
 def _run_facts_native(s: SuiteSession) -> None:
-    """Semantic assertions on tools/fixtures/facts with compiler facts disabled."""
+    """Semantic assertions on tools/fixtures/facts."""
     f = "src/app.cr"
     s.check_hover("hover a (Color::Red.to_i8) native", f, (14, 0), expect_type="Int8")
     s.check_hover("hover to_i8 native", f, (14, 16), expect_type="Int8")
@@ -90,7 +90,7 @@ def _run_facts_native(s: SuiteSession) -> None:
 
 
 def _run_factbodies_native(s: SuiteSession) -> None:
-    """Semantic assertions on tools/fixtures/factbodies with compiler facts disabled."""
+    """Semantic assertions on tools/fixtures/factbodies."""
     f = "src/app.cr"
     s.check_hover("hover s (delegate body) native", f, (16, 0), expect_type="Int32")
     s.check_hover("hover w ({% for %} body) native", f, (17, 0), expect_type="Int32")
@@ -99,7 +99,7 @@ def _run_factbodies_native(s: SuiteSession) -> None:
     s.check_hover("hover block arg i native", f, (18, 14), expect_type="Int32")
 
 
-# Native-only semantic & persistent-cache suites (run with compiler facts disabled).
+# Native-only semantic & persistent-cache suites (run).
 register_suite(
     SuiteSpec(
         "cache_native",

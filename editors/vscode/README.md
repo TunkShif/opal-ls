@@ -17,7 +17,7 @@ Standalone VS Code extension for [Crystal](https://crystal-lang.org) powered by 
 
 ## Requirements
 
-- The `crystal` executable on `PATH` (or configured via `opal.compiler.path` / `CRYSTAL` in `opal.server.env`).
+- For stdlib discovery and formatting, provide the `crystal` executable on `PATH` (or configured via `opal.compiler.path` / `CRYSTAL` in `opal.server.env`).
 - Disable `crystal-lang-tools.crystal-lang` if installed so its compiler-based hover/definition/problem providers don't compete with Opal.
 
 ## Development

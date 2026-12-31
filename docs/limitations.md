@@ -1,7 +1,7 @@
 # Known limitations
 
-- Diagnostics describe the last saved version of a file, because the
-  compiler reads from disk.
+- Diagnostics cover open buffers. Errors that depend on whole-program
+  specialization may only appear when you build the project.
 - References, rename and call/type hierarchy stay within the project that
   the request starts from.
 - A macro call used as a value (`Slice[1, 2]`, `pp!`) and inline macro
@@ -34,20 +34,9 @@
   the program, when a nested macro call's arguments change, when the macro runs
   `{% skip_file %}`, or when a changed expansion mutates a compile-time
   constant container.
-- Residual compiler facts fill in what owned expansion cannot: undeclared
-  instance variable types (`@x = expr`, `out @x`), macro-generated def bodies
-  that still contain type-dependent macro code (`@def`, `@type.instance_vars`,
-  `typeof`, e.g. `JSON::Serializable`), external/`run`/ECR or fail-closed
-  declaration macros, and remaining stdlib macros that depend on external
-  commands/env or def-body reflection.
-- For fact-only methods and attached-fact bodies (methods typed from the code
-  the last compiler check exported), a body made of macro code (`{% for %}`,
-  `{{ }}`) or of a primitive stub is not exported, and the stdlib export keeps
-  bodies only for headers without a return type, so such a member keeps its
-  annotation or stays untyped. Nothing inside a fact-only, attached-fact, or
-  non-exact synthesized macro body is published (no inlay hints, no outgoing
-  calls). Code written in caller source inside DSL macro blocks (`{{ yield }}`
-  exact-source spans) does publish normal editor features.
+- Unsupported macro inputs and unknown instance variable types can leave
+  generated members or return types unresolved. Inference uses source and
+  native expansions, including available return annotations.
 - Inlay hints don't cover parameters.
 - The server runs on one thread. Long requests yield to others, but requests
   run one at a time.

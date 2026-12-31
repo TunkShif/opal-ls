@@ -58,13 +58,12 @@ def main() -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
 
-    # Reuse one static LSP session for all non-compiler scenarios, and one
-    # compiler-enabled session for diagnostics scenarios.
-    static_scenarios = [s for s in selected if not s.needs_compiler]
-    compiler_scenarios = [s for s in selected if s.needs_compiler]
+    # Diagnostics use a separate project fixture.
+    static_scenarios = [s for s in selected if not s.uses_diagnostic_fixture]
+    diagnostic_scenarios = [s for s in selected if s.uses_diagnostic_fixture]
 
     if static_scenarios:
-        sess = ShowcaseSession(FIXTURES_DIR, compiler=False)
+        sess = ShowcaseSession(FIXTURES_DIR)
         try:
             print(f"Using {sess.binary} (v{sess.version})")
             for sc in static_scenarios:
@@ -79,10 +78,10 @@ def main() -> int:
         finally:
             sess.close()
 
-    if compiler_scenarios:
-        sess = ShowcaseSession(DIAG_FIXTURE_DIR, compiler=True)
+    if diagnostic_scenarios:
+        sess = ShowcaseSession(DIAG_FIXTURE_DIR)
         try:
-            for sc in compiler_scenarios:
+            for sc in diagnostic_scenarios:
                 ts = time.time()
                 summary = sc.fn(sess, args.out_dir)
                 out_file = args.out_dir / sc.output

@@ -129,11 +129,6 @@ changing it. Grammar quirks are in
   `delegate` share a start, so the fact key (`Item#fact_key`) is what
   tells them apart; drop it and they read each other's summaries. Facts
   store `index + 1`, so the first fact is not taken for a source item.
-- A compiler fact's body is parsed as `def <header>` plus the body, in its
-  own text (`Typing#fact_node`). The header is the exporter's text, so it
-  cannot differ from what the parsed signature would rebuild. Ranges in
-  it are offsets into that text, never into the client's file: only its
-  return/yield types may leave.
 - `yield *xs` needed its own lowering: without a `Splat` node the yield
   types were unknown (the argument list is not always an `argument_list`).
   A block's `|*args|` binding collects a tuple of the block's arguments
@@ -205,45 +200,17 @@ changing it. Grammar quirks are in
 - Run headless Neovim with `-n`, or a crashed run leaves swap files that
   block the next one.
 - Neovim's `:e` is didClose + didOpen and drops the server's
-  diagnostics on close; the server must publish them again on didOpen
-  even when it doesn't rerun the compiler.
+  diagnostics on close. Publish them again on didOpen.
 - Clients don't re-request inlay hints/semantic tokens by themselves
-  when server-side knowledge changes (compiler facts); send
+  when server-side settings change. Send
   `workspace/*/refresh` (only if `refreshSupport` was advertised).
 
-## Compiler integration
+## Toolchain and workspace integration
 
-- A method fact's location is the call that expanded the macro
-  (`include Hook`, `make_greet` in the class), not the `def` in the
-  macro body.
-- A fact's body is `m.body.stringify`, an escaped literal, so keep it
-  before the header on the `M` line (a header may contain tabs) and
-  unescape it in `Facts.parse` (Crystal has no `String#unescape`, hence
-  `Exporter.unescape_body`). Macro-land `StringLiteral` supports `==`,
-  `%("")`, `includes?` and `starts_with?` inside `{% %}`, but `next` is an
-  error; filter bodies with those.
-- `m.body` of a primitive def is a comment (`# primitive: int_add`), of an
-  abstract or empty def `""`, and of a `{% for %}` body the loop source.
-  All three are left out of the export: a comment body would summarise as
-  `Nil`.
-- A fact's body only reaches inference when the item is typed: `delegate`'s
-  forwarding overload has no `&block` param, so `CallResolver#bind` lets a
-  block bind a fact whose body yields (`fact_yields?`) and rejects it
-  without one. Both overloads still resolve at one location, so their
-  summaries stay apart through the fact key.
 - `yield *args` has no textual arity: the `do` snippet takes the count
   from the call's yield summary (`Infer#block_arity`), and a block param
   after a splat (`|*a, b|`) counts from the end of the arguments.
-- Errors are JSON on **stderr**; warnings stay text even with `-f json`.
-  Columns are codepoints. "expanding macro" frames point to the call site.
-  Exporter `puts` output goes to stdout.
-- `--stdin-filename` replaces only the main file, so compiler results
-  describe saved files.
-- `tool expand` ignores cursors in required files unless the file is also
-  passed as a source, and never finds hook expansions.
-- Macro variables don't survive between `{% %}` tags inside a def body, and
-  naming a private type in macro code fails. Keep exporter logic in one
-  tag.
+- Run `make runtime-check` after changing discovery, formatting or server startup.
 - `TypeNode#instance_vars` only works inside a method body (ivars are typed
   late); calling it in a top-level macro is an error.
 - Without a `shard.yml` every file is its own program: spec fixtures
@@ -309,15 +276,14 @@ changing it. Grammar quirks are in
   (global `::Foo` skips them). Namespace-private types and constants
   (`module Outer; private class Inner; end`) stay on `Outer` with
   `private_type = true`: visible unqualified (`i == 0`), hidden via qualified
-  `Outer::Inner` (`i > 0`). Any internal caller that resolves compiler-exported
-  or stored full names (`CompilerFacts#owner_type`, `HintFormat`, `References`,
+  `Outer::Inner` (`i > 0`). Any internal caller that resolves stored
+  full names (`HintFormat`, `References`,
   type hierarchy) must pass `include_private: true` and/or the owner's
   `file_private_owner(id)`. `PathRead`/`TypeMetaRead` also carry
   `scope_file`/`type_file`/`arg_file` so `ExpansionCache` validation never
   collides across files defining same-named private types.
 - `String#hash` / `Object#hash` are seeded per process: never persist
-  them or compare them across processes (Phase 11 cache, compiler fact
-  digests). Use `Opal::StableHash`.
+  them or compare them across processes. Use `Opal::StableHash`.
 - **Persistent cache.** Changing `Items::Item` (or any record in
   `items/item.cr`/`cond.cr`) needs the codec in `cache/pack.cr` updated;
   `spec/cache/pack_spec.cr` compares every ivar and fails if not. Bump
@@ -377,11 +343,6 @@ changing it. Grammar quirks are in
   `ancestor`'s own hierarchy via its concrete inherited args (never merging
   child or sibling bindings), and `Subst.apply` / `unify` substitute by `TyId`
   identity so caller type parameters can never be captured across summary calls.
-- **`CompilerFacts.filter_source_defs` guardrails.** Never drop a method
-  fact when its file's `ItemTree` had parse recovery (`tree.recovered`) or
-  when the fact's byte offset falls inside any `MacroCall` (including
-  `block_range`) or `InlineMacro` range — those facts must reach `apply` for
-  full `declared?` and `attached_facts` matching.
 - Specs that reuse a project directory must not rewrite unchanged files:
   the local cache validates by mtime (`FeatureClient` writes only
   changed files).
@@ -412,20 +373,9 @@ changing it. Grammar quirks are in
 - `VFS#id_for` costs ~9 µs (URI normalisation): cache it in loops.
 - The real compiler rejects some fixtures that the fake spec prelude
   accepts (a class named `Box` collides with stdlib `Box(T)`).
-- **Stdlib facts (Phase 20).** `require` takes no absolute path: the
-  stdlib program requires by name, with `CRYSTAL_PATH` set to the stdlib
-  in a temp directory (a project `lib/json` would shadow `json`). Crystal
-  types ivars with the same guessing rules opal copies: a fact only
-  helps where the copy is weaker. The compiler locates defs in a
-  `{% begin %}` at its `{%`, enum predicates at the member's name, and
-  lists inherited ivars on every subclass and `lib` funs as both
-  instance and class methods. Facts of an operator have no body: with
-  an unknown argument every overload fits (`Infer#builtin_return`).
 - `contain "a : Int32"` also matches `a : Int32 | Float64`: end type
   assertions on hovers with `\n`.
-- `FeatureClient` defaults to `compiler: {enabled: false}`. `request` waits
-  for deferred responses, and `cleanup` sends `shutdown`, which removes the
-  exporter temp file.
+- `FeatureClient` disables diagnostics by default. Enable them explicitly in publication tests.
 
 ## macOS
 
@@ -470,8 +420,3 @@ changing it. Grammar quirks are in
   directory's mtime for its listing), like `make` and git's index: a
   same-size edit within one timestamp tick of the cached stat is
   missed until the file changes again.
-- **Flaky compiler specs (open):** twice in ~10 full runs a
-  multi-folder spec that runs the real compiler failed (`checks each
-  folder's programs in its own directory`, `keeps compiler facts in
-  the index of the entry's root`); 2 of 25 repeated runs once, then 0 of
-  140 (with and without debug logs). Not explained yet.

@@ -19,8 +19,7 @@ Other commands:
 
 ## Set up your project: list programs in `shard.yml`
 
-opal resolves a project's entry points (used for both the static index and
-background `crystal build --no-codegen` checks) in this order:
+Opal resolves a project's entry points for native indexing in this order.
 
 1. `compiler.entries` setting (if configured for the root).
 2. `targets.*.main` in `shard.yml` (recommended for applications):
@@ -39,26 +38,22 @@ targets:
 
 If none of these resolve to an existing file in a `shard.yml` project (or if a
 configured `targets.*.main` / `compiler.entries` path is missing), opal
-emits a once-per-root warning: the static index falls back to walking `src/`
-and compiler checks run per-file (single-file mode), which can report false
-errors for files that expect to be required from an entry point. A file outside
-every resolved entry is also compiled on its own.
+emits a once-per-root warning. Files outside known entry closures may
+use standalone views. Some cross-file diagnostics are suppressed there.
 
 Targets don't change dependency resolution; they only define what
 `shards build` builds. For library shards whose entry file does not match
 `src/<name>.cr`, set `compiler.entries` instead of adding `targets`.
 
-The compiler reads files from disk, so diagnostics describe the last saved
-version of a file. Everything else uses the text in the buffer.
+Opal checks open buffers as you edit. Saving a file never launches a build.
+Use the project's normal build or test command for full compiler validation.
 
 ## Cache
 
 - Stdlib and shard declarations are cached in `~/.cache/opal` (on macOS,
   `~/Library/Caches/opal`; override with `OPAL_CACHE_DIR`). All
   projects share this cache.
-- The stdlib's compiler facts are cached there too, for each Crystal version
-  and target.
-- Project declarations and the last compiler facts are cached in
+- Project declarations and word sets are cached in
   `<project>/.opal/cache/`. That directory contains its own `.gitignore`.
 
 When you upgrade opal or Crystal, or change the target, the cache is
@@ -69,7 +64,7 @@ editor.
 ## Configuration
 
 Pass settings as `initializationOptions`, or under `opal` with
-`workspace/didChangeConfiguration`. Available groups: `compiler.*`,
+`workspace/didChangeConfiguration`. Settings include `compiler.*`, `diagnostics.*`,
 `completion.*`, `inlayHints.*`, `references.*`, `budgets.*`, `cache.*` and
 `warmup.*`. Each setting is documented in
 [docs/settings.md](settings.md).

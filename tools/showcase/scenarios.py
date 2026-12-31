@@ -32,17 +32,17 @@ class Scenario:
     id: str
     output: str
     title: str
-    needs_compiler: bool
+    uses_diagnostic_fixture: bool
     fn: Callable[[ShowcaseSession, Path], str]
 
 
 SCENARIOS: dict[str, Scenario] = {}
 
 
-def scenario(id: str, output: str, title: str, needs_compiler: bool = False):
+def scenario(id: str, output: str, title: str, uses_diagnostic_fixture: bool = False):
     def deco(fn: Callable[[ShowcaseSession, Path], str]):
         SCENARIOS[id] = Scenario(
-            id=id, output=output, title=title, needs_compiler=needs_compiler, fn=fn
+            id=id, output=output, title=title, uses_diagnostic_fixture=uses_diagnostic_fixture, fn=fn
         )
         return fn
 
@@ -582,35 +582,34 @@ def run_inlay_hints(sess: ShowcaseSession, out_dir: Path) -> str:
 
 
 # ==============================================================================
-# 11. Diagnostics — Authoritative Real Compiler Check
+# 11. Diagnostics — Live native diagnostics
 # ==============================================================================
 @scenario(
-    "diagnostics-compiler",
-    "diagnostics-compiler.png",
-    "Compiler Diagnostics",
-    needs_compiler=True,
+    "diagnostics-native",
+    "diagnostics-native.png",
+    "Native Diagnostics",
+    uses_diagnostic_fixture=True,
 )
-def run_diagnostics_compiler(sess: ShowcaseSession, out_dir: Path) -> str:
+def run_diagnostics_native(sess: ShowcaseSession, out_dir: Path) -> str:
     rel = "src/diagnostics_demo.cr"
     text = sess.open_file(rel)
     diags = sess.wait_diagnostics(rel, timeout=15.0)
-    d = diags[0] if diags else {
-        "range": {"start": {"line": 4, "character": 9}, "end": {"line": 4, "character": 31}},
-        "message": "no overload matches 'double' with type String",
-    }
+    if not diags or diags[0].get("source") != "opal":
+        raise RuntimeError(f"Expected an Opal diagnostic, got {diags}")
+    d = diags[0]
     dline = d["range"]["start"]["line"]
     c0 = d["range"]["start"]["character"]
     c1 = max(c0 + 6, d["range"]["end"]["character"])
     msg = d.get("message", "").strip()
     panel = (
         f'<div class="panel diag-panel">'
-        f'<div class="panel-header"><span>Error · crystal build --no-codegen</span><span>Ln {dline + 1}, Col {c0 + 1}</span></div>'
+        f'<div class="panel-header"><span>Error · Opal</span><span>Ln {dline + 1}, Col {c0 + 1}</span></div>'
         f'<div class="panel-body">{html.escape(msg)}</div>'
         f"</div>"
     )
     h = build_window_html(
         filename=rel,
-        badge="Diagnostics · Real Crystal Compiler",
+        badge="Diagnostics · Opal",
         lines=text.splitlines(),
         active_line=dline,
         highlight_spans={dline: (c0, c1, "diag-target")},
@@ -618,9 +617,9 @@ def run_diagnostics_compiler(sess: ShowcaseSession, out_dir: Path) -> str:
         status_pos=f"Ln {dline + 1}, Col {c0 + 1}",
         status_right=f"opal {sess.version} · 1 error",
     )
-    out = out_dir / "diagnostics-compiler.png"
+    out = out_dir / "diagnostics-native.png"
     render_png(h, out, width=820, height=440)
-    return f"{len(diags)} compiler diagnostic(s)"
+    return f"{len(diags)} native diagnostic(s)"
 
 
 # ==============================================================================

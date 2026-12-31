@@ -30,8 +30,7 @@ module Opal::Workspace
       Missing           # shard.yml has no targets and no src/<name>.cr
     end
 
-    # Result of resolving a root's entry points for both the static index
-    # (`DefMap`) and background compiler checks.
+    # Result of resolving a root's entry points for native program views.
     record ResolvedEntries,
       has_shard : Bool,
       source : EntrySource,

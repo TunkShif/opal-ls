@@ -21,8 +21,7 @@
 ## Types and information
 
 - **Hover**: the inferred types of locals, resolved method signatures, and
-  inferred return types of methods that don't declare one. On a saved file,
-  hover adds local types confirmed by the compiler. Constants show their
+  inferred return types of methods that don't declare one. Constants show their
   type, then their value (`ARGV : Array(String)`). Docs follow the
   `crystal docs` rules: `:ditto:`, `:inherit:`, `:nodoc:`, and an
   undocumented override shows its ancestor's doc. `Foo.new` shows the
@@ -85,14 +84,13 @@
   parameter's reopening headers with it. An accessor such as `property name`
   is renamed as one symbol: `name`, `name=`, `name?`, `@name` and named `new`
   arguments.
-- **Quick fixes** from compiler diagnostics ("did you mean", missing
-  `require`).
+- **Quick fixes** for typos and missing `require` statements work on unsaved buffers.
 - **Rewrite blocks** between `{ ... }` and `do ... end`.
 
-## Compiler integration
+## Diagnostics, formatting and macros
 
-- **Diagnostics** from `crystal build --no-codegen`. Checks run in the
-  background on open and save, for every program that includes the file.
+- **Live diagnostics** cover syntax, requires, declarations, control flow,
+  macro errors, calls, names and type restrictions. Opal skips uncertain cases.
 - **Formatting** with `crystal tool format`, of the document or a range.
   `crystal tool format` has no range option, so range formatting formats the
   whole buffer and applies only the changed hunks that touch the selected
@@ -104,20 +102,8 @@
   and `TypeNode` methods (`methods`, `annotations`, `<`, …) resolve against
   the whole program — and typing the expansion in the caller's scope, so
   hover, completion and navigation work on the result.
-- **Macro expansion preview** with `crystal tool expand` on the saved file
-  (`opal/expandMacro`; see [Neovim](editors.md#neovim)).
-- **Residual compiler facts**: background compiler checks fill in what
-  owned macro expansion cannot determine on its own — undeclared instance
-  variable types (`@x = expr`, `out @x`), macro-generated def bodies that
-  still contain type-dependent macro code (`@def`, `@type.instance_vars`,
-  `typeof`, e.g. `JSON::Serializable`), external/`run`/ECR or fail-closed
-  declaration macros, and unemitted overloads (`delegate`). Each method fact
-  arrives with the body the compiler materialised, so inference types
-  unannotated generated methods and their block parameters accurately.
-- **Stdlib gap facts**: remaining macro-generated stdlib members that do not
-  expand directly from source (`Enum#to_i8`, number operators like `Int32#+`,
-  and def-body macros) come from one stdlib-only export, run in the
-  background after the first check and cached per Crystal version and target.
+- **Macro expansion preview** uses the current buffer and the native evaluator
+  (`opal/expandMacro`, see [Neovim](editors.md#neovim)).
 
 ## Language coverage
 
@@ -154,7 +140,7 @@
 ## Workspaces and performance
 
 - **Multi-root workspaces.** Each workspace folder, and each nested project,
-  has its own `lib/`, program views and compiler checks. You can add and
+  has its own `lib/`, and program views. You can add and
   remove folders while the server runs.
 - **Each file sees what its program sees.** Shard targets, spec programs,
   scripts and loose files each get their own view of the code.

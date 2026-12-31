@@ -179,7 +179,6 @@ class Client:
     def __init__(
         self,
         root: str,
-        compiler: bool = False,
         init_options: dict[str, Any] | None = None,
         folders: list[str] | None = None,
         *,
@@ -237,8 +236,6 @@ class Client:
 
         if default_opal:
             opts: dict[str, Any] = dict(init_options or {})
-            if not compiler:
-                opts.setdefault("compiler", {"enabled": False})
             # A cold server, so a measurement is not helped by warm-up; warm.py
             # turns it on.
             opts.setdefault("warmup", {"enabled": False})

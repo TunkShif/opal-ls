@@ -2,15 +2,14 @@ require "./features"
 require "../ide/block_form"
 
 module Opal::LSP
-  # `textDocument/codeAction`: quick fixes for compiler diagnostics, and
+  # `textDocument/codeAction`: quick fixes for native and client-provided diagnostics, and
   # `refactor.rewrite` actions at the cursor (block form).
   #
   # Works from the diagnostics the client sends back (`context.diagnostics`,
-  # published by `diagnostics.cr`), so every action answers an actual
-  # compiler error:
+  # including findings from `diagnostics.cr`).
   #
   # - "Did you mean 'x'?" in the message: replace the diagnostic's range
-  #   with the compiler's suggestion.
+  #   with the suggested spelling.
   # - `undefined constant Foo` where a workspace file of the same program
   #   declares `Foo` at the top level: add `require "./relative/path"`
   #   after the file's last top-level require (or at the top).

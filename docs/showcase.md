@@ -78,7 +78,7 @@ subclass.
 ### Code Actions
 
 Convert block styles between single-line `{ ... }` and multiline `do ... end`,
-alongside quick fixes surfaced from compiler diagnostics (*"did you mean"*,
+alongside quick fixes surfaced from native diagnostics (*"did you mean"*,
 missing `require`).
 
 ![Convert between braces and do/end block style](assets/showcase/code-action-block.gif)
@@ -119,10 +119,9 @@ init_options = {
 
 ### Diagnostics
 
-Diagnostics come exclusively from background `crystal build --no-codegen`
-checks on open and save—no approximate static guesses or false positives.
+Diagnostics update as you type. See [coverage and limits](limitations.md).
 
-![Real Crystal compiler diagnostics on save](assets/showcase/diagnostics-compiler.png)
+![Opal reports a string argument passed to a method that expects Int32](assets/showcase/diagnostics-native.png)
 
 ---
 
@@ -155,9 +154,7 @@ Declaration macros, inline macros (`{% if %}`, `{% for %}`), compile-time
 constant container mutations (`FIELDS[...] = ...`), hooks (`inherited`,
 `included`, `extended`, `method_added`, `finished`), and value-position macros
 (`Slice[1, 2]`, `pp!`) expand live in program order—even on unsaved buffers.
-For macros that depend on full compiler specialization (`JSON::Serializable`,
-undeclared `@ivar`s, external `run`), background compiler checks supply
-residual compiler facts automatically.
+External commands and unavailable macro inputs can leave an expansion incomplete.
 
 ![Live declaration macro expansion, constant mutation, finished hook, and value macros](assets/showcase/macros-live-expansion.png)
 

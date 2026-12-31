@@ -14,6 +14,7 @@ CLI for `make grammar-check` is `brew install tree-sitter-cli` there.
 make && make spec      # all green; ~2 min (`slow` examples run the real compiler and stdlib)
 make spec-fast         # without the `slow` tag: ~20 s, of which ~3 s run tests
 make verify-static     # Tree-sitter runtime and grammar linked statically
+make runtime-check     # verify discovery and formatting are the only Crystal subprocesses
 make boundary-check    # core.cr and ide.cr compile without lsp/compiler/cache (incl. -Dwithout_mt)
 make format-check      # crystal tool format --check over src, spec, tools
 make release           # optimised binary; use it in the editor and for timings
@@ -118,8 +119,7 @@ While pre-1.0, `0.<minor>.<patch>`:
   commit that lands the change (`chore: release 0.N.0`), patch reset to 0.
 - **Patch** = fixes. Also bumped in any commit that changes what is
   cached or how it is read: item lowering (`src/opal/items/`), the
-  grammar pin, the cache codec, the stable hash, or the compiler facts
-  exporter. The bump goes in the same commit as the change.
+  grammar pin, cache codec or stable hash. Include the bump in the same commit.
 - Bumping the cache `SCHEMA` (format change) also bumps the patch.
 
 ## Tests
@@ -148,7 +148,7 @@ Layout:
   fixture spans several features (`annotations_spec.cr`,
   `c_bindings_spec.cr`, `type_params_spec.cr`, `aliases_spec.cr`, …),
   and server-level specs (`cache_spec.cr`, `multi_root_spec.cr`,
-  `jobs_spec.cr`, `compiler_spec.cr`, `compiler_facts_spec.cr`).
+  `jobs_spec.cr`, `compiler_spec.cr`, `diagnostics_spec.cr`).
 - **Shared helpers** live in `spec/support/` (`FeatureClient`,
   `fixtures.cr`). Property tests cover incremental reparse vs fresh
   parse (600 random edits) and `LineIndex` round-trips.
@@ -186,8 +186,7 @@ paths. Per-phase numbers from earlier work are in
 | Stdlib | 1646 files parse in 2.3 s single-thread; items 0.35 s; 15k defs to HIR 0.33 s |
 | Inference coverage (`coverage`) | ~94% this repo, ~72% stdlib; repo defs 0.75 s cold, stdlib sample 3.4 s; worst stdlib def ~70 ms cold |
 | Completion / hover | 1–3 ms / 0.1–0.3 ms warm; semantic tokens ~4 ms on a 520-line file |
-| Compiler check | ~1.9 s this repo, ~0.7 s small project; hover during a check: median 0.2 ms |
-| DefMap rebuild | ~4 ms; with compiler facts 5–7 ms |
+| DefMap rebuild | ~4 ms |
 | Grammar (`make grammar-check`, `grammar-check-ext`) | 1645/1646 stdlib files parse cleanly (Phase 19; 1635 before); external set (`lib/`, Marten, Athena) 2068/2068 |
 | Spec suite (`make spec`) | 502 examples, ~1.7–2 min (Phase 13 case fixtures run the real compiler, the stdlib require round trip) |
 | Block form round trip (full stdlib) | 5195 blocks: 5109 convert, 86 refused, ~4 min with `BLOCK_FILES=9999 BLOCKS_PER_FILE=9999` |
@@ -206,7 +205,6 @@ see [gotchas.md](gotchas.md#macos) before comparing):
 |---|---|
 | Stdlib | 1646 files parse in 0.43–0.44 s single-thread (~21.2 MB/s raw, ~20.7 MB/s `Syntax::Parser` via `bin/probes/grammar_bench`, #88; was 0.48–0.50 s before) |
 | Inference coverage (`coverage`) | this repo 0.47 s, stdlib 1.25 s |
-| Compiler check | 0.93 s this repo |
 | Startup probe, Marten | load 350–480 ms (4–12 workers within noise), `detect` 18–20 ms |
 | Marten soak (`--no-cache`) | index ~0.5 s (a new binary's first run ~1.2 s), 102 MB (151 MB); 100 specs + 10 searches 224–228 MB (274–278 MB); hover p99 during a search 43 ms |
 | Marten `warm.py` | warm start 174–237 ms; warm-up ~5.6 s, 295 MB (302 MB); first references after it 48 ms (cold 787 ms, warm 17–20 ms) |

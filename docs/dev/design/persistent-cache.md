@@ -63,7 +63,7 @@ projects, while resolved requires and word sets cannot.
 | | global | project-local |
 |---|---|---|
 | where | `$XDG_CACHE_HOME/opal/` (else `~/.cache/opal/`); macOS `~/Library/Caches/opal/`; Windows `%LOCALAPPDATA%\opal\`; override `OPAL_CACHE_DIR` / `initializationOptions.cache.dir` | `<root>/.opal/cache/`, with `.opal/.gitignore` containing `*` |
-| contents | item trees of the stdlib and of each shard version; stdlib compiler facts; `<pack>.expansions.pack` sibling packs for depth-0 macro expansions | item trees of project files, path dependencies and extra `CRYSTAL_PATH` entries; resolved requires; word sets; the list of global packs used; residual compiler facts (below) |
+| contents | item trees of the stdlib and of each shard version; `<pack>.expansions.pack` sibling packs for depth-0 macro expansions | item trees of project files, path dependencies and extra `CRYSTAL_PATH` entries; resolved requires; word sets; the list of global packs used |
 | pack key | stdlib: `stdlib-<crystal version>-<hash of the stdlib's real path>`; shard: `shard-<name>-<version>` from `lib/.shards.info` | one manifest per project |
 
 - **Entries are validated by content, not by key.** Every entry records
@@ -110,11 +110,8 @@ so the pack name changes. Specs use a temp cache directory.
 ## Hashes must be stable
 
 Crystal's `String#hash` is seeded randomly per process (two runs of
-`p "hello".hash` print different values). `ItemTree#fingerprint`,
-`Index.words` and `CompilerFacts#digests` all use it, so as written they
-can't be stored. They move to a fixed 64-bit hash written in opal,
-such as FNV-1a or xxHash64. Not `Digest::CRC32` (adds libz) or
-`Digest::SHA256` (adds OpenSSL): the binary links neither today.
+`p "hello".hash` print different values). `ItemTree#fingerprint`
+and word sets use the deterministic `StableHash` implementation instead.
 
 ## File format
 
@@ -123,8 +120,8 @@ because it is several times larger and slower to decode; MessagePack would
 need a shard.
 
 ```text
-header     magic "OPAL" | schema u32 (8) | build key str | kind u8
-           (Stdlib / Shard / Local / Facts / Expansions) | pack key str
+header     magic "OPAL" | schema u32 (10) | build key str | kind u8
+           (Stdlib / Shard / Local / reserved / Expansions) | pack key str
 strings    string table: count, then length-prefixed UTF-8 (names, restrictions,
            docs and types repeat heavily; payloads refer to indices)
 directory  per file: relative path, size u64, mtime i64, content hash u64,
@@ -176,83 +173,11 @@ each stdlib or shard item pack in `packs/`.
   LRU, written atomically on flush, touched for 30-day eviction, and
   reported in the `index ready` log line.
 
-## Compiler facts
+## Retired pack kinds
 
-Declaration macros, inline declaration macros, and hooks now expand directly
-in `DefMapBuilder` (with stdlib and shard depth-0 expansions cached in
-`<pack>.expansions.pack`). Compiler facts serve strictly as the residual
-layer behind owned expansion: undeclared instance variable types (`@x = expr`,
-`out @x`, type-body `@x = v`, reopened stdlib types), macro-generated def
-bodies that still contain type-dependent macro syntax (`@def`,
-`@type.instance_vars`, `typeof`, e.g. `JSON::Serializable`), external/`run`/
-ECR or fail-closed declaration macros, unemitted overloads, and stdlib gap
-methods.
-
-Facts are what the exporter prints after a `crystal build --no-codegen`
-of an entry point, for types with code under the project root (which
-includes `lib/` shards but not the stdlib). Project method facts are
-pre-filtered by `CompilerFacts.filter_source_defs` to drop obvious
-unconditional `Origin::Source` defs outside `MacroCall`/`InlineMacro`
-ranges, and merged/prepared on `Fiber::ExecutionContext::Isolated`.
-
-**Facts are a property of the whole program, not of a library.** An
-experiment with a shard `libx` in `lib/` and a project using it (the
-exporter source from `Exporter.source`, `crystal build --no-codegen`,
-Crystal 1.22) showed:
-
-- `macro included` in the shard, with `include Libx` in project class
-  `Foo`, gives the fact `Foo#generated_foo`, located in the project
-  file.
-- `macro finished` with `@type.all_subclasses` in shard class
-  `Libx::Base`, after the project adds `class Widget < Libx::Base`,
-  gives `Libx::Base.make_widget`. The location is in the **shard's**
-  file, but it exists only because of the project.
-- When the project reopens a shard class (`class Libx::Counter; def
-  reset; ...`), new members and ivar assignments are added to the
-  shard's type, and its ivar types are unions over every assignment in
-  the program.
-- Ivar types did not depend on call sites: an unrestricted `@x` that
-  can only be typed from calls is a compile error asking for an
-  annotation. Calls with different argument types didn't change facts.
-- Target flags, `-D` defines, `compare_versions(Crystal::VERSION, ...)`
-  and which files are required at all (a shard file outside the closure
-  has no facts) all change the output.
-
-So per-check facts are **never stored in the global layer**. They are stored in the
-project-local layer as the merged snapshot per entry point
-(`Diagnostics#@entry_facts`), keyed by entry, Crystal version, flags and
-build key, together with the per-file digests they already carry
-(switched to the stable hash).
-
-On a warm start the snapshot is applied immediately, under the existing
-rule: facts of a file whose saved text no longer matches its digest are
-skipped. The first check replaces the snapshot. This covers edits to the
-file that contains the fact's location. It does **not** cover a fact
-caused by another file, like `make_widget` after `Widget` was deleted
-while the server was not running: such a fact stays until the first
-check finishes. That is acceptable for best-effort semantics, and still
-better than missing residual facts until the first check (undeclared ivar
-types and `JSON::Serializable` def bodies come from facts).
-
-### The stdlib facts pack (Phase 20)
-
-The exception: a program that requires every top-level stdlib file and
-nothing else (`Exporter.stdlib_program`) has no project code, so its
-facts are the same for every project on one Crystal version and target.
-`Compiler::StdlibExport` compiles it once (temp directory,
-`CRYSTAL_PATH` = the stdlib; the prelude alone if that fails), keeps
-only the facts that source items don't give (`CompilerFacts.gaps`), and
-`Store#write_stdlib_facts` writes them to
-`packs/stdlib-facts-<stdlib key>-<target>.pack` (kind `Facts`, one
-payload `stdlib`, same encoding as `facts.pack` entries:
-`Cache.write_facts`). Key: the stdlib pack key (Crystal version, stdlib
-path digest) plus the target; the build key is checked as for every
-pack. Checks pass no `-D` flags, so none are in the key. Reads touch the
-pack, so eviction treats it like the stdlib pack; `opal/clearCache`
-deletes it and writes this session's facts back.
-
-Measured (Linux, Crystal 1.22.2): 1.8 s compile, 327 MB peak in
-`crystal`; 4,113 methods and 2,753 ivars after the filter; 223 KiB.
+Schema 10 rejects earlier item layouts. Kind 3 is permanently reserved.
+Expansion packs keep kind 4. Old project `facts.pack` and global
+`stdlib-facts-*` files are never loaded. No manual migration is needed.
 
 ## Commands and options
 

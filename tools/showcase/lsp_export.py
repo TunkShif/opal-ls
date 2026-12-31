@@ -5,7 +5,6 @@ import os
 import shutil
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent.parent
@@ -52,7 +51,7 @@ class ShowcaseSession:
     """Wraps a `opal lsp` client rooted at a temporary copy of a fixture
     directory so edits/renames never dirty the checked-in fixtures."""
 
-    def __init__(self, fixture_dir: Path, compiler: bool = False, init_options=None):
+    def __init__(self, fixture_dir: Path, init_options=None):
         self.binary = resolve_binary()
         os.environ["OPAL_BIN"] = self.binary
         lsp_client.BIN = self.binary
@@ -64,7 +63,7 @@ class ShowcaseSession:
         self.root = self.root.resolve()
         self.version = server_version(self.binary)
         self.client = lsp_client.Client(
-            str(self.root), compiler=compiler, init_options=init_options
+            str(self.root), init_options=init_options
         )
         self.opened: dict[str, str] = {}
 
@@ -162,16 +161,7 @@ class ShowcaseSession:
         return res if isinstance(res, dict) and "changes" in res else None
 
     def wait_diagnostics(self, rel: str, timeout: float = 15.0) -> list[dict]:
-        target_uri = "file://" + self.path_of(rel)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            for note in list(self.client.notes):
-                if note.get("method") == "textDocument/publishDiagnostics":
-                    params = note.get("params", {})
-                    if params.get("uri") == target_uri and params.get("diagnostics"):
-                        return params["diagnostics"]
-            time.sleep(0.15)
-        return []
+        return self.client.wait_diagnostics(self.path_of(rel), bool, timeout) or []
 
     def close(self) -> None:
         try:

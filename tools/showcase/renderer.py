@@ -3,7 +3,7 @@ stitcher for `tools/showcase/`.
 
 Renders real `opal` LSP data (inlay hints, hover cards, signature help,
 completion popups, peek windows, references panels, code actions, rename bars,
-and compiler diagnostics) into crisp 2x PNGs and lightweight animated GIFs.
+and native diagnostics) into crisp 2x PNGs and lightweight animated GIFs.
 """
 
 import html

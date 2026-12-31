@@ -2,10 +2,10 @@
 
 ```text
 VFS (disk + unsaved buffers) → snapshot → Tree-sitter CST (incremental)
-   ├── declarations → ItemTree → DefMapBuilder (program-order macro expansion) → DefMap (+ residual compiler facts) → Index
+   ├── declarations → ItemTree → DefMapBuilder (program-order macro expansion) → DefMap → Index
    └── bodies (on demand) → HIR → CFG → flow-sensitive inference → overload resolution
                                               ↑ per-call return summaries & value-macro evaluation
-crystal build / tool (background) → diagnostics, residual compiler facts, formatting
+IDE::Session → live diagnostics, quick fixes and macro previews
 ```
 
 - **Two trees.** Declarations (classes, methods, constants) and method bodies
@@ -29,16 +29,9 @@ crystal build / tool (background) → diagnostics, residual compiler facts, form
   the same declarations the compiler would see. Depth-0 declaration
   expansions are cached in memory across rebuilds and persisted in global
   stdlib and shard expansion packs across restarts.
-- **Residual compiler facts fill gaps.** After each background check, an
-  exporter collects what owned macro expansion cannot determine: undeclared
-  instance variable types (`@x = expr`, `out @x`), macro-generated def bodies
-  that still contain type-dependent macro syntax (`@def`,
-  `@type.instance_vars`, `typeof`, e.g. `JSON::Serializable`), external/`run`/
-  ECR or fail-closed declaration macros, and unemitted overloads. These are
-  added only where source and expanded declarations lack them, labeled as
-  coming from the compiler, and dropped for files saved since the check.
-  Remaining stdlib gap methods (`Int32#+`, `Enum#to_i8`, etc.) come from one
-  stdlib-only export, cached globally.
+- **Live diagnostics** use the current overlay and its program view. Incomplete
+  evidence suppresses a finding. The server discards results when the document
+  or its dependencies change during analysis.
 - **Static Tree-sitter.** The Tree-sitter runtime and Crystal grammar are
   compiled from pinned sources and linked into the binary. There's no
   dynamic dependency to install.

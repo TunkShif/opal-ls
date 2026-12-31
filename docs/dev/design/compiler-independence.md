@@ -1,6 +1,9 @@
 # Compiler independence and browser delivery
 
-Execution plan for [#100](https://github.com/TunkShif/opal-ls/issues/100), starting from
+Native work completed on `dev/next` with the runtime recorder and schema 10.
+The browser sections remain planned.
+
+Original execution plan for [#100](https://github.com/TunkShif/opal-ls/issues/100), starting from
 `cf2e0d0` on `dev/next`. The native work can proceed independently of the browser SDK.
 
 ## Prove the runtime contract first · #82
