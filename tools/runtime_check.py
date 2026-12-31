@@ -1,6 +1,5 @@
 """Black-box subprocess contract for the release server."""
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -64,7 +63,9 @@ def check(tmp):
             executable = tmp / "configured"
             opts["compiler"] = {"path": str(executable), "enabled": True, "facts": True}
             legacy = Path(roots[0], ".opal/cache/facts.pack")
-            legacy.write_bytes(b"OPAL\x09\0\0\0legacy_only")
+            # Written by 4357d19's Cache.write_facts for Widget#legacy_only.
+            sample = Path(__file__).parent / "fixtures/cache_compatibility/legacy.pack"
+            legacy.write_bytes(sample.read_bytes())
         if mode == "missing":
             env["CRYSTAL"] = str(tmp / "absent")
         c = Client(roots[0], cmd=[BIN, "lsp"], init_options=opts, env=env, folders=roots[1:])
@@ -73,21 +74,31 @@ def check(tmp):
             uri = Path(path).as_uri()
             defs = c.request("textDocument/definition", c.at(path, 4, 1))
             assert defs[0]["range"]["start"]["line"] == 3, defs
+            if mode == "legacy":
+                c.change(path, source + "Widget.new.legacy_only\n")
+                result = c.request("textDocument/definition", c.at(path, 6, 13))
+                assert result in (None, []), result
+                c.change(path, source)
             c.save(path)
             c.change(path, source + 'x=1\nrequire "./absent"\n')
-            assert c.request("opal/expandMacro", c.at(path, 5, 1))["status"] == "ok"
+            preview = c.request("opal/expandMacro", c.at(path, 5, 1))
+            assert preview["status"] == "ok", preview
             ds = c.wait_diagnostics(path, lambda d: any(i.get("code") == "workspace.unresolved_require" for i in d))
             assert ds and all(d["source"] == "opal" for d in ds), ds
             c.change(path, source + "x=1\n")
             assert c.wait_diagnostics(path, lambda d: not d) == []
+            assert not any(json.loads(row)[2] == FORMAT for row in log.read_text().splitlines())
             edits = c.request("textDocument/formatting", {"textDocument": {"uri": uri},
                               "options": {"tabSize": 2, "insertSpaces": True}})
             assert (edits is None if mode == "missing" else isinstance(edits, list) and edits), edits
         finally:
             c.close()
+        assert c.p.returncode == 0, c.p.returncode
         audit(log, [] if mode == "missing" else roots, executable)
+        if mode == "cold":
+            assert Path(roots[0], ".opal/cache/items.pack").is_file()
         if mode == "legacy":
-            assert legacy.read_bytes().endswith(b"legacy_only")
+            assert legacy.read_bytes() == sample.read_bytes()
         print(mode, "OK")
 
 
