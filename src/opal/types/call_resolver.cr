@@ -903,6 +903,20 @@ module Opal::Types
       when .named?
         rid = r.def_id.not_nil!
         return Compatibility::Compatible if map[rid].full_name == "Object" || (a.kind.metaclass? && map[rid].full_name == "Class")
+        if a.kind.metaclass? && map[rid].kind.module?
+          inner = @table[a.args[0]]
+          if inner.kind.named? && (inner_id = inner.def_id)
+            best = Compatibility::Incompatible
+            map.superclass_chain(inner_id).each do |tid|
+              map.extends(tid).each do |ext|
+                k = nominal(ext, EMPTY_ARGS, rid, r.args)
+                best = best.best(k)
+                return Compatibility::Compatible if best.compatible?
+              end
+            end
+            return best unless best.incompatible?
+          end
+        end
         aid = def_of(a) || return Compatibility::Incompatible
         nominal(aid, a.kind.named? ? a.args : EMPTY_ARGS, rid, r.args)
       when .metaclass?

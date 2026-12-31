@@ -25,6 +25,22 @@ module Opal::HIR
     def initialize(@range, @root, @exprs, @bindings, @scopes, @param_defaults = [] of ParamDefault)
     end
 
+    # Setter calls omit the assignment value from their explicit argument list.
+    # A nil RHS in the returned tuple means a computed or destructured value.
+    def setter_argument(call : Expr, parent : ExprId? = nil) : Tuple(ExprId?)?
+      return unless call.syntax.assign_call? || (call.syntax.index_call? && call.name == "[]=") ||
+                    (call.syntax.implicit_object_call? && call.name.try(&.ends_with?('=')) && call.children.empty?)
+      p = parent ? expr(parent) : @exprs.find { |e| (e.kind.assign? || e.kind.op_assign? || e.kind.multi_assign?) && e.children.includes?(call.id) }
+      return unless p
+      if (p.kind.assign? || p.kind.op_assign?) && p.children.first? == call.id
+        {p.kind.assign? ? p.children[1]? : nil}
+      elsif p.kind.multi_assign?
+        count = p.text.try(&.to_i?) || return
+        idx = p.children[0, count].index(call.id) || return
+        {p.children.size == count * 2 ? p.children[count + idx]? : nil}
+      end
+    end
+
     def expr(id : ExprId) : Expr
       @exprs[id.value]
     end

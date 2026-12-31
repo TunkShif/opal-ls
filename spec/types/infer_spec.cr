@@ -843,7 +843,7 @@ describe "Types::Infer primitives" do
       end
       CR
     {"a" => "Regex::MatchData", "b" => "String", "c" => "String?", "d" => "String",
-     "e" => "Nil", "f" => "String?", "g" => "Int32?"}.each do |name, ty|
+     "e" => "Nil", "f" => "String?", "g" => "Int32"}.each do |name, ty|
       type_of_local(r, name).should eq ty
     end
   end
@@ -975,7 +975,7 @@ describe "Types::Infer splats" do
 end
 
 describe "Types::Infer closures and redefinitions" do
-  it "joins every assignment of a captured local and does not narrow it" do
+  it "narrows read-only captures but joins writes to mutable captures" do
     r = infer(<<-CR)
       def m(c : Bool)
         x = 1
@@ -985,7 +985,12 @@ describe "Types::Infer closures and redefinitions" do
         z = c ? 1 : nil
         -> { z }
         if z
-          w = z # narrowed?
+          w = z
+        end
+        q = c ? 1 : nil
+        -> { q = nil }
+        if q
+          captured = q
         end
         v = 1
         [1].each { v = "s" }
@@ -994,7 +999,8 @@ describe "Types::Infer closures and redefinitions" do
       end
       CR
     type_of_local(r, "y").should eq "Int32 | String | Char"
-    type_of_local(r, "w").should eq "Int32?"
+    type_of_local(r, "w").should eq "Int32"
+    type_of_local(r, "captured").should eq "Int32?"
     type_of_local(r, "u").should eq "Char"
   end
 
@@ -4396,5 +4402,63 @@ describe "Types::Infer generics, unions, structural receivers, and collection li
       recv = body.expr(call.receiver.not_nil!)
       inf.responds_to_before(recv.id, recv.binding.not_nil!).should eq Set{"closed?"}
     end
+  end
+end
+
+describe "expression lowering and dispatch" do
+  it "evaluates a chained comparison's middle calls once and respects parentheses" do
+    r = infer("def m(x : Int32)\n a = 0 < first < second < x\n b = (0 < x) == true\nend")
+    exprs = r[1].exprs
+    exprs.count(&.kind.and?).should eq 2
+    exprs.count(&.name.==("first")).should eq 1
+    exprs.count(&.name.==("second")).should eq 1
+  end
+
+  it "keeps nested tuple slots separate from a following index" do
+    r = infer(<<-CR)
+      def m
+        [{1, "text"}].each_with_index { |(_, src), i| value = src; index = i }
+      end
+      CR
+    type_of_local(r, "value").should eq "String"
+    type_of_local(r, "index").should eq "Int32"
+  end
+
+  it "preserves distinct defaulted overloads and accepts module-extended metaclasses" do
+    r = infer(<<-CR, 3)
+      module Format; end
+      class Little
+        extend Format
+      end
+      class Log
+        def self.setup(level : Int32 = 1) : Int32; 1; end
+        def self.setup(source : String = "*", level : Int32 = 1) : String; source; end
+        def self.write(fmt : Format) : Bool; true; end
+      end
+      def m
+        a = Log.setup(2)
+        b = Log.setup("x")
+        c = Log.write(Little)
+      end
+      CR
+    type_of_local(r, "a").should eq "Int32"
+    type_of_local(r, "b").should eq "String"
+    type_of_local(r, "c").should eq "Bool"
+  end
+
+  it "narrows self to a subclass inside the guard only" do
+    r = infer(<<-CR)
+      class Base
+        def m
+          if self.is_a?(Child)
+            inner = self
+          end
+          outer = self
+        end
+      end
+      class Child < Base; end
+      CR
+    type_of_local(r, "inner").should eq "Child"
+    type_of_local(r, "outer").should eq "Base"
   end
 end

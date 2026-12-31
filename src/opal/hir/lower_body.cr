@@ -429,13 +429,16 @@ module Opal::HIR
         args = node.field(Syntax::Field::Arguments).try(&.named_children.map { |a| lower(a) }) || [] of ExprId
         return add(jump, node.range, syntax: node.kind, children: args)
       end
+      if chained = try_lower_chained_comparison(node)
+        return chained
+      end
       receiver = node.field(Syntax::Field::Receiver).try { |r| lower(r) }
       method = node.field(Syntax::Field::Method)
       name = method.try(&.text).try(&.lchop('.'))
       if node.kind.index_call?
         close = node.children.reverse_each.find { |c| !c.named? && c.type.starts_with?(']') }
         name = "[]#{close.try(&.type.lchop(']'))}"
-        name += "=" if node.parent.try { |pp| pp.kind.assign? && pp.field(Syntax::Field::Lhs) == node }
+        name += "=" if node.parent.try { |pp| pp.kind.assign? && pp.fields(Syntax::Field::Lhs).includes?(node) }
       elsif node.kind.assign_call? && name
         name += "="
       elsif node.kind.implicit_object_call? && name && (pp = node.parent) && (pp.kind.assign? || pp.kind.op_assign?) &&
@@ -496,6 +499,109 @@ module Opal::HIR
     end
 
     TYPE_ARG_METHODS = %w(as as? is_a? nilable? responds_to?).to_set
+    COMPARISON_OPS   = %w(< <= > >= == != ===).to_set
+
+    # Crystal desugars unparenthesized chained comparisons `a <= b < c` into
+    # `(a <= b) && (b < c)` (`compiler/crystal/semantic/normalizer.cr:100`).
+    # `tree-sitter-crystal` parses `a <= b < c` as nested `call` nodes (whereas
+    # `(a <= b) < c` wraps the left call in `expressions`).
+    private def try_lower_chained_comparison(node : Syntax::Node) : ExprId?
+      return nil unless node.kind.call? && node.field(Syntax::Field::Block).nil?
+      op2_node = node.field(Syntax::Field::Method) || return nil
+      op2 = op2_node.text
+      return nil unless COMPARISON_OPS.includes?(op2)
+      rhs_arg = single_positional_arg(node) || return nil
+      recv_node = node.field(Syntax::Field::Receiver) || return nil
+      return nil unless chained_comparison_lhs?(recv_node)
+      lower_chained_comparison_pair(recv_node, op2_node, op2, rhs_arg, node.range)[0]
+    end
+
+    private def chained_comparison_lhs?(node : Syntax::Node) : Bool
+      return false unless node.kind.call? && node.field(Syntax::Field::Block).nil?
+      op = node.field(Syntax::Field::Method).try(&.text) || return false
+      return false unless COMPARISON_OPS.includes?(op)
+      !single_positional_arg(node).nil?
+    end
+
+    private def single_positional_arg(node : Syntax::Node) : Syntax::Node?
+      list = node.field(Syntax::Field::Arguments) || return nil
+      args = list.named_children
+      return nil unless args.size == 1
+      a = args[0]
+      return nil if a.kind.named_expr? || a.kind.splat? || a.kind.double_splat? || a.kind.block_argument? || a.kind.out?
+      a
+    end
+
+    private def simple_comparison_operand?(node : Syntax::Node) : Bool
+      node.kind.integer? || node.kind.float_node? || node.kind.instance_var? ||
+        (node.kind.identifier? && !lookup(node.text).nil?)
+    end
+
+    # Lowers a comparison chain `lhs op2 rhs` into `ExprKind::And`, returning
+    # `{chain_expr_id, rhs_ref_expr_id}` so longer chains (`a <= b <= c <= d`)
+    # evaluate each complex intermediate operand once via an unregistered temp binding.
+    private def lower_chained_comparison_pair(
+      lhs_node : Syntax::Node,
+      op2_node : Syntax::Node,
+      op2 : String,
+      rhs_node : Syntax::Node,
+      full_range : TextRange,
+      reuse_rhs : Bool = false,
+    ) : {ExprId, ExprId}
+      mid_node = single_positional_arg(lhs_node).not_nil!
+      # Evaluate lhs (recursively if lhs itself is a chain), obtaining a reusable
+      # expression for `mid_node` to serve as receiver of `op2`.
+      left_expr, mid_ref = if (lhs_recv = lhs_node.field(Syntax::Field::Receiver)) && chained_comparison_lhs?(lhs_recv)
+                             lhs_op_node = lhs_node.field(Syntax::Field::Method).not_nil!
+                             lower_chained_comparison_pair(lhs_recv, lhs_op_node, lhs_op_node.text, mid_node, lhs_node.range, reuse_rhs: true)
+                           else
+                             lhs_op_node = lhs_node.field(Syntax::Field::Method).not_nil!
+                             lhs_recv_expr = lhs_node.field(Syntax::Field::Receiver).try { |r| lower(r) }
+                             mid_arg, mid_reuse = lower_chained_middle(mid_node)
+                             call = add(ExprKind::Call, lhs_node.range, syntax: lhs_node.kind,
+                               name: lhs_op_node.text, name_range: lhs_op_node.range,
+                               receiver: lhs_recv_expr, children: [mid_arg])
+                             {call, mid_reuse}
+                           end
+
+      rhs_arg, rhs_reuse = unless reuse_rhs
+        last = lower(rhs_node)
+        {last, last}
+      else
+        lower_chained_middle(rhs_node)
+      end
+      right_range = TextRange.new(mid_node.start_byte, rhs_node.end_byte)
+      right_expr = add(ExprKind::Call, right_range, syntax: Syntax::Kind::Call,
+        name: op2, name_range: op2_node.range, receiver: mid_ref, children: [rhs_arg])
+      and_expr = add(ExprKind::And, full_range, syntax: Syntax::Kind::And, children: [left_expr, right_expr])
+      {and_expr, rhs_reuse}
+    end
+
+    # Returns `{arg_expr_for_left, reuse_expr_for_right}` for an intermediate
+    # operand of a chained comparison. Complex operands are stored in an
+    # unregistered temp binding (empty references, invisible to IDE queries)
+    # so they are lowered and checked only once.
+    private def lower_chained_middle(node : Syntax::Node) : {ExprId, ExprId}
+      if simple_comparison_operand?(node)
+        first = lower(node)
+        # Re-lower simple leaf (identifier/literal/ivar/self/const) for the right
+        # side; `record_ref` deduplicates identical `(range, kind)` references.
+        return {first, lower(node)}
+      end
+      val = lower(node)
+      tmp = declare_temp(node.range)
+      empty = TextRange.empty(node.start_byte)
+      lhs_ref = add(ExprKind::LocalRef, empty, binding: tmp)
+      assign = add(ExprKind::Assign, node.range, children: [lhs_ref, val])
+      reuse = add(ExprKind::LocalRef, empty, binding: tmp)
+      {assign, reuse}
+    end
+
+    private def declare_temp(range : TextRange) : BindingId
+      id = BindingId.new(@bindings.size)
+      @bindings << Binding.new(id, "", BindingKind::Local, @scope, TextRange.empty(range.start), TextRange.empty(range.start), nil)
+      id
+    end
 
     private def lower_implicit_index(idx : Syntax::Node) : ExprId
       receiver = idx.field(Syntax::Field::Receiver).try { |r| lower(r) }
@@ -640,32 +746,69 @@ module Opal::HIR
     private def lower_params(list : Syntax::Node?, kind : BindingKind) : Array(ParamDefault)
       defaults = [] of ParamDefault
       return defaults unless list
+      has_parens = kind.block_arg? && list.children.any? { |c| !c.named? && c.type == "(" }
+      if has_parens
+        return lower_unpacked_params(list, kind)
+      end
       list.named_children.each do |p|
-        # Defaults see earlier params (lower before declaring this param).
-        default_expr = p.field(Syntax::Field::Default).try { |d| lower(d) }
-        name_node = p.field(Syntax::Field::Name)
-        # Unpacked block params `|(a, b)|` arrive flattened by the grammar.
-        unless name_node
-          defaults << ParamDefault.new(nil, default_expr) if default_expr
-          next
-        end
-        text = name_node.text
-        bkind = p.kind.block_param? ? BindingKind::BlockParam : kind
-        flags = BindingFlags::None
-        flags |= BindingFlags::Splat if p.kind.splat_param?
-        flags |= BindingFlags::DoubleSplat if p.kind.double_splat_param?
-        bid = if text.starts_with?("@@") || text.starts_with?('@')
-                # `def initialize(@x)` also binds local `x`.
-                prefix = text.starts_with?("@@") ? 2 : 1
-                local = text[prefix..]
-                range = TextRange.new(name_node.start_byte + prefix, name_node.end_byte)
-                declare(local, bkind, p.range, range, p.field_text(Syntax::Field::Type), flags | BindingFlags::IvarParam) unless local.empty?
-              else
-                declare(text, bkind, p.range, name_node.range, p.field_text(Syntax::Field::Type), flags)
-              end
-        defaults << ParamDefault.new(bid, default_expr) if default_expr
+        lower_single_param(p, kind, nil, defaults)
       end
       defaults
+    end
+
+    # Unpacked block params (`|k, (a, b)|`, `|(_, src), i|`): `tree-sitter-crystal`
+    # flattens nested `(a, b)` into direct `param` children of `param_list`
+    # delimited by unnamed `"("` / `")"` tokens. Reconstruct each binding's
+    # tuple index path from those delimiters.
+    private def lower_unpacked_params(list : Syntax::Node, kind : BindingKind) : Array(ParamDefault)
+      defaults = [] of ParamDefault
+      stack = [0]
+      list.children.each do |c|
+        if !c.named?
+          case c.type
+          when "("
+            stack << 0
+          when ")"
+            stack.pop if stack.size > 1
+            stack[-1] += 1
+          end
+          next
+        end
+        next if c.kind.comment?
+        lower_single_param(c, kind, stack.dup, defaults)
+        stack[-1] += 1
+      end
+      defaults
+    end
+
+    private def lower_single_param(
+      p : Syntax::Node,
+      kind : BindingKind,
+      unpack_path : Array(Int32)?,
+      defaults : Array(ParamDefault),
+    ) : Nil
+      # Defaults see earlier params (lower before declaring this param).
+      default_expr = p.field(Syntax::Field::Default).try { |d| lower(d) }
+      name_node = p.field(Syntax::Field::Name)
+      unless name_node
+        defaults << ParamDefault.new(nil, default_expr) if default_expr
+        return
+      end
+      text = name_node.text
+      bkind = p.kind.block_param? ? BindingKind::BlockParam : kind
+      flags = BindingFlags::None
+      flags |= BindingFlags::Splat if p.kind.splat_param?
+      flags |= BindingFlags::DoubleSplat if p.kind.double_splat_param?
+      bid = if text.starts_with?("@@") || text.starts_with?('@')
+              # `def initialize(@x)` also binds local `x`.
+              prefix = text.starts_with?("@@") ? 2 : 1
+              local = text[prefix..]
+              range = TextRange.new(name_node.start_byte + prefix, name_node.end_byte)
+              declare(local, bkind, p.range, range, p.field_text(Syntax::Field::Type), flags | BindingFlags::IvarParam, unpack_path) unless local.empty?
+            else
+              declare(text, bkind, p.range, name_node.range, p.field_text(Syntax::Field::Type), flags, unpack_path)
+            end
+      defaults << ParamDefault.new(bid, default_expr) if default_expr
     end
 
     # -- scopes and bindings ------------------------------------------------------
@@ -692,9 +835,9 @@ module Opal::HIR
     end
 
     # Declares in the current scope (block params and block-local assigns).
-    private def declare(name : String, kind : BindingKind, decl : TextRange, name_range : TextRange, restriction : String?, flags = BindingFlags::None) : BindingId
+    private def declare(name : String, kind : BindingKind, decl : TextRange, name_range : TextRange, restriction : String?, flags = BindingFlags::None, unpack_path : Array(Int32)? = nil) : BindingId
       id = BindingId.new(@bindings.size)
-      b = Binding.new(id, name, kind, @scope, decl, name_range, restriction, flags)
+      b = Binding.new(id, name, kind, @scope, decl, name_range, restriction, flags, unpack_path)
       b.references << Reference.new(name_range, RefKind::Decl)
       @bindings << b
       @scopes[@scope.value].bindings[name] = id

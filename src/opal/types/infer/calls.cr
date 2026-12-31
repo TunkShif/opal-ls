@@ -144,11 +144,21 @@ module Opal::Types
         return name == "pointerof" ? (args[0]?.try { |a| @table.named?("Pointer", [a]) } || @table.unknown) : (name == "typeof" ? @table.unknown : @table.named!("Int32"))
       end
 
-      # `Enumerable.element_type(x)` / `Iterator.element_type(x)`: what x
-      # yields from `each` (generic arg of Enumerable/Iterator ancestors).
-      if name == "element_type" && args.size == 1 && recv_t && @table[recv_t].kind.metaclass?
-        if (et = enumerable_element(args[0])) && !@table.unknown?(et)
-          return et
+      # `Array::FlattenHelper.element_type(x)` recursively flattens nested
+      # arrays; `Enumerable.element_type(x)` / `Iterator.element_type(x)` /
+      # `Indexable.element_type(x)` return what `x` yields from `each`.
+      if name == "element_type" && args.size == 1 && recv_t && (element_receiver = @table[recv_t]).kind.metaclass?
+        inner = @table[element_receiver.args[0]]
+        if inner.kind.named? && (rid = inner.def_id)
+          rname = map[rid].full_name
+          if rname == "Array::FlattenHelper"
+            ft = flatten_element(args[0])
+            return ft unless @table.unknown?(ft)
+          elsif rname.in?("Enumerable", "Iterator", "Indexable")
+            if (et = enumerable_element(args[0])) && !@table.unknown?(et)
+              return et
+            end
+          end
         end
       end
 
@@ -207,6 +217,7 @@ module Opal::Types
         return b
       end
       if (u = type_union_op(receiver_type, name, args))
+        @builtin_calls << e.id
         return u
       end
       # Crystal intercepts `Tuple#[](int_lit)` and `NamedTuple#[](sym_or_str_lit)`
@@ -670,6 +681,19 @@ module Opal::Types
       receiver = recv_t || implicit_self(call)
       receiver_unknown = @table.unknown?(receiver) && !(recv_t.nil? && @ctx.ns == Semantics::DefMap::PROGRAM)
       groups, uncovered_receivers, decl_inc = receiver_dispatch_info(receiver, name, allow_private_macro: call.receiver.nil?)
+      # When `self` was narrowed to an interface module via `self.is_a?(Mod)`
+      # with no concrete subclass intersection, preserve methods declared on
+      # `@ctx.self_type` when `Mod` itself does not declare *name*.
+      if groups.empty? && @env.has_key?(SELF_BINDING) &&
+         (call.receiver.nil? || call.receiver.try { |r| @body.expr(r).kind.self? }) &&
+         receiver != @ctx.self_type && !@table.unknown?(@ctx.self_type)
+        base_groups, base_uncov, base_inc = receiver_dispatch_info(@ctx.self_type, name, allow_private_macro: call.receiver.nil?)
+        unless base_groups.empty?
+          groups = base_groups
+          uncovered_receivers = base_uncov
+          decl_inc ||= base_inc
+        end
+      end
       if groups.empty? && recv_t.nil?
         top = top_level_sites(name)
         unless top.empty?
@@ -775,17 +799,11 @@ module Opal::Types
     end
 
     private def setter_value(call : HIR::Expr) : CallArg?
-      # `x.name = v`, and `&.name = v` in a short block.
-      return nil unless (call.syntax.assign_call? || (call.syntax.implicit_object_call? && call.name.try(&.ends_with?('=')))) && call.children.empty?
       parent = @parent[call.id]? || return nil
-      p = @body.expr(parent)
-      return nil unless (p.kind.assign? || p.kind.op_assign?) && p.children[0]? == call.id
-      if p.kind.assign? && (v = p.children[1]?)
-        a = @body.expr(v)
-        CallArg.new(@types[v]? || @table.unknown, literal: a.kind.literal? ? a.syntax : nil)
-      else
-        CallArg.new(@table.unknown)
-      end
+      arg = @body.setter_argument(call, parent) || return nil
+      v = arg[0] || return CallArg.new(@table.unknown)
+      a = @body.expr(v)
+      CallArg.new(@types[v]? || @table.unknown, literal: a.kind.literal? ? a.syntax : nil)
     end
 
     # Methods named *name* per receiver member type: instance methods for
@@ -814,32 +832,91 @@ module Opal::Types
     end
 
     # Does *later* redefine *earlier* (same owner type checked by caller)?
-    # The compiler's key: positional restrictions (defaults ignored), the
-    # splat/double-splat/block shape, and required named params.
+    # Mirrors Crystal's `DefWithMetadata#old_restriction_of?` mutual equality
+    # (`compiler/crystal/semantic/restrictions.cr:375-505`): same receiver/block/
+    # splat/double-splat/required-named shape, overlapping positional counts,
+    # and matching restrictions across every corresponding positional parameter
+    # (including defaulted ones, so `setup(level : Severity = ...)` and
+    # `setup(sources : String = ..., level : Severity = ...)` stay distinct).
     def self.redefines?(later : Semantics::Site, earlier : Semantics::Site) : Bool
       return false unless later.item.name == earlier.item.name && later.item.kind == earlier.item.kind
       return false unless Infer.declared_after?(later, earlier)
       ls = later.item.signature || return false
       es = earlier.item.signature || return false
       return false unless (ls.receiver.nil?) == (es.receiver.nil?)
-      redef_key(ls) == redef_key(es)
+      redefines_signature?(ls, es)
     end
 
-    # Positional params up to the first defaulted one (later defaulted
-    # params can be omitted, so `f(x, y = 1)` redefines `f(x)`), the
-    # splat/double-splat/block shape, and required named params.
+    def self.redefines_signature?(a : Items::Signature, b : Items::Signature) : Bool
+      return false unless a.params.any?(&.kind.block?) == b.params.any?(&.kind.block?)
+
+      sa = a.params.index(&.kind.splat?)
+      sb = b.params.index(&.kind.splat?)
+      return false unless sa == sb
+      if sa && sb
+        ap = a.params[sa]
+        bp = b.params[sb]
+        return false unless ap.name.nil? == bp.name.nil? && ap.restriction == bp.restriction
+      end
+
+      da = a.params.find(&.kind.double_splat?)
+      db = b.params.find(&.kind.double_splat?)
+      return false unless da.nil? == db.nil?
+      return false if da && db && da.restriction != db.restriction
+
+      na = required_named_key(a, sa)
+      nb = required_named_key(b, sb)
+      return false unless na == nb
+
+      pa = pre_splat_params(a, sa)
+      pb = pre_splat_params(b, sb)
+      min_a = pa.index { |p| !p.default.nil? } || pa.size
+      min_b = pb.index { |p| !p.default.nil? } || pb.size
+      max_a = pa.size
+      max_b = pb.size
+      return false if min_a > max_b || min_b > max_a
+
+      named_splat = !!(sa && !a.params[sa].name.nil?)
+      check_len = named_splat ? Math.min(min_a, min_b) : Math.min(max_a, max_b)
+      check_len.times do |i|
+        return false unless pa[i].restriction == pb[i].restriction
+      end
+      true
+    end
+
+    private def self.pre_splat_params(sig : Items::Signature, splat_idx : Int32?) : Array(Items::Param)
+      limit = splat_idx || sig.params.size
+      res = [] of Items::Param
+      limit.times do |i|
+        p = sig.params[i]
+        res << p if p.kind.positional?
+      end
+      res
+    end
+
+    private def self.required_named_key(sig : Items::Signature, splat_idx : Int32?) : Array({String?, String?})
+      return [] of {String?, String?} unless splat_idx
+      res = [] of {String?, String?}
+      ((splat_idx + 1)...sig.params.size).each do |i|
+        p = sig.params[i]
+        res << {p.call_name, p.restriction} if p.kind.positional? && p.default.nil?
+      end
+      res.sort_by! { |(name, _)| name || "" }
+    end
+
+    # Key for completion's ancestor-shadowing filter: all pre-splat positional
+    # restrictions (including defaulted params so distinct defaulted overloads
+    # like `Log.setup` do not shadow one another), plus splat/double-splat/block
+    # shape and required named params.
     def self.redef_key(sig : Items::Signature) : Array(String)
       key = [] of String
       splat = sig.params.index(&.kind.splat?)
-      defaulted = false
       sig.params.each_with_index do |p, i|
         case p.kind
         in .positional?
           if splat && i > splat
             key << "named:#{p.call_name}:#{p.restriction}" if p.default.nil?
-          elsif p.default
-            defaulted = true
-          elsif !defaulted
+          else
             key << "pos:#{p.restriction}"
           end
         in .splat?        then key << "*#{p.name ? "" : "marker"}:#{p.restriction}"

@@ -917,6 +917,9 @@ module Opal::Items
       end
       init = Signature.new(params, nil, [] of String, nil, false, false, nil)
       rec.children.unshift Item.new(ItemKind::Def, "initialize", node.range, name_node.range, origin: Origin::Macro, signature: init, order: 0_u32)
+      if body = node.field(Syntax::Field::Block).try(&.field(Syntax::Field::Body))
+        lower_body(body, rec.children, rec, vis: Visibility::Public)
+      end
       dest << rec
     end
 

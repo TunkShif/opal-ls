@@ -325,7 +325,7 @@ module Opal::Flow
       if ec = else_clause
         lower(ec)
         ends << {@cur, ec}
-      elsif exhaustive
+      elsif exhaustive || e.syntax.select?
         finish(Terminator::Unreachable, [] of BlockId)
       else
         ends << {@cur, nil}

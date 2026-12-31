@@ -245,11 +245,18 @@ module Opal::Types
       @binding_types = @seeded_binding_types.dup
     end
 
-    # Locals of this body used inside a proc literal or a captured block
-    # (closures.md): their type is the join of every assignment anywhere,
-    # and they are never narrowed (the closure may run at any time).
+    # Synthetic binding slot in `@env` tracking flow-sensitive narrowing of
+    # `self` (`self.is_a?(T)`, `case self; when T`).
+    SELF_BINDING = HIR::BindingId.new(-1)
+
+    # Locals of this body captured by a proc literal or capturing call AND
+    # potentially mutated across invocations (`meta_var.mutably_closured?` in
+    # `compiler/crystal/semantic/main_visitor.cr:3558,3658`): either reassigned
+    # anywhere (`RefKind::Write`) or declared inside a `while`/`until` loop.
+    # Read-only captured locals stay narrowed by `if x` / `if x = expr` just
+    # like Crystal 1.22+.
     @captured = Set(HIR::BindingId).new
-    # Join of all assignments so far, per captured local.
+    # Join of all assignments so far, per mutably captured local.
     @captured_types = {} of HIR::BindingId => TyId
 
     private def find_captured : Nil
@@ -269,13 +276,32 @@ module Opal::Types
         while c = cur
           if own = capturing_blocks[c]?
             unless k_in_scope?(b, own)
-              @captured << b
+              if mutably_closured?(b)
+                @captured << b
+              end
               break
             end
           end
           cur = @parent[c]?
         end
       end
+    end
+
+    # True when *b* is reassigned anywhere (`RefKind::Write`) or declared inside
+    # a `while`/`until` loop (matching Crystal's `meta_var.mutably_closured?`).
+    private def mutably_closured?(b : HIR::BindingId) : Bool
+      binding = @body.binding(b)
+      return true if binding.references.any?(&.kind.write?)
+      decl_expr = @body.first_assign_expr(b) || @body.type_decl_expr(b)
+      if expr = decl_expr
+        cur = @parent[expr.id]?
+        while c = cur
+          k = @body.expr(c).kind
+          return true if k.while? || k.until?
+          cur = @parent[c]?
+        end
+      end
+      false
     end
 
     # A call whose block parameter is captured (`def f(&block)` without
@@ -644,15 +670,25 @@ module Opal::Types
     end
 
     # Joins two incoming states. A binding missing on one side was not
-    # assigned on that path yet: it may be Nil.
+    # assigned on that path yet: it may be Nil (except `SELF_BINDING`, whose
+    # unnarrowed fallback is `@ctx.self_type`).
     private def join_env(a : Env, b : Env) : Env
       return a if a == b
       result = {} of HIR::BindingId => TyId
       a.each do |k, t|
-        result[k] = (o = b[k]?) ? join(t, o) : join(t, nil_t)
+        if k == SELF_BINDING
+          o = b[k]?
+          if o
+            j = join(t, o)
+            result[k] = j unless j == @ctx.self_type
+          end
+        else
+          result[k] = (o = b[k]?) ? join(t, o) : join(t, nil_t)
+        end
       end
       b.each do |k, t|
-        result[k] = join(t, nil_t) unless a.has_key?(k)
+        next if a.has_key?(k) || k == SELF_BINDING
+        result[k] = join(t, nil_t)
       end
       result
     end
@@ -864,8 +900,13 @@ module Opal::Types
         end
         return result
       end
-      b = expr_local_binding(subject) || return result
-      t = @env[b]? || return result
+      if s.kind.self?
+        b = SELF_BINDING
+        t = @env[SELF_BINDING]? || @ctx.self_type
+      else
+        b = expr_local_binding(subject) || return result
+        t = @env[b]? || return result
+      end
       target = case c.kind
                when .const?
                  ct = @table[operand(cond)]

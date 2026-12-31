@@ -46,8 +46,11 @@ module Opal::HIR
     # Every place this binding is read or (re)assigned, including the
     # declaration itself.
     getter references = [] of Reference
+    # For tuple-unpacked block params (`|k, (a, b)|` or `|(_, src), i|`),
+    # the nested index path from the top-level yield argument (`[1, 0]` for `a`).
+    getter unpack_path : Array(Int32)?
 
-    def initialize(@id, @name, @kind, @scope, @decl_range, @name_range, @restriction, @flags = BindingFlags::None)
+    def initialize(@id, @name, @kind, @scope, @decl_range, @name_range, @restriction, @flags = BindingFlags::None, @unpack_path = nil)
     end
 
     def splat? : Bool

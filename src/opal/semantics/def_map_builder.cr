@@ -1518,6 +1518,9 @@ module Opal::Semantics
       item_file = item_files.try(&.[item.object_id]?) || file
       if item.kind.namespace? || item.kind.alias? || item.kind.type_def?
         target = @def_map.declare_namespace(item_file, item, ns)
+        # A static record survives only when the real expansion did not replace
+        # it. The fallback knows fields and block methods, but not e.g. copy_with.
+        @def_map.mark_type_incomplete(target) if item.kind.struct? && item.origin.macro? && !exp
         # `inherited` runs only when this class or struct is first declared. A later
         # `macro inherited`, or a reopening after that hook exists, does not
         # fire: Crystal runs the hook from `created_new_type` only.

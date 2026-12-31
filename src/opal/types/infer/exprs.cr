@@ -124,6 +124,9 @@ module Opal::Types
     end
 
     private def self_at(e : HIR::Expr) : TyId
+      if narrowed = @env[SELF_BINDING]?
+        return narrowed
+      end
       self_type_at(e.range.start)
     end
 
@@ -1023,7 +1026,20 @@ module Opal::Types
           result[b] = @table.without_nil(t)
         end
       when .call?
-        if (r = e.receiver) && (b = expr_local_binding(r)) && (t = env[b]?)
+        if (r = e.receiver) && @body.expr(r).kind.self?
+          cur_self = env[SELF_BINDING]? || @ctx.self_type
+          unless @table.unknown?(cur_self)
+            case e.name
+            when "is_a?"
+              if tt = e.type_text
+                target = parse_type(tt, e)
+                unless @table.unknown?(target)
+                  result[SELF_BINDING] = truthy ? narrow_self_to(cur_self, target) : exclude(cur_self, target)
+                end
+              end
+            end
+          end
+        elsif (r = e.receiver) && (b = expr_local_binding(r)) && (t = env[b]?)
           case e.name
           when "nil?"
             result[b] = truthy ? @table.named!("Nil") : @table.without_nil(t)
@@ -1041,6 +1057,27 @@ module Opal::Types
         end
       end
       result
+    end
+
+    # Narrows `self` under `self.is_a?(target)`: if `self` is a concrete class
+    # and `target` is a module, prefer any concrete descendants of `self` that
+    # include `target` (preserving both `self`'s and `target`'s methods); else
+    # fall back to `narrow_to(cur_self, target)`.
+    private def narrow_self_to(cur_self : TyId, target : TyId) : TyId
+      st = @table[cur_self]
+      tt = @table[target]
+      if st.kind.named? && tt.kind.named? && (sid = st.def_id) && (tid = tt.def_id) &&
+         !map[sid].kind.module? && map[tid].kind.module? && !map.ancestors(sid).includes?(tid)
+        impls = [] of TyId
+        map.descendants(sid).each do |d|
+          if map.ancestors(d).includes?(tid)
+            impls << @table.virtualize(@table.named(d, @table.owner_type_params(d)))
+            break if impls.size > 16
+          end
+        end
+        return @table.union(impls) unless impls.empty?
+      end
+      narrow_to(cur_self, target)
     end
 
     # Proven `responds_to?(:m)` capabilities established on the edge where
@@ -1290,12 +1327,42 @@ module Opal::Types
       end
       owner = cfg.closure_owner[id]?.try { |o| @body.expr(o) }
       args = block_args(e)
-      param_types = owner && owner.kind.call? ? closure_param_types(owner, args.size) : [] of TyId
+      unpacked = args.any? { |b| !@body.binding(b).unpack_path.nil? }
+      top_arity = if unpacked
+                    args.max_of { |b| @body.binding(b).unpack_path.try(&.first?) || 0 } + 1
+                  else
+                    args.size
+                  end
+      param_types = owner && owner.kind.call? ? closure_param_types(owner, top_arity) : [] of TyId
       if owner && owner.kind.call? && (ws = with_self_of(owner))
         @block_self[id] = ws
       end
       if e.syntax.implicit_object_call?
         @implicit_args[id] = param_types[0]? || @table.unknown
+      end
+      if unpacked
+        single_tuple_unpack = param_types.size == 1 && top_arity > 1
+        args.each do |b|
+          binding = @body.binding(b)
+          r = binding.restriction
+          assign(b, if r
+            @table.virtualize(parse_type(r))
+          elsif path = binding.unpack_path
+            base = if single_tuple_unpack
+                     unpack_tuple_elem(param_types[0], path[0])
+                   else
+                     param_types[path[0]]? || @table.unknown
+                   end
+            t = base
+            path[1..].each do |idx|
+              t = unpack_tuple_elem(t, idx)
+            end
+            t
+          else
+            @table.unknown
+          end)
+        end
+        return
       end
       splat_at = args.index { |b| @body.binding(b).splat? }
       args.each_with_index do |b, i|
@@ -1318,7 +1385,22 @@ module Opal::Types
       end
     end
 
+    private def unpack_tuple_elem(t : TyId, idx : Int32) : TyId
+      return @table.unknown if @table.unknown?(t) || t == @table.pending
+      parts = [] of TyId
+      @table.each_member(t) do |m|
+        mt = @table[m]
+        if mt.kind.tuple?
+          parts << (mt.args[idx]? || @table.unknown)
+        else
+          return @table.unknown
+        end
+      end
+      union_or_unknown(parts)
+    end
+
     private def k_in_scope?(b : HIR::BindingId, scope : HIR::ScopeId) : Bool
+      return false if b.value < 0
       sid = @body.binding(b).scope.as(HIR::ScopeId?)
       while s = sid
         return true if s == scope
