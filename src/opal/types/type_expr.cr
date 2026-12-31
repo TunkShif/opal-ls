@@ -281,6 +281,7 @@ module Opal::Types
       path = @text[start...@pos]
       args = [] of TyId
       names = [] of String
+      splatted = false
       parens = false
       if peek == '('
         parens = true
@@ -300,6 +301,7 @@ module Opal::Types
           else
             loop do
               skip_ws
+              splatted ||= peek == '*'
               args << parse_generic_arg
               skip_ws
               break unless accept(',')
@@ -315,19 +317,19 @@ module Opal::Types
       # `Tuple(A, B)` is the structural tuple `{A, B}` (args may be splats
       # or type params, which stay nominal). `Tuple()` is the empty tuple;
       # bare `Tuple` is the generic class.
-      if path.lchop("::") == "Tuple" && parens && !@text[start...@pos].includes?('*') &&
+      if path.lchop("::") == "Tuple" && parens && !splatted &&
          args.none? { |a| @table[a].kind.type_param? }
         return @table.tuple(args.map { |a| @table.virtualize(a) })
       end
       # `NamedTuple(a: A)` is the structural named tuple `{a: A}`, with
       # the same guards.
-      if path.lchop("::") == "NamedTuple" && parens && !names.empty? && !@text[start...@pos].includes?('*') &&
+      if path.lchop("::") == "NamedTuple" && parens && !names.empty? && !splatted &&
          args.none? { |a| @table[a].kind.type_param? }
         return @table.named_tuple(names, args.map { |a| @table.virtualize(a) })
       end
       # `Proc(A, R)` is the structural proc `A -> R` (`Proc(*T, R)` and
       # params stay nominal).
-      if path.lchop("::") == "Proc" && !args.empty? && !@text[start...@pos].includes?('*') &&
+      if path.lchop("::") == "Proc" && !args.empty? && !splatted &&
          args.none? { |a| @table[a].kind.type_param? }
         return @table.proc(args[0...-1], args.last)
       end

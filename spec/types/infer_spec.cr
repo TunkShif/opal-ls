@@ -4462,3 +4462,10 @@ describe "expression lowering and dispatch" do
     type_of_local(r, "outer").should eq "Base"
   end
 end
+
+describe "structural tuple types" do
+  it "distinguishes a pointer suffix from a splatted type parameter" do
+    r = infer("def m(xs : Array(Tuple(Int32, UInt8*)))\n xs.each { |(n, ptr)| copy = n }\nend")
+    type_of_local(r, "copy").should eq "Int32"
+  end
+end

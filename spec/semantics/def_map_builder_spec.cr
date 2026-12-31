@@ -6388,11 +6388,12 @@ describe "generic module and class type parameters in macro hooks" do
     builder.try_update_in_place(map, fid, trees[fid], dsl_tree, dsl_edit).should be_true
     builder.last_reject.should eq DefMapBuilder::EarlyCutoffReject::None
 
-    # Negative guard: adding/changing a declaration inside `record ... do ... end` rejects with ExpansionOutputChanged.
+    # The static fallback now includes the block declarations, so a
+    # signature change already invalidates the structural fingerprint.
     decl_edit = dsl_edit.sub("def sum : Int32", "def sum(scale : Int32) : Int32")
     decl_tree = Items::Lower.lower(parser.parse(decl_edit))
     builder.try_update_in_place(map, fid, trees[fid], decl_tree, decl_edit).should be_false
-    builder.last_reject.should eq DefMapBuilder::EarlyCutoffReject::ExpansionOutputChanged
+    builder.last_reject.should eq DefMapBuilder::EarlyCutoffReject::MacroCallChanged
 
     # Negative guard: changing a `record` field rejects via structural diff (MacroCallChanged).
     field_edit = dsl_edit.sub("y : Int32", "y : Float64")
