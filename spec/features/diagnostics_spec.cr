@@ -247,3 +247,18 @@ describe "type restriction publication" do
     end
   end
 end
+
+describe "diagnostic scheduling" do
+  it "coalesces an open burst and drops closed and superseded documents" do
+    files = (0...12).to_h { |i| {"src/file_#{i}.cr", "1.missing_#{i}\n"} }
+    with_client(files, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 50}) do |c|
+      uris = files.keys.map { |path| c.open(path) }
+      c.notify("textDocument/didClose", {textDocument: {uri: uris.first}})
+      c.notify("textDocument/didChange", {textDocument: {uri: uris.last, version: 2}, contentChanges: [{text: "1\n"}]})
+      c.wait_diagnostics
+      reports = c.notifications("textDocument/publishDiagnostics")
+      reports.map(&.["uri"].as_s).sort.should eq uris[1...-1].sort
+      reports.each { |r| r["diagnostics"].as_a.map(&.["code"].as_s).should eq ["call.undefined_method"] }
+    end
+  end
+end

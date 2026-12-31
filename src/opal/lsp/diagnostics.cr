@@ -471,10 +471,14 @@ module Opal::LSP
     # Staleness guards for debounced/cooperative native diagnostic runs.
     @native_diag_gen = Hash(FileId, UInt64).new(0_u64)
     @program_diag_gen = 0_u64
-    @active_native_diag_fibers = 0
+    # A burst of opens or a program edit can enqueue every overlay at once.
+    # Keep only the latest deadline per file and let one worker share the
+    # cooperative time budget across the entire queue.
+    @pending_diagnostics = {} of FileId => Time::Instant
+    @diagnostic_worker = false
 
     def native_diagnostics_busy? : Bool
-      @active_native_diag_fibers > 0
+      @diagnostic_worker
     end
 
     private def native_diagnostics_enabled? : Bool
@@ -489,6 +493,7 @@ module Opal::LSP
     private def stop_native_diagnostics : Nil
       @program_diag_gen += 1
       @native_diag_gen.clear
+      @pending_diagnostics.clear
     end
 
     private def diag_file_key(file_or_uri : String) : String
@@ -524,16 +529,43 @@ module Opal::LSP
         return
       end
 
-      @active_native_diag_fibers += 1
+      @pending_diagnostics.delete(file_id)
+      @pending_diagnostics[file_id] = Time.instant + debounce
+      return if @diagnostic_worker
+      @diagnostic_worker = true
       spawn(name: "opal-native-diag") do
         begin
-          sleep debounce
-          run_native_diagnostics_for(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
-        rescue ex
-          Log.error(exception: ex) { "native diagnostics failed for #{uri}" }
+          drain_diagnostics
         ensure
-          @active_native_diag_fibers -= 1
+          @diagnostic_worker = false
         end
+      end
+    end
+
+    private def drain_diagnostics : Nil
+      while entry = @pending_diagnostics.first?
+        file, deadline = entry
+        remaining = deadline - Time.instant
+        if remaining > Time::Span::ZERO
+          sleep Math.min(remaining, NATIVE_DIAG_SLICE)
+          next
+        end
+        # Let foreground requests and cancellable searches run first. Bound
+        # the delay for clients sending a steady stream of requests.
+        if remaining > -1.second && (!@jobs.empty? || Time.instant - @last_activity < 15.milliseconds)
+          sleep 15.milliseconds
+          next
+        end
+        @pending_diagnostics.delete(file)
+        state = vfs.file_by_id?(file) || next
+        begin
+          run_native_diagnostics_for(file, state.uri, state.revision, state.version,
+            @native_diag_gen[file], @program_diag_gen)
+        rescue ex
+          Log.error(exception: ex) { "native diagnostics failed for #{state.uri}" }
+        end
+        # Timers and input must get a turn even for many short passes.
+        Fiber.yield
       end
     end
 
@@ -591,6 +623,7 @@ module Opal::LSP
     end
 
     private def clear_native_diagnostics_for(file_id : FileId, uri : String) : Nil
+      @pending_diagnostics.delete(file_id)
       @native_diag_gen[file_id] = (@native_diag_gen[file_id]? || 0_u64) + 1_u64
       key = diag_file_key(uri)
       removed = @native_diagnostics.delete(key)
@@ -602,6 +635,7 @@ module Opal::LSP
     # Bumps program generation and re-evaluates all open overlays (or clears
     # all published native diagnostics when `diagnostics.enabled` is false).
     private def reschedule_open_native_diagnostics : Nil
+      @pending_diagnostics.clear
       @program_diag_gen += 1
       unless native_diagnostics_enabled?
         keys = @native_diagnostics.keys

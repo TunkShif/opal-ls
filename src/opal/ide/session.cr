@@ -847,7 +847,9 @@ module Opal::IDE
       idx = index_for_query(state.id)
       # Only instantiate/fetch Bodies and Typing when call/type checks are enabled.
       if options.enabled && options.max_tier >= 4
-        Diagnostics.new(state, idx, options, bodies: bodies(state), typing: typing(state, idx)).run
+        # A diagnostic scan visits every method. Keep its HIR transient as
+        # in workspace warm-up, while sharing the view's inference results.
+        Diagnostics.new(state, idx, options, typing: typing(state, idx)).run
       else
         Diagnostics.new(state, idx, options).run
       end
