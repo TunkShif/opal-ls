@@ -998,3 +998,67 @@ describe "top-level overload evidence" do
     end
   end
 end
+
+describe "implicit method diagnostics" do
+  it "checks complete instance, class, inherited, included and program overloads" do
+    src = <<-CR
+      def outer(n : Int32); end
+      module Features
+        def feature(*, label : String); end
+      end
+      class Base
+        def inherited(n : Int32); end
+      end
+      class Example < Base
+        include Features
+        private def helper(n : Int32); end
+        def run
+          helper(1)
+          helper("bad")
+          helper(1, 2)
+          inherited("bad")
+          feature()
+          outer("bad")
+          value = rand > 0 ? 1 : nil
+          helper(value)
+        end
+        def self.make(n : Int32); end
+        def self.test
+          make("bad")
+          make(1, extra: 2)
+        end
+      end
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      ds = diag_for(s, root, "src/app.cr").diagnostics
+      ds.map(&.code).sort.should eq %w(call.no_overload call.arity call.no_overload call.missing_named_arg call.no_overload call.uncovered_union call.no_overload call.unknown_named_arg).sort
+    end
+  end
+
+  it "respects top-level fallback, subtype overloads and method_missing" do
+    src = <<-CR
+      def match_it(x : String); end
+      class Parent
+        def visit(x : Int32); end
+        def run; visit("ok"); end
+      end
+      class Child < Parent
+        def visit(x : String); end
+      end
+      class Wrapper
+        def match_it(x : Int32); end
+        def run; match_it("ok"); end
+      end
+      class Dynamic
+        macro method_missing(call)
+          nil
+        end
+        def handle(n : Int32); end
+        def run; handle("ok"); end
+      end
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      diag_for(s, root, "src/app.cr").diagnostics.should be_empty
+    end
+  end
+end

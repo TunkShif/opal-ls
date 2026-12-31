@@ -200,11 +200,11 @@ module Opal::IDE
           end
         end
 
-        # A bare call has no receiver type. Only diagnose an argument
-        # mismatch when lookup proves the entire top-level overload family.
+        # A bare call can fall back from self to Program. Only diagnose
+        # mismatches when resolution covered every possible declaration.
         unless recv_t
           next unless call_res.kind.name_only? || (call_res.coverage.partial? && !call_res.candidates.empty?)
-          unless program_dispatch?(e, name, caller_ns, call_res, body, map)
+          unless complete_implicit_dispatch?(e, name, caller_ns, call_res, body, res.ctx.self_type, map, table)
             audit.record(RuleEvidence::Incomplete, RULE_CALL_ARITY, "calls.implicit_dispatch")
             next
           end
@@ -347,19 +347,41 @@ module Opal::IDE
     # Crystal can retry lookup in Program after a failed instance or
     # file-private match. Blocks can also rebind self through `with ... yield`.
     # Require all visible declarations to be represented in the resolution.
-    private def program_dispatch?(e, name, caller_ns, resolution, body, map) : Bool
+    private def complete_implicit_dispatch?(e, name, caller_ns, resolution, body, self_type, map, table) : Bool
       program = Semantics::DefMap::PROGRAM
-      unless e.global?
-        return false unless caller_ns == program
-        return false if e.syntax.implicit_object_call? || body.scope(e.scope).kind.block?
-      end
       family = resolution.family
-      return false if family.empty? || !family.all? { |m| m.owner == program && m.site.item.kind.def? }
-      return false if has_method_missing?(map, program, class_side: false)
-      map.lookup_member(program, name).all? do |site|
-        (site.item.visibility.private? && site.file != @state.id) ||
-          family.any? { |m| m.site.item.same?(site.item) }
+      return false if family.empty? || family.any? { |m| !m.site.item.kind.def? }
+      return false if map.declarations_incomplete?(program) || has_method_missing?(map, program, class_side: false)
+      represented = ->(site : Semantics::Site) { family.any? { |m| m.site.item.same?(site.item) } }
+      return false unless map.lookup_member(program, name).all? do |site|
+                            (site.item.visibility.private? && site.file != @state.id) || represented.call(site)
+                          end
+      unless e.global?
+        return false if e.syntax.implicit_object_call? || body.scope(e.scope).kind.block?
+        unless caller_ns == program
+          # Crystal retries Program only after self lookup fails. A missing
+          # family on either side is not evidence against the other side.
+          return false unless concrete_call_receiver?(self_type, map, table, allow_virtual: true)
+          return false if receiver_has_fallback?(self_type, name, map, table)
+          t = table[self_type]
+          class_side = t.kind.metaclass?
+          owner = class_side ? table[t.args[0]] : t
+          return false unless owner.kind.named? && owner.def_id == caller_ns
+          # This body may run on a subtype with additional overloads.
+          return false if map.abstract?(caller_ns) || !map.subtypes(caller_ns).empty?
+          return false if name == "new" && class_side
+          if class_side
+            return false unless map.lookup_class_member(caller_ns, name).all? { |site, _| represented.call(site) }
+            if cls = map.program.types["Class"]?
+              return false unless map.lookup_member(cls, name).all? { |site| represented.call(site) }
+            end
+          else
+            return false unless map.lookup_member(caller_ns, name).all? { |site| represented.call(site) }
+          end
+          return true
+        end
       end
+      family.all? { |m| m.owner == program }
     end
 
     # Checks `call.private_method` and `call.protected_method` on resolved calls.
