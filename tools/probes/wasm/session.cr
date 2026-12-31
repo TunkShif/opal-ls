@@ -5,6 +5,7 @@ require "../../../src/opal/ide"
 {% end %}
 
 include Opal
+require "./lifecycle"
 
 def recover
   begin
@@ -40,6 +41,11 @@ def probe(root : String)
   recover
   puts session.hover(state, text.rindex("value").not_nil!.to_u32).not_nil!.markdown
   session.close(uri)
+  {% if flag?(:wasm32) %}
+    lifecycle(root, "/stdlib") if Dir.exists?("/stdlib")
+  {% else %}
+    lifecycle(root, ARGV[0]) unless ARGV.empty?
+  {% end %}
   puts "SESSION_OK"
 end
 

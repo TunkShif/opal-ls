@@ -34,11 +34,17 @@ jobs:
           min-crystal: "1.22.3"
       - name: Establish native answers
         run: |
+          set -euo pipefail
           mkdir -p "$D"
           make deps
           export CRYSTAL_CACHE_DIR="$PWD/.crystal-cache" PKG_CONFIG_PATH="$PWD/build/pkgconfig"
           crystal --version > "$D/native-version.txt"
-          crystal run -Dwithout_mt -Dcrystal_tree_sitter_no_init tools/probes/wasm/session.cr > "$D/native.txt"
+          stdlib=$(crystal env CRYSTAL_PATH | tr ':' '\n' | tail -n 1)
+          test -f "$stdlib/prelude.cr"
+          cp -R "$stdlib" "$D/stdlib"
+          crystal build -Dwithout_mt -Dcrystal_tree_sitter_no_init tools/probes/wasm/session.cr -o "$D/reference"
+          "$D/reference" > "$D/native.txt"
+          "$D/reference" "$D/stdlib" | tee "$D/native-full.txt"
       - name: Install isolated LLVM 24 toolchain
         run: |
           sudo apt-get install -y --no-install-recommends libz3-4 libedit2 libxml2 libpcre2-8-0 zstd
@@ -59,6 +65,7 @@ jobs:
             build/wasm/session.wasm.gz
             build/wasm/native*.txt
             build/wasm/compiler.txt
+            build/wasm/lifecycle.txt
             tools/probes/wasm/verify.cjs
       - name: Verify optimized closure calls
         if: inputs.check_release

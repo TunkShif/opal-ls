@@ -1,10 +1,23 @@
 # WASM session probe
 
-Run this one-shot check in an isolated environment. It uses a synthetic
-two-file project, no stdlib, a search path containing only the project’s lib
-directory and a fixed Linux analysis triple. The native and WASM runs should
-give the same answers. A full stdlib, browser compatibility, heap stability
-and the production bridge need separate tests.
+Run the probe in a fresh module with a private MEMFS. The first run
+uses two files and no stdlib. The second mounts the native compiler’s
+Crystal sources and relative symlinks under /stdlib. Both use the same
+Linux analysis triple and compare answers to a native reference.
+
+The mounted run checks project and stdlib definitions, completion, references
+and 50 open/edit/fix/close cycles. Each edit replaces a numeric argument
+after an emoji using UTF-16 positions. The class method call must produce
+`call.no_overload` and clear on correction. A top-level version of this test
+abstained on Crystal 1.22.3 because `regex/engine.cr` uses the unsupported
+macro input `env("USE_PCRE1")` (#35).
+
+The runner reports module load, source mounting, index construction and
+ten-cycle batch times separately. After each batch it collects garbage and
+reports Boehm heap capacity, heap minus free bytes and WASM linear memory.
+Timings and memory are measurements excluded from answer comparisons.
+MEMFS buffers, JS and engine overhead are outside the Boehm heap. Browser
+latency and total resident memory require separate measurements.
 
 ## GitHub Actions
 
@@ -25,6 +38,8 @@ The default job uses the fork's default optimization and em++ -O2. Download
 
 ```sh
 node tools/probes/wasm/verify.cjs build/wasm/session build/wasm/native.txt
+# Use the same Crystal source tree as the native baseline for the mounted run.
+node tools/probes/wasm/verify.cjs build/wasm/session build/wasm/native-full.txt "$STDLIB"
 ```
 
 Enable `check_release` to additionally test the optimized closure reproducer.
@@ -107,7 +122,7 @@ for mode in debug release; do
   em++ --js-library "$P/traps.js" -O0 -sASSERTIONS=0 --profiling-funcs \
     -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 -sMODULARIZE=1 -sINVOKE_RUN=0 \
     -sNO_EXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 \
-    -sSTACK_SIZE=16777216 -Wl,--gc-sections -sFILESYSTEM=1 \
+    -sSTACK_SIZE=16777216 -Wl,--gc-sections -sFILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS \
     -sEXPORTED_FUNCTIONS=_opal_probe_run --no-entry "$D/$mode.o" "$D/ts.o" \
     "$D/parser.o" "$D/scanner.o" "$D/libyaml.a" "$SDK"/wasm-deps/nothreads/*.a \
     -o "$D/$mode.js"

@@ -4,20 +4,52 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 function answers(text) {
-  return text.split("\n").filter(line => !/ INFO - opal\.workspace: indexed /.test(line)).join("\n").trim();
+  return text.split("\n").filter(line => !line.startsWith("METRIC ") && !/ INFO - opal\.workspace: indexed /.test(line)).join("\n").trim();
 }
 
-async function verify(prefix, baseline) {
+function mountStdlib(mem, root) {
+  const start = performance.now();
+  let files = 0, bytes = 0;
+  function visit(dir, target) {
+    mem.mkdir(target);
+    for (const name of fs.readdirSync(dir).sort()) {
+      const source = path.join(dir, name);
+      const dest = target + "/" + name;
+      const stat = fs.lstatSync(source);
+      if (stat.isSymbolicLink()) {
+        const link = fs.readlinkSync(source);
+        assert(!path.isAbsolute(link), "Expected a relative stdlib symlink");
+        mem.symlink(link, dest);
+      } else if (stat.isDirectory()) {
+        visit(source, dest);
+      } else if (name.endsWith(".cr")) {
+        mem.writeFile(dest, fs.readFileSync(source));
+        files++;
+        bytes += stat.size;
+      }
+    }
+  }
+  visit(root, "/stdlib");
+  console.log("METRIC files=%d bytes=%d mount_ms=%d", files, bytes, performance.now() - start);
+}
+
+async function verify(prefix, baseline, stdlib) {
+  const start = performance.now();
+  let memory;
   const bytes = fs.readFileSync(prefix + ".wasm");
   const module = new WebAssembly.Module(bytes);
   const expected = answers(fs.readFileSync(baseline, "utf8"));
   assert.match(expected, /^recovered\n/);
   assert.match(expected, /value : Int32/);
   assert.match(expected, /SESSION_OK$/);
+  if (stdlib) assert.match(expected, /LIFECYCLE_OK/);
   const output = [];
   const create = require(path.resolve(prefix + ".js"));
   const instance = await create({
-    print(line) { output.push(line); },
+    print(line) {
+      if (line.startsWith("METRIC ")) console.log(line, "linear_bytes=" + memory.buffer.byteLength);
+      output.push(line);
+    },
     instantiateWasm(imports, ready) {
       // Synchronous sessions must never switch fibers. Trap instead of
       // silently accepting an unexpected unwind or rewind.
@@ -28,10 +60,13 @@ async function verify(prefix, baseline) {
         }
       }
       const wasm = new WebAssembly.Instance(module, imports);
+      memory = wasm.exports.memory;
       ready(wasm, module);
       return wasm.exports;
     },
   });
+  console.log("METRIC load_ms=%d", performance.now() - start);
+  if (stdlib) mountStdlib(instance.FS, stdlib);
   instance._opal_probe_run();
   assert.equal(answers(output.join("\n")), expected);
   console.log("WASM session matches native output");
