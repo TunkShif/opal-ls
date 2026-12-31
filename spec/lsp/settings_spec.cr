@@ -7,8 +7,6 @@ include Opal::LSP
 describe Settings do
   it "has defaults, applies nested objects and reports changes" do
     s = Settings.new
-    s.bool("compiler.enabled").should be_true
-    s.bool("compiler.facts").should be_false
     s.bool("diagnostics.enabled").should be_true
     s.int("diagnostics.debounceMs").should eq 150
     s.strings?("diagnostics.disabledRules").should be_nil
@@ -18,17 +16,15 @@ describe Settings do
     s.int("inlayHints.maxTypeLength").should eq 30
     s.string?("compiler.path").should be_nil
     changed = s.apply(JSON.parse(%({"compiler": {"enabled": false, "path": "/x/crystal"}, "budgets": {"references": 2}})))
-    changed.sort.should eq ["budgets.references", "compiler.enabled", "compiler.path"]
-    s.bool("compiler.enabled").should be_false
+    changed.sort.should eq ["budgets.references", "compiler.path"]
     s.float("budgets.references").should eq 2.0
     s.string?("compiler.path").should eq "/x/crystal"
-    s.apply(JSON.parse(%({"compiler": {"enabled": false}}))).should be_empty
+    s.apply(JSON.parse(%({"compiler": {"enabled": true, "facts": true, "debounceMs": 0}}))).should be_empty
   end
 
   it "ignores unknown keys and wrong types" do
     s = Settings.new
     s.apply(JSON.parse(%({"nope": 1, "compiler": {"enabled": "yes", "entries": [1]}, "budgets": "x"}))).should be_empty
-    s.bool("compiler.enabled").should be_true
     s.strings?("compiler.entries").should be_nil
   end
 

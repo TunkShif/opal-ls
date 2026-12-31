@@ -48,10 +48,6 @@ test("buildServerSettings maps server keys and excludes extension-only and empty
 
   const out = buildServerSettings(cfg);
   assert.deepEqual(out, {
-    compiler: {
-      enabled: true,
-      debounceMs: 200,
-    },
     inlayHints: {
       maxTypeLength: 40,
     },
@@ -84,7 +80,7 @@ test("buildServerSettings keeps non-empty compiler.path, cache.dir, and compiler
 });
 
 test("affectsRestartSettings distinguishes restart-only settings from live settings", () => {
-  assert.equal(affectsRestartSettings((s) => s === "opal.compiler.enabled"), true);
+  assert.equal(affectsRestartSettings((s) => s === "opal.compiler.path"), true);
   assert.equal(affectsRestartSettings((s) => s === "opal.cache.dir"), true);
   assert.equal(affectsRestartSettings((s) => s === "opal.server.path"), true);
   assert.equal(affectsRestartSettings((s) => s === "opal.inlayHints.locals"), false);

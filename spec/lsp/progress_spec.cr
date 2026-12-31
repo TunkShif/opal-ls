@@ -9,7 +9,7 @@ private class ProgressClient
   @out = IO::Memory.new
   @next_id = 0
 
-  def initialize(root : String, *, warmup : Bool = false, compiler : Bool = false)
+  def initialize(root : String, *, warmup : Bool = false)
     @server = Server.new(Transport.new(IO::Memory.new, @out))
     @server.project_factory = ->(r : String) { Workspace::Project.new(r, ["lib"], nil, nil, "x86_64-unknown-linux-gnu") }
     @server.index_workers = 1
@@ -17,12 +17,11 @@ private class ProgressClient
     @server.progress_report_interval = 0.seconds
     @server.progress_create_timeout = 100.milliseconds
     @root = root
-    @compiler = compiler
   end
 
   def init(*, work_done_progress : Bool = true) : Nil
     caps = work_done_progress ? {window: {workDoneProgress: true}} : {} of String => String
-    init_opts = {compiler: {enabled: @compiler, debounceMs: 10}, warmup: {enabled: @server.warmup_allowed}}
+    init_opts = {warmup: {enabled: @server.warmup_allowed}}
     request("initialize", {rootUri: VFS.uri_for(@root), capabilities: caps, initializationOptions: init_opts})
     notify("initialized", {} of String => String)
   end
@@ -210,46 +209,6 @@ describe "LSP work-done progress" do
     end
   end
 
-  it "emits a single begin and end for concurrent multi-target compiler checks" do
-    with_temp_project({
-      "shard.yml" => "name: app\nversion: 0.1.0\ntargets:\n  a:\n    main: src/a.cr\n  b:\n    main: src/b.cr\n",
-      "src/a.cr"  => "puts 1\n",
-      "src/b.cr"  => "puts 2\n",
-    }) do |dir|
-      c = ProgressClient.new(dir, compiler: true)
-      c.server.settings.apply(JSON.parse(%({"compiler": {"path": "/usr/bin/true", "facts": false}})))
-      c.init(work_done_progress: true)
-
-      deadline = Time.instant + 3.seconds
-      check_req = nil.as(JSON::Any?)
-      while Time.instant < deadline
-        if req = c.create_requests[1]?
-          check_req = req
-          c.respond(req["id"].as_s)
-          break
-        end
-        sleep 10.milliseconds
-      end
-      check_req.should_not be_nil
-
-      token = check_req.not_nil!["params"]["token"].as_s
-      while Time.instant < deadline
-        prog = c.progress_messages.select { |m| m["params"]["token"].as_s == token }
-        break if prog.any? { |m| m["params"]["value"]["kind"].as_s == "end" }
-        sleep 10.milliseconds
-      end
-
-      # Only indexing + one aggregated "Checking project" token (no duplicate token created).
-      c.create_requests.size.should eq 2
-      prog = c.progress_messages.select { |m| m["params"]["token"].as_s == token }
-      prog.first["params"]["value"]["kind"].as_s.should eq "begin"
-      prog.first["params"]["value"]["title"].as_s.should eq "Checking project"
-      prog.last["params"]["value"]["kind"].as_s.should eq "end"
-
-      c.request("shutdown")
-    end
-  end
-
   it "does not start progress after shutdown while create is pending" do
     with_temp_project({
       "shard.yml" => "name: app\nversion: 0.1.0\n",
@@ -274,45 +233,6 @@ describe "LSP work-done progress" do
 
       token = warmup_req.not_nil!["params"]["token"].as_s
       c.progress_messages.select { |m| m["params"]["token"].as_s == token }.should be_empty
-    end
-  end
-
-  it "emits begin and end for compiler checks via Checker hooks" do
-    with_temp_project({
-      "shard.yml"  => "name: app\nversion: 0.1.0\ntargets:\n  app:\n    main: src/app.cr\n",
-      "src/app.cr" => "puts 1\n",
-    }) do |dir|
-      c = ProgressClient.new(dir, compiler: true)
-      # Point compiler to a fast no-op executable so the test doesn't invoke real crystal build.
-      c.server.settings.apply(JSON.parse(%({"compiler": {"path": "/usr/bin/true", "facts": false}})))
-      c.init(work_done_progress: true)
-
-      deadline = Time.instant + 3.seconds
-      check_req = nil.as(JSON::Any?)
-      while Time.instant < deadline
-        if req = c.create_requests[1]?
-          check_req = req
-          c.respond(req["id"].as_s)
-          break
-        end
-        sleep 10.milliseconds
-      end
-      check_req.should_not be_nil
-
-      token = check_req.not_nil!["params"]["token"].as_s
-      while Time.instant < deadline
-        prog = c.progress_messages.select { |m| m["params"]["token"].as_s == token }
-        break if prog.any? { |m| m["params"]["value"]["kind"].as_s == "end" }
-        sleep 10.milliseconds
-      end
-
-      prog = c.progress_messages.select { |m| m["params"]["token"].as_s == token }
-      prog.first["params"]["value"]["kind"].as_s.should eq "begin"
-      prog.first["params"]["value"]["title"].as_s.should eq "Checking project"
-      prog.first["params"]["value"]["message"].as_s.should eq "app.cr"
-      prog.last["params"]["value"]["kind"].as_s.should eq "end"
-
-      c.request("shutdown")
     end
   end
 end

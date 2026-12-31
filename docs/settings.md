@@ -4,18 +4,15 @@
 
 Pass them as `initializationOptions` when the client starts the server, or
 send them later with `workspace/didChangeConfiguration` (`{"settings": {"opal": {...}}}`).
-Nested objects: `compiler.enabled` is `{"compiler": {"enabled": ...}}`. Unknown keys
+Nested objects: `diagnostics.enabled` is `{"diagnostics": {"enabled": ...}}`. Unknown keys
 and wrong types are logged and ignored. Settings marked *restart* are read once, at startup.
 
 ## `compiler`
 
 | Key | Type | Default | |
 |---|---|---|---|
-| `compiler.enabled` | bool | `true` | Background `crystal build --no-codegen` checks (diagnostics, compiler facts). Off: no compiler-derived data at all (no checks, no stdlib facts, cached facts not used). Formatting and macro expansion use the compiler regardless. *restart* |
-| `compiler.path` | string | — | The `crystal` executable (default `$CRYSTAL`, else `crystal` on `PATH`). *restart* |
-| `compiler.entries` | string array | — | Program entry files, relative to the root, overriding `shard.yml` `targets` and conventional `src/<name>.cr` (for both static indexing and compiler checks). Prefer listing app programs as `targets` in `shard.yml`; use this for libraries whose entry file does not match `src/<name>.cr`. A file outside every entry is compiled alone. *restart* |
-| `compiler.debounceMs` | int | `150` | Delay before a check after a save, in milliseconds. *restart* |
-| `compiler.facts` | bool | `false` | Opt-in legacy fallback: add the facts exporter to each check for compiler-exported macro methods and ivar types, and export stdlib facts once per Crystal version and target (cached in the global layer). *restart* |
+| `compiler.path` | string | — | The `crystal` executable for discovery and formatting (default `$CRYSTAL`, else `crystal` on `PATH`). *restart* |
+| `compiler.entries` | string array | — | Program entry files, relative to the root, overriding `shard.yml` `targets` and conventional `src/<name>.cr` for native indexing. Prefer listing app programs as `targets` in `shard.yml`; use this for libraries whose entry file does not match `src/<name>.cr`. *restart* |
 
 ## `diagnostics`
 

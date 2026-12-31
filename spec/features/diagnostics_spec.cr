@@ -131,24 +131,6 @@ describe "native diagnostics" do
     end
   end
 
-  it "merges compiler and native diagnostics without duplicating lines covered by crystal", tags: "slow" do
-    with_client({
-      "shard.yml" => "name: x\ntargets:\n  x:\n    main: src/x.cr\n",
-      "src/x.cr"  => "require \"./missing\"\n",
-    }, compiler: COMPILER_ON, diagnostics: {enabled: true, debounceMs: 0}) do |c|
-      c.wait_compiler
-      c.open("src/x.cr")
-      c.wait_compiler
-      c.wait_diagnostics
-
-      diags = c.diagnostics("src/x.cr").not_nil!
-      # Line 0 has both a crystal error and a native unresolved_require -> crystal wins, no duplicate on line 0.
-      line0 = diags.select { |d| d["range"]["start"]["line"].as_i == 0 }
-      line0.size.should eq 1
-      line0.first["source"].should eq "crystal"
-    end
-  end
-
   it "publishes live declaration and control-flow diagnostics with related information" do
     with_client({
       "src/a.cr" => "class Model; end\n",

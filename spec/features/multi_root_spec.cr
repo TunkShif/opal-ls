@@ -17,7 +17,7 @@ private TWO = {
   "tool/lib/dep/src/dep.cr" => "module Dep\n  def self.v2; end\nend\n",
 }
 
-private def with_folders(files, folders, stdlib = MULTI_ROOT_STD, compiler = {enabled: false}, &)
+private def with_folders(files, folders, stdlib = MULTI_ROOT_STD, compiler = {} of String => String, &)
   c = FeatureClient.new(files, stdlib, compiler, folders: folders)
   yield c
 ensure
@@ -123,52 +123,6 @@ describe "multi-root workspaces" do
   it "maps folders inside one project to that project" do
     with_folders(TWO, ["app/src", "app"]) do |c|
       c.server.indexes.map(&.project.root).should eq [File.join(c.root, "app")]
-    end
-  end
-
-  # Runs the installed compiler. Each program needs its project's own
-  # `lib/dep` (`Dep.v1` / `Dep.v2`): compiled anywhere else, `require
-  # "dep"` fails or finds the wrong version.
-  compiler = {enabled: true, debounceMs: 0}
-  broken = TWO.merge({
-    "app/src/app.cr"   => "require \"dep\"\nDep.v1\n1.app_error\n",
-    "tool/src/tool.cr" => "require \"dep\"\nDep.v2\n1.tool_error\n",
-  })
-
-  it "checks each folder's programs in its own directory", tags: "slow" do
-    with_folders(broken, ["app", "tool"], compiler: compiler) do |c|
-      c.wait_compiler
-      c.diagnostics("app/src/app.cr").not_nil!.map(&.["message"].as_s).should eq ["undefined method 'app_error' for Int32"]
-      c.diagnostics("tool/src/tool.cr").not_nil!.map(&.["message"].as_s).should eq ["undefined method 'tool_error' for Int32"]
-    end
-  end
-
-  it "checks a nested project in its own directory", tags: "slow" do
-    files = {
-      "shard.yml"              => "name: outer\n",
-      "sub/shard.yml"          => "name: sub\ntargets:\n  sub:\n    main: src/sub.cr\n",
-      "sub/src/sub.cr"         => "require \"dep\"\nDep.v1\n1.sub_error\n",
-      "sub/lib/dep/src/dep.cr" => "module Dep\n  def self.v1; end\nend\n",
-    }
-    with_folders(files, ["."], compiler: compiler) do |c|
-      c.open("sub/src/sub.cr")
-      c.wait_compiler
-      c.diagnostics("sub/src/sub.cr").not_nil!.map(&.["message"].as_s).should eq ["undefined method 'sub_error' for Int32"]
-    end
-  end
-
-  it "keeps compiler facts in the index of the entry's root", tags: "slow" do
-    files = TWO.merge({
-      "app/src/app.cr"   => "require \"dep\"\nDep.v1\nclass Gen\n  {% for n in %w(made_in_app) %}\n    def {{n.id}}; 1; end\n  {% end %}\nend\nGen.new.made_in_app\n",
-      "tool/src/tool.cr" => "require \"dep\"\nDep.v2\nclass Gen\n  {% for n in %w(made_in_tool) %}\n    def {{n.id}}; 1; end\n  {% end %}\nend\nGen.new.made_in_tool\n",
-    })
-    with_folders(files, ["app", "tool"], compiler: {enabled: true, debounceMs: 0, facts: true}) do |c|
-      c.wait_compiler
-      app, tool = c.server.indexes
-      app.facts.methods.map(&.header).should contain "made_in_app()"
-      app.facts.methods.map(&.header).should_not contain "made_in_tool()"
-      tool.facts.methods.map(&.header).should contain "made_in_tool()"
-      tool.facts.methods.map(&.header).should_not contain "made_in_app()"
     end
   end
 
@@ -321,53 +275,6 @@ describe "multi-root workspaces" do
       r = c.request("workspace/symbol", {query: "app_only"})
       r.as_a.should be_empty
     end
-  end
-
-  it "checks an added folder and clears a removed folder's diagnostics", tags: "slow" do
-    with_folders(broken, ["app"], compiler: compiler) do |c|
-      c.wait_compiler
-      c.diagnostics("tool/src/tool.cr").should be_nil
-      folders_changed(c, added: ["tool"])
-      c.wait_compiler
-      c.diagnostics("tool/src/tool.cr").not_nil!.map(&.["message"].as_s).should eq ["undefined method 'tool_error' for Int32"]
-      folders_changed(c, removed: ["tool"])
-      c.diagnostics("tool/src/tool.cr").should eq [] of JSON::Any
-      # The app's diagnostics stay.
-      c.diagnostics("app/src/app.cr").not_nil!.size.should eq 1
-    end
-  end
-
-  # Neovim's sequence: every folder named through a symlink, the buffer
-  # by real path, opened (and checked as a loose file) before its folder
-  # is added.
-  it "clears diagnostics of a buffer opened by real path when its symlinked folder goes", tags: "slow" do
-    real_root = File.tempname("opal-real")
-    Dir.mkdir_p(real_root)
-    link = File.tempname("opal-link")
-    File.symlink(real_root, link)
-    c = FeatureClient.new(broken, MULTI_ROOT_STD, compiler, root: link, folders: ["app"])
-    real = File.join(File.realpath(real_root), "tool/src/tool.cr")
-    names = [VFS.uri_for(real), c.uri("tool/src/tool.cr")]
-    # Diagnostics as a client that keys them by URI sees them.
-    last = ->(name : String) { c.notifications("textDocument/publishDiagnostics").reverse.find { |n| n["uri"].as_s == name }.try(&.["diagnostics"].as_a) }
-    errors = -> { (last.call(names[0]) || [] of JSON::Any).map(&.["message"].as_s) }
-    c.wait_compiler
-    c.notify("textDocument/didOpen", {textDocument: {uri: names[0], languageId: "crystal", version: 1, text: File.read(real)}})
-    c.wait_compiler
-    folder = [{uri: c.uri("tool"), name: "tool"}]
-    c.notify("workspace/didChangeWorkspaceFolders", {event: {added: folder, removed: [] of String}})
-    c.wait_compiler
-    errors.call.should eq ["undefined method 'tool_error' for Int32"]
-    c.notify("workspace/didChangeWorkspaceFolders", {event: {added: [] of String, removed: folder}})
-    c.wait_compiler
-    errors.call.should be_empty
-    # The buffer's own program (checked while it was a loose file, under
-    # its real path) went with the folder too.
-    c.server.checker.not_nil!.problems(real).should be_empty
-  ensure
-    c.try(&.cleanup(keep: true))
-    File.delete(link) if link && File.symlink?(link)
-    FileUtils.rm_rf(real_root) if real_root
   end
 
   it "applies edits to the index that owns the file" do

@@ -14,11 +14,9 @@ class FeatureClient
 
   # *stdlib*: files placed in a fake stdlib dir with a prelude.cr that
   # requires them all.
-  # *compiler*: `initializationOptions.compiler`; the real compiler is off
-  # unless a spec asks for it.
   # *cache*: `initializationOptions.cache` (off unless given). *root*:
   # reuse a project directory (a second session over the same files).
-  def initialize(files : Hash(String, String), stdlib : Hash(String, String)? = nil, compiler = {enabled: false}, workspace_caps = {} of String => String, references = {includePossible: false}, budgets = {} of String => Float64,
+  def initialize(files : Hash(String, String), stdlib : Hash(String, String)? = nil, compiler = {} of String => String, workspace_caps = {} of String => String, references = {includePossible: false}, budgets = {} of String => Float64,
                  cache = {enabled: false}, root : String? = nil, warmup = {enabled: false}, crystal_version : String? = nil,
                  text_document_caps = {} of String => String, real_stdlib = false, folders : Array(String)? = nil,
                  diagnostics = {enabled: false})
@@ -142,16 +140,6 @@ class FeatureClient
     found
   end
 
-  # Waits for background compiler runs to finish.
-  def wait_compiler(timeout = 30.seconds) : Nil
-    deadline = Time.instant + timeout
-    sleep 10.milliseconds
-    while @server.checker.try(&.busy?)
-      raise "compiler still busy" if Time.instant > deadline
-      sleep 10.milliseconds
-    end
-  end
-
   # Waits for debounced background native diagnostics fibers to finish.
   def wait_diagnostics(timeout = 10.seconds) : Nil
     deadline = Time.instant + timeout
@@ -222,7 +210,7 @@ class FeatureClient
   end
 end
 
-def with_client(files, stdlib = nil, compiler = {enabled: false}, workspace_caps = {} of String => String, references = {includePossible: false}, budgets = {} of String => Float64, *, real_stdlib = false, diagnostics = {enabled: false}, &)
+def with_client(files, stdlib = nil, compiler = {} of String => String, workspace_caps = {} of String => String, references = {includePossible: false}, budgets = {} of String => Float64, *, real_stdlib = false, diagnostics = {enabled: false}, &)
   c = FeatureClient.new(files, stdlib, compiler, workspace_caps, references, budgets, real_stdlib: real_stdlib, diagnostics: diagnostics)
   yield c
 ensure

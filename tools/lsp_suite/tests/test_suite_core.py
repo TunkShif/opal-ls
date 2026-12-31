@@ -254,8 +254,7 @@ class TestAssertionsAndReport(unittest.TestCase):
             self.assertIn("native", by_name[name].tags)
             self.assertNotIn("compiler_facts", by_name[name].tags)
         for name in ("cache", "facts", "factbodies"):
-            self.assertIn(name, by_name)
-            self.assertIn("compiler_facts", by_name[name].tags)
+            self.assertNotIn(name, by_name)
 
 
 if __name__ == "__main__":

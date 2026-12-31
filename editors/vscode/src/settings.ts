@@ -16,11 +16,8 @@ interface ServerSettingSpec {
  * excluded so opal never receives unknown keys.
  */
 export const SERVER_SETTINGS: readonly ServerSettingSpec[] = [
-  { path: "compiler.enabled", kind: "bool", restart: true },
   { path: "compiler.path", kind: "string", restart: true },
   { path: "compiler.entries", kind: "stringArray", restart: true },
-  { path: "compiler.debounceMs", kind: "number", restart: true },
-  { path: "compiler.facts", kind: "bool", restart: true },
   { path: "diagnostics.enabled", kind: "bool" },
   { path: "diagnostics.debounceMs", kind: "number" },
   { path: "diagnostics.disabledRules", kind: "stringArray" },

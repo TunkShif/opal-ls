@@ -1,7 +1,4 @@
-require "./compiler/output"
 require "./compiler/job"
 require "./compiler/toolchain"
 require "./compiler/project_detect"
-require "./compiler/checker"
 require "./compiler/exporter"
-require "./compiler/stdlib_export"

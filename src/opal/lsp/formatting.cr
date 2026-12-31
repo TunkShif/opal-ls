@@ -36,7 +36,8 @@ module Opal::LSP
 
     # Formatted buffer, or nil (logged) when the formatter fails.
     private def format_text(state : FileState) : String?
-      result = toolchain.format(state.text).wait
+      root = indexes.empty? ? (@roots.first? || Dir.current) : index.project.root
+      result = Compiler::Toolchain.new(crystal_path, root).format(state.text).wait
       return result.stdout if result.success?
       reason = result.launch_error || result.stderr.lines.first?.try(&.strip) || "exit #{result.exit_code}"
       Log.info { "format #{state.uri}: #{reason}" }

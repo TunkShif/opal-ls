@@ -338,10 +338,6 @@ NAV_APP = {
     CR
 }
 
-# Runs the installed compiler (~0.5 s per check).
-COMPILER_ON       = {enabled: true, debounceMs: 0}
-COMPILER_FACTS_ON = {enabled: true, debounceMs: 0, facts: true}
-
 REFS_APP = {
   "shard.yml"  => "name: app\ntargets:\n  app:\n    main: src/app.cr\n",
   "src/app.cr" => <<-CR,

@@ -1,5 +1,5 @@
--- Async compiler diagnostics, inlay hint refresh, :e reload, fix+save clear,
--- compiler facts hover, macro expansion, and unsaved buffer formatting in Neovim.
+-- Async native diagnostics, inlay hint refresh, :e reload, fix+save clear,
+-- native hover, macro expansion, and unsaved buffer formatting in Neovim.
 local H = dofile(os.getenv("OPAL_ROOT") .. "/tools/nvim/common.lua").start("src/app.cr")
 local td, req = H.td(), H.req
 local function hover(line, col)
@@ -7,12 +7,12 @@ local function hover(line, col)
   return (r and r.contents.value or "nil"):gsub("\n", " | "), t
 end
 
--- 1. hover answers while the first check runs; undeclared ivar typed from assignment
+-- 1. hover answers on open; undeclared ivar typed from assignment
 local h1 = hover(11, 0)
-H.check_contains("hover w before check", h1, "w", "textDocument/hover")
+H.check_contains("hover w on open", h1, "w", "textDocument/hover")
 local su0 = vim.uri_from_fname(H.work .. "/src/shapes.cr")
 local sh0 = req("textDocument/hover", { textDocument = { uri = su0 }, position = { line = 18, character = 5 } })
-H.check_contains("hover @label before check", sh0 and sh0.contents.value or "nil", "@label : String", "textDocument/hover")
+H.check_contains("hover @label on open", sh0 and sh0.contents.value or "nil", "@label : String", "textDocument/hover")
 
 -- 2. diagnostics arrive asynchronously & inlay hints refresh
 vim.lsp.inlay_hint.enable(true, { bufnr = 0 })
@@ -28,7 +28,7 @@ for _, ih in ipairs(vim.lsp.inlay_hint.get({ bufnr = 0 })) do
   shown[#shown + 1] = (ih.inlay_hint.position.line + 1) .. ih.inlay_hint.label
 end
 local shown_str = table.concat(shown, " ")
-H.check("inlay hints refreshed after check",
+H.check("inlay hints on open",
   shown_str:find("12: Int32", 1, true) ~= nil and shown_str:find("13: String", 1, true) ~= nil,
   shown_str, "textDocument/inlayHint")
 
@@ -37,9 +37,9 @@ vim.cmd("edit")
 vim.wait(1000)
 H.check_eq("diagnostics preserved after :e", #vim.diagnostic.get(0), 1, "textDocument/publishDiagnostics")
 
--- 3. compiler facts: generated methods and definition
-H.check_contains("hover w after check", hover(11, 0), "w : Int32", "textDocument/hover")
-H.check_contains("hover p after check", hover(12, 0), "p : String", "textDocument/hover")
+-- 3. Native expansion of generated methods and definition
+H.check_contains("hover w after reload", hover(11, 0), "w : Int32", "textDocument/hover")
+H.check_contains("hover p after reload", hover(12, 0), "p : String", "textDocument/hover")
 local def = req("textDocument/definition", { textDocument = td, position = { line = 11, character = 7 } })
 local def_loc = def and def[1] and (vim.uri_to_fname(def[1].uri):match("[^/]+$") .. ":" .. (def[1].range.start.line + 1)) or "nil"
 H.check_eq("definition s.width", def_loc, "shapes.cr:9", "textDocument/definition")
@@ -53,7 +53,7 @@ H.check_eq("diagnostics cleared after fix+save", #vim.diagnostic.get(0), 0, "tex
 vim.wait(1000)
 vim.cmd("edit " .. H.work .. "/src/shapes.cr")
 local sh = req("textDocument/hover", { textDocument = { uri = vim.uri_from_bufnr(0) }, position = { line = 18, character = 5 } })
-H.check_contains("hover @label compiler-backed", sh and sh.contents.value or "nil", "@label : String", "textDocument/hover")
+H.check_contains("hover @label from assignment", sh and sh.contents.value or "nil", "@label : String", "textDocument/hover")
 vim.cmd("buffer " .. H.work .. "/src/app.cr")
 
 -- 5. macro expansion of `getter`, `define_fsm`, `included` hook, and unsaved edits in shapes.cr

@@ -18,7 +18,7 @@
 #   make probes          build analysis probes into bin/probes/ (tools/README.md)
 #   make macro-parity    run all macro parity checks against Crystal (issue #49)
 #   make lsp-check       Python stdio LSP feature suite (tools/lsp_suite/)
-#   make lsp-check-native  Native-only stdio suite (compiler facts disabled)
+#   make lsp-check-native  Native stdio suite
 #   make nvim-check      headless Neovim real-editor E2E checks (tools/nvim/)
 #   make distclean  remove deps and build outputs
 
@@ -67,7 +67,7 @@ SOURCES := $(shell find src -name '*.cr' 2>/dev/null)
 # (positions and layout matter) and stays as written.
 FORMAT_PATHS := src spec tools/build/gen_syntax.cr tools/probes
 
-.PHONY: all build release deps spec spec-fast format format-check boundary-check verify-static grammar-check grammar-check-ext grammar-test grammar-update syntax-gen version-check version-sync probes macro-parity lsp-check lsp-check-native nvim-check showcase clean distclean
+.PHONY: all build release deps spec spec-fast format format-check boundary-check verify-static grammar-check grammar-check-ext grammar-test grammar-update syntax-gen version-check version-sync probes macro-parity runtime-check lsp-check lsp-check-native nvim-check showcase clean distclean
 
 all: build
 
@@ -208,6 +208,9 @@ macro-parity: bin/probes/macro_eval_batch bin/probes/macro_book_probe
 # Python stdio feature & semantics suite (multi-server, real Crystal stdlib).
 LSP_SUITE_SERVERS ?= opal
 LSP_SUITE_ARGS ?= --exclude-tag tradeoffs
+runtime-check: release
+	python3 tools/runtime_check.py
+
 lsp-check: release
 	python3 tools/lsp_suite/cli.py --server $(LSP_SUITE_SERVERS) $(LSP_SUITE_ARGS)
 

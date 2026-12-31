@@ -2,8 +2,8 @@ require "../support/feature_client"
 require "../support/prelude"
 
 # Persistent cache through the server: a second session over the same
-# project reads item trees, word sets and compiler facts from the cache.
-private def session(root, files, cache_dir, compiler = {enabled: false}, enabled = true, version : String? = nil, &)
+# project reads item trees and word sets from the cache.
+private def session(root, files, cache_dir, compiler = {} of String => String, enabled = true, version : String? = nil, &)
   c = FeatureClient.new(files, PRELUDE_FILES, compiler, cache: {enabled: enabled, dir: cache_dir}, root: root, crystal_version: version)
   yield c
 ensure
@@ -157,26 +157,6 @@ describe "persistent cache" do
         c.server.index.local.not_nil!.hits.should eq 0
         c.server.index.store.not_nil!.hits.should eq 0
         c.server.index.def_map.lookup_path("Model").should_not be_nil
-      end
-    end
-  end
-
-  it "applies the previous session's compiler facts before the first check", tags: "slow" do
-    files = {
-      "shard.yml" => "name: x\ntargets:\n  x:\n    main: src/x.cr\n",
-      "src/x.cr"  => "class Crate\n  {% for n in %w(width) %}\n    def {{n.id}} : Int32; 1; end\n  {% end %}\nend\nb = Crate.new\nw = b.width\n",
-    }
-    with_dirs do |root, cache|
-      session(root, files, cache, compiler: {enabled: true, debounceMs: 0, facts: true}) do |c|
-        c.wait_compiler
-        c.server.index.facts.methods.should_not be_empty
-      end
-      # Compiler on, but nothing checked yet: facts come from the cache.
-      session(root, files, cache, compiler: {enabled: true, debounceMs: 60_000, facts: true}) do |c|
-        c.server.index.facts.methods.map(&.header).should contain "width() : Int32"
-        u = c.open("src/x.cr")
-        hover = c.request("textDocument/hover", {textDocument: {uri: u}, position: c.pos("src/x.cr", "w = b")})
-        hover["contents"]["value"].as_s.should contain "Int32"
       end
     end
   end

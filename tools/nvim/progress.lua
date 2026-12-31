@@ -1,6 +1,4 @@
 -- Work-done progress: verifies real Neovim receives `LspProgress` events
--- (begin/report/end) for initial indexing, background warm-up, and compiler
--- checks without protocol errors.
 local events = {}
 local by_token = {}
 
@@ -30,10 +28,10 @@ local function ended(title)
 end
 
 vim.wait(15000, function()
-  return ended("Indexing workspace") and ended("Warming up workspace") and ended("Checking project")
+  return ended("Indexing workspace") and ended("Warming up workspace")
 end)
 
-for _, title in ipairs({ "Indexing workspace", "Checking project", "Warming up workspace" }) do
+for _, title in ipairs({ "Indexing workspace", "Warming up workspace" }) do
   local found
   for _, t in pairs(by_token) do
     if t.title == title then found = t break end

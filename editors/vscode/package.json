@@ -182,11 +182,6 @@
           "scope": "application",
           "description": "Warn once on startup if `crystal-lang-tools.crystal-lang` is installed alongside Opal."
         },
-        "opal.compiler.enabled": {
-          "type": "boolean",
-          "default": true,
-          "description": "Background `crystal build --no-codegen` checks (diagnostics, compiler facts). Off: no compiler-derived data at all. Formatting and macro expansion use the compiler regardless. (Requires server restart.)"
-        },
         "opal.compiler.path": {
           "type": "string",
           "default": "",
@@ -199,17 +194,6 @@
           },
           "default": [],
           "description": "Program entry files, relative to the root, overriding `shard.yml` `targets` and conventional `src/<name>.cr`. Leave empty to use `shard.yml`. (Requires server restart.)"
-        },
-        "opal.compiler.debounceMs": {
-          "type": "integer",
-          "default": 150,
-          "minimum": 0,
-          "description": "Delay before a compiler check after a save, in milliseconds. (Requires server restart.)"
-        },
-        "opal.compiler.facts": {
-          "type": "boolean",
-          "default": false,
-          "description": "Opt-in legacy fallback: add the facts exporter to each check for compiler-exported macro methods and ivar types. (Requires server restart.)"
         },
         "opal.diagnostics.enabled": {
           "type": "boolean",

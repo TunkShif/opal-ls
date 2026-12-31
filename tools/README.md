@@ -31,8 +31,6 @@ usage comment.
 | `summary_blowup ROOT FILE LINE [REPEATS]` | summary computation count, hits, and time for the def at `FILE:LINE` (`REPEATS=2` measures warm cache) |
 | `decl_diff ROOT [--entry FILE] [--flag FLAG]...` | declaration-level `DefMap` dump and rebuild timings for `macros/diff/decl_diff.py` |
 | `macro_failures ROOT [--entry FILE] [--flag FLAG]... [--max-expansions N] [--top N] [--json]` | failed declaration-level macro expansions grouped by phase, normalized reason, and origin (works on uncompilable projects) |
-| `facts_delta ROOT [--entry FILE] [--flag FLAG]... [--stdlib] [--top N] [--json]` | passive `CompilerFacts` delta telemetry grouping `missing_owner`, `missing_member` (macro/inline/hook span vs other), and `attached_body` gaps against a real compiler check |
-| `facts_audit ROOT [--entry FILE] [--flag FLAG]... [--mode prod\|raw] [--prefix DIR] [--file-bodies] [--no-stdlib] [--json OUT] [--events OUT]` | 4-config (A/B/C/D) compiler dependency audit comparing native vs. project/stdlib/both facts across declarations, attached-body selection funnels, `ivar_type`, local/block-arg types, call resolutions, and macro failures (#82 / #101) |
 | `diag_audit ROOT [--prefix DIR]... [--max-tier N] [--disable RULE]... [--flag FLAG]... [--no-stdlib] [--max-samples N] [--json OUT]` | audits native diagnostics (`IDE::Session#diagnostics`) across every workspace file of a project, reporting findings by rule and `DiagnosticAudit` accepted/rejected/incomplete abstention breakdown (#40) |
 | `macro_eval_batch FILE.cr` | evaluates top-level inline macros and macro calls in `FILE.cr` with `stdout_io` capture; used by `macros/parity/method_fuzz.py` and `ast_roundtrip.py` |
 | `macro_book_probe ROOT [--flag FLAG]... FILE...` | runs declaration-level macro expansion on standalone fixtures capturing `{% puts %}` output, failures, and `DefMap` types/methods; used by `macros/parity/macro_book_diff.py` |
@@ -45,6 +43,7 @@ usage comment.
 | `startup ROOT [RUNS]` | startup split: detect, `Index#load` (walk / parse rounds / require resolution / word sets / trim), DefMap build. `WORKERS=n` |
 | `grammar_bench [--stdlib\|--ext\|--repo\|PATH...] [--runs N] [--top N] [--edits N] [--json]` | `tree-sitter-crystal` metadata/table sizes, cold & warm throughput (raw C runtime vs `Syntax::Parser`), slowest files, and incremental 1-char edit latency |
 | `mem_profile [ROOT] [INFER_FILES] [VFS_FILES]` | isolated per-component memory attribution (OS RSS/footprint, Boehm GC heap/live, libc `uordblks`, live `Syntax::Tree` count) |
+| `make runtime-check` | Record subprocesses during cold, warm, legacy-cache, multi-root and missing-toolchain LSP sessions |
 | `type_marks ROOT FILE...` | opal type of every `__t(expr)` marker, spelled like the compiler; used by `tools/probes/book_diff.py` |
 | `macro_sites ROOT < sites.jsonl` | macro evaluator expansion and inferred type of each macro call site; used by `macros/diff/run.py` |
 
@@ -122,7 +121,7 @@ Suite tracks (`--tag`):
 - **`tradeoffs`**: architectural comparison suite (`tradeoffs_whole_program_inference`) covering genuine whole-program single-entry compiler vs. modular static analysis tradeoffs (unannotated parameter inference inside def bodies, concrete generic instantiation vs. declared `T`, abstract supertype narrowing by sole caller, abstract-def `definition` dispatch, and unconstrained generic module parameter completion). Excluded from `make lsp-check` via `--exclude-tag tradeoffs`, included in multi-server comparison runs.
 - **`audit`**: deterministic protocol audit (`audit_protocol`), plus `--audit-root DIR` for multi-server corpus fuzzing over real Crystal projects.
 - **`portable`**: all conformance + audit suites plus the 14 migrated `tools/fixtures/` suites (`smoke`, `calls`, `chains`, `workspace`, `ffi`, `macros`, `constants`, `constructors`, `macrocalls`, `defmacros`, `recovery`, `typeparams`, `metaclass`, `heredocs`).
-- **`opal`**: `opal`-specific lifecycle suites (`cache`, `facts`, `factbodies`).
+- **`opal`**: `opal`-specific lifecycle suites (`cache_native`, `facts_native`, `factbodies_native`).
 
 To add a new portable test without writing Python, add a compilable real-stdlib
 fixture with `shard.yml` `targets:` under `tools/fixtures/conformance_semantics/`,
@@ -166,8 +165,8 @@ to `NVIM_REPORT_JSON` and accepts `LSP_CMD_JSON` / `LSP_SERVER_NAME`.
 | `navigation` | `navigation/src/demo.cr` | `vim.lsp.buf.type_definition`, `vim.lsp.buf.declaration`, and `vim.lsp.buf.format({range})` + whole-document format |
 | `annotations` | `annotations/src/demo.cr` | `[` trigger character, insert-mode `@[` and `@[JSON::` autotrigger (`xs = [` opens nothing), explicit annotation arg completions and hovers |
 | `multiroot` | `multiroot/` | `vim.lsp.buf.add_workspace_folder` / `remove_workspace_folder` across two projects with independent `lib/dep`, diagnostics, and `workspace/symbol` |
-| `progress` | `progress/` | Real `LspProgress` autocmd receiving `begin` → `end` for workspace indexing, compiler checks, and warm-up |
-| `compiler` | `compiler/` | Async `vim.diagnostic.get`, `vim.lsp.inlay_hint` refresh after check, `:e` reload, fix+save clear, `opal/expandMacro`, and `apply_text_edits` formatting |
+| `progress` | `progress/` | Real `LspProgress` autocmd receiving `begin` → `end` for workspace indexing and warm-up |
+| `compiler` | `compiler/` | Async `vim.diagnostic.get`, `vim.lsp.inlay_hint` on open, `:e` reload, fix+save clear, `opal/expandMacro`, and `apply_text_edits` formatting |
 | `entries` | `entries/` | Convention entry resolution (`lib_ok`) and `window/showMessage` warning on adding `no_entry` workspace folder |
 
 Shared helpers (`start`, `req`, `hover`, `set_line`, `check`, `check_eq`,

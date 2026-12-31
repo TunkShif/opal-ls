@@ -47,7 +47,34 @@ module Opal::LSP
     # Process exit code once `exit` arrives: 0 after shutdown, else 1.
     getter exit_code : Int32? = nil
     # Overridable for tests: builds the project for a workspace root.
-    property project_factory : Proc(String, Workspace::Project) = ->(root : String) { Workspace::Project.detect(root) }
+    property project_factory : Proc(String, Workspace::Project)?
+
+    private def crystal_path : String
+      @settings.string?("compiler.path") || ENV["CRYSTAL"]? || "crystal"
+    end
+
+    # Explicit `compiler.entries` paths for *dir*, if the setting applies to
+    # it: always on the primary root, and on other workspace roots where at
+    # least one configured file exists.
+    private def configured_entries_for(dir : String) : Array(String)?
+      return nil unless (i = @roots.index(dir)) && (list = @settings.strings?("compiler.entries"))
+      full = list.map { |e| File.expand_path(e, dir) }
+      (i == 0 || full.any? { |e| File.file?(e) }) ? full : nil
+    end
+
+    @refresh_id = 0
+
+    # Asks the client to re-request inlay hints and semantic tokens
+    # (when it advertised support); their answers depend on the index.
+    private def refresh_views(only : Array(String)? = nil) : Nil
+      {"inlayHint" => "workspace/inlayHint/refresh", "semanticTokens" => "workspace/semanticTokens/refresh"}.each do |cap, method|
+        next if only && !only.includes?(cap)
+        next unless @client_capabilities.dig?("workspace", cap, "refreshSupport").try(&.as_bool?)
+        @refresh_id += 1
+        @transport.write(JsonRpc.request("opal-refresh-#{@refresh_id}", method))
+      end
+    end
+
     property index_workers : Int32? = nil
     getter settings = Settings.new
     # What the host allows, on top of the settings: embedders and specs
@@ -307,7 +334,7 @@ module Opal::LSP
 
       case method
       when "initialize"       then initialize_request(params)
-      when "shutdown"         then @state = State::ShuttingDown; stop_native_diagnostics; stop_compiler; @warmup_generation += 1; end_all_progress; indexes.each(&.flush_cache); nil
+      when "shutdown"         then @state = State::ShuttingDown; stop_native_diagnostics; @warmup_generation += 1; end_all_progress; indexes.each(&.flush_cache); nil
       when "opal/syntaxTree"  then syntax_tree(params)
       when "opal/expandMacro" then expand_macro(params)
       when "opal/clearCache"  then clear_cache(params)
@@ -346,11 +373,10 @@ module Opal::LSP
       return if @state.uninitialized? || @state.shutting_down?
 
       case method
-      when "initialized"                         then load_index; start_compiler; start_warmup
+      when "initialized"                         then load_index; start_warmup
       when "textDocument/didOpen"                then did_open(params)
       when "textDocument/didChange"              then did_change(params)
       when "textDocument/didClose"               then did_close(params)
-      when "textDocument/didSave"                then compiler_saved(params.dig("textDocument", "uri").as_s)
       when "workspace/didChangeWatchedFiles"     then did_change_watched(params)
       when "workspace/didChangeConfiguration"    then did_change_configuration(params)
       when "workspace/didChangeWorkspaceFolders" then did_change_folders(params)
@@ -434,7 +460,6 @@ module Opal::LSP
       progress = start_progress("Indexing workspace", token: token, await_create: false)
       begin
         @roots.each { |r| add_root(r, progress) }
-        restore_facts
       ensure
         progress.try(&.finish)
       end
@@ -464,9 +489,7 @@ module Opal::LSP
         progress = start_progress("Indexing workspace", await_create: false)
         begin
           fresh.each do |r|
-            idx = add_root(r, progress)
-            restore_facts(idx)
-            check_root(idx) if @checker
+            add_root(r, progress)
           end
         ensure
           progress.try(&.finish)
@@ -483,7 +506,6 @@ module Opal::LSP
       @session.remove_root(root) || return
       # A job on the dropped index answers from stale views.
       @jobs.each_value { |j| j.cancel(ErrorCode::ContentModified, "workspace folder removed during #{j.method.split('/').last}") }
-      forget_root(root)
       @warned_capped_roots.delete(root)
       @warned_entry_roots.delete(root)
       Log.info { "removed root #{root}" }
@@ -497,7 +519,7 @@ module Opal::LSP
       before_def_map = progress ? ->(_i : Workspace::Index) { progress.report("#{prefix}Building DefMap", force: true); nil } : nil
       idx = nil.as(Workspace::Index?)
       elapsed = Time.measure do
-        project = @project_factory.call(root)
+        project = @project_factory.try(&.call(root)) || Workspace::Project.detect(root, crystal_path)
         project.configured_entries = configured_entries_for(root)
         idx = @session.add_root(
           project,
@@ -508,11 +530,6 @@ module Opal::LSP
             apply_expansion_budgets(i)
             i.on_def_map_capped = ->(stats : Semantics::BuildStats) { warn_def_map_capped(root, stats) }
             i.on_build_yield = -> { build_yield_checkpoint }
-            if Log.level <= ::Log::Severity::Debug
-              i.on_facts_delta = ->(delta : Workspace::FactsDelta) do
-                Log.debug { "compiler facts delta (#{root}): #{delta.summary}" } unless delta.empty?
-              end
-            end
             attach_cache(i, project) if cache_enabled?
             nil
           },
@@ -543,9 +560,6 @@ module Opal::LSP
       idx.local = nil
     end
 
-    # What local entries depend on besides file contents: resolved
-    # requires aren't stored, so only the toolchain identity matters for
-    # the facts.
     private def local_cache_key(project : Workspace::Project) : String
       "#{project.crystal_version || "unknown"} #{project.target_triple} #{project.crystal_path.join(':')}"
     end
@@ -599,15 +613,6 @@ module Opal::LSP
       @warned_entry_roots.clear
       load_index(token: progress_token(params.as_h?.try(&.["workDoneToken"]?)))
       warmup_restart(WarmupRestartTrigger::ClearCache)
-      # This session's facts are current: keep them in the new index.
-      unless @entry_facts.empty?
-        write_all_facts
-        apply_entry_facts
-      end
-      indexes.each do |idx|
-        facts = @stdlib_facts[stdlib_facts_key(idx)]? || next
-        idx.store.try(&.write_stdlib_facts(idx.project.target_triple, facts))
-      end
       {cleared: true, files: indexes.sum(&.size)}
     end
 
@@ -698,16 +703,16 @@ module Opal::LSP
         Log.info { "entries #{root}: #{entries_str} (from shard.yml name)" }
       in .missing_configured?
         msg = if resolved.missing.empty?
-                "opal: #{prefix}compiler.entries is empty; compiler checks will run per-file (single-file mode). Set `compiler.entries` or remove it to use shard.yml."
+                "opal: #{prefix}compiler.entries is empty; native indexing will use standalone views (single-file mode). Set `compiler.entries` or remove it to use shard.yml."
               else
-                "opal: #{prefix}no files from compiler.entries exist (#{missing_str}); compiler checks will run per-file (single-file mode). Check `compiler.entries` in your settings."
+                "opal: #{prefix}no files from compiler.entries exist (#{missing_str}); native indexing will use standalone views (single-file mode). Check `compiler.entries` in your settings."
               end
         warn_entry_once(root, msg)
       in .missing_targets?
         msg = if resolved.missing.empty?
-                "opal: #{prefix}shard.yml targets have no valid `main` file; compiler checks will run per-file (single-file mode). Fix `targets` in shard.yml or set `compiler.entries`."
+                "opal: #{prefix}shard.yml targets have no valid `main` file; native indexing will use standalone views (single-file mode). Fix `targets` in shard.yml or set `compiler.entries`."
               else
-                "opal: #{prefix}shard.yml targets.*.main points to missing file(s): #{missing_str}; compiler checks will run per-file (single-file mode). Fix `targets` in shard.yml or set `compiler.entries`."
+                "opal: #{prefix}shard.yml targets.*.main points to missing file(s): #{missing_str}; native indexing will use standalone views (single-file mode). Fix `targets` in shard.yml or set `compiler.entries`."
               end
         warn_entry_once(root, msg)
       in .missing?
@@ -716,7 +721,7 @@ module Opal::LSP
                  else
                    "no `targets` in shard.yml"
                  end
-        warn_entry_once(root, "opal: #{prefix}no entry target found (#{detail}); compiler checks will run per-file (single-file mode). Add `targets` to shard.yml (for apps) or set `compiler.entries` (for libraries).")
+        warn_entry_once(root, "opal: #{prefix}no entry target found (#{detail}); native indexing will use standalone views (single-file mode). Add `targets` to shard.yml (for apps) or set `compiler.entries` (for libraries).")
       end
     end
 
@@ -732,7 +737,6 @@ module Opal::LSP
       doc = params["textDocument"]
       res = @session.open(doc["uri"].as_s, doc["text"].as_s, doc["version"].as_i64)
       state = res.state.not_nil!
-      compiler_opened(state.uri)
       schedule_native_diagnostics(state)
       Log.debug { "didOpen #{state.uri} v#{state.version} (#{state.text.bytesize} bytes)" }
     end
@@ -795,7 +799,6 @@ module Opal::LSP
         deleted = c["type"]?.try(&.as_i) == 3
         res = @session.disk_changed(uri, deleted: deleted)
         any_disk_change = true
-        compiler_saved(uri) unless deleted
         next if deleted || res.state.nil?
         edited(
           res.file_id,

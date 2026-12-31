@@ -31,13 +31,10 @@ describe "enum member predicates" do
     end
   end
 
-  it "keeps one item per predicate with compiler facts", tags: "slow" do
+  it "keeps one item per predicate" do
     valid = APP.merge({"src/app.cr" => APP["src/app.cr"].rchop("c.")})
-    with_client(valid, PRELUDE_FILES, compiler: COMPILER_FACTS_ON) do |c|
+    with_client(valid, PRELUDE_FILES) do |c|
       c.open("src/app.cr")
-      c.wait_compiler
-      # The check reported `Color#red?` (at `Red`); it adds nothing.
-      c.server.index.facts.methods.map(&.header).should contain "red?()"
       map = c.server.index.def_map
       sites = map[map.lookup_path("Color").not_nil!].members["red?"]
       sites.map(&.item.origin).should eq [Opal::Items::Origin::Macro]

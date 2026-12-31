@@ -127,8 +127,6 @@ def run_suite_on_server(
         if spec.init_options_override and profile.name == "opal":
             for k, v in spec.init_options_override.items():
                 init_opts[k] = v
-        if native_only and profile.name == "opal":
-            init_opts["compiler"] = {"enabled": False, "facts": False}
 
         cmd = profile.build_cmd(log_path=log_path)
         env = profile.build_env(cache_dir=cache_dir)
