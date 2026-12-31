@@ -20,9 +20,6 @@ jobs:
   session:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    env:
-      D: ${{ github.workspace }}/build/wasm
-      EMSDK: emscripten/emsdk@sha256:77638e6c215a65f25a704c0c831d5c2463a8c0468a58c6cb82489dbe621dfa05
     steps:
       - uses: actions/checkout@v7
         with:
@@ -32,36 +29,15 @@ jobs:
           os: linux
           arch: x86_64
           min-crystal: "1.22.3"
-      - name: Establish native answers
-        run: |
-          set -euo pipefail
-          mkdir -p "$D"
-          make deps
-          export CRYSTAL_CACHE_DIR="$PWD/.crystal-cache" PKG_CONFIG_PATH="$PWD/build/pkgconfig"
-          crystal --version > "$D/native-version.txt"
-          stdlib=$(crystal env CRYSTAL_PATH | tr ':' '\n' | tail -n 1)
-          test -f "$stdlib/prelude.cr"
-          cp -R "$stdlib" "$D/stdlib"
-          crystal build -Dwithout_mt -Dcrystal_tree_sitter_no_init tools/probes/wasm/session.cr -o "$D/reference"
-          "$D/reference" > "$D/native.txt"
-          "$D/reference" "$D/stdlib" | tee "$D/native-full.txt"
-          crystal build -Dwithout_mt -Dcrystal_tree_sitter_no_init tools/probes/wasm/bridge.cr -o "$D/native-bridge"
-          node tools/probes/wasm/bridge.cjs native "$D"
-      - name: Install isolated LLVM 24 toolchain
-        run: |
-          sudo apt-get install -y --no-install-recommends libz3-4 libedit2 libxml2 libpcre2-8-0 zstd
-          bash tools/probes/wasm/setup.sh "$D"
-          docker pull "$EMSDK"
-      - name: Cross-compile and compare against native in Node
-        run: |
-          bash tools/probes/wasm/compile.sh "$D" session
-          docker run --rm --network none -v "$PWD:/repo:ro" -v "$D:/probe" -w /repo \
-            "$EMSDK" bash tools/probes/wasm/link.sh /probe session
-      - name: Replay native requests across the WASM boundary
-        run: |
-          bash tools/probes/wasm/compile.sh "$D" bridge
-          docker run --rm --network none -v "$PWD:/repo:ro" -v "$D:/probe" -w /repo \
-            "$EMSDK" bash tools/probes/wasm/link.sh /probe bridge
+      - name: Install cross-compiler dependencies
+        run: sudo apt-get install -y --no-install-recommends libz3-4 libedit2 libxml2 libpcre2-8-0 zstd
+      - name: Build and verify the WASM module
+        run: make wasm-check
+      - uses: actions/upload-artifact@v7
+        with:
+          name: opal-wasm
+          if-no-files-found: error
+          path: build/wasm/opal-wasm.tar.gz
       - uses: actions/upload-artifact@v7
         with:
           name: wasm-session-probe
@@ -80,10 +56,7 @@ jobs:
             build/wasm/bridge.json
       - name: Verify optimized closure calls
         if: inputs.check_release
-        run: |
-          bash tools/probes/wasm/compile.sh "$D" closure
-          docker run --rm --network none -v "$PWD:/repo:ro" -v "$D:/probe" -w /repo \
-            "$EMSDK" bash tools/probes/wasm/link.sh /probe closure
+        run: make wasm-closure
       - uses: actions/upload-artifact@v7
         if: always() && inputs.check_release
         with:

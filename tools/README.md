@@ -13,6 +13,7 @@ needed to run opal (only `tools/build/build_id.sh` is called at compile time).
 | `tools/nvim/` | Real-editor headless Neovim E2E checks (`make nvim-check`) |
 | `tools/bench/` | Load, memory, latency, and soak benchmarks (`external.sh`, `session_bench.py`, `soak.py`, `sweep.py`, `warm.py`, `lsp_bench.py`) |
 | `tools/probes/` | Crystal library analysis probes (`make probes`) + `book_diff.py` and `types_diff.py` |
+| [tools/build/wasm/](build/wasm/README.md) | Makefile and GitHub Actions WASM packaging |
 | [tools/probes/wasm/](probes/wasm/README.md) | Isolated LLVM 24 and Node session comparison |
 | `tools/macros/` | Macro parity (`parity/`), compiler differential checks (`diff/`), and corpus survey (`survey/`) |
 | `tools/fixtures/` | Shared test fixtures for `lsp_suite/`, `nvim/`, `book_diff.py`, and `macros/parity/` |

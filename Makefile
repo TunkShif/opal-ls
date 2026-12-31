@@ -2,6 +2,7 @@
 #
 #   make            build bin/opal (fetches and compiles pinned deps)
 #   make release    optimised build (use this for editor use)
+#   make wasm       build and verify the experimental WASM module (Docker)
 #   make spec       run specs
 #   make spec-fast  run specs without the `slow` tag (real compiler, real stdlib, timers)
 #   make format     format Crystal sources (crystal tool format)
@@ -67,7 +68,7 @@ SOURCES := $(shell find src -name '*.cr' 2>/dev/null)
 # (positions and layout matter) and stays as written.
 FORMAT_PATHS := src spec tools/build/gen_syntax.cr tools/probes
 
-.PHONY: all build release deps spec spec-fast format format-check boundary-check verify-static grammar-check grammar-check-ext grammar-test grammar-update syntax-gen version-check version-sync probes macro-parity runtime-check lsp-check lsp-check-native nvim-check showcase clean distclean
+.PHONY: all build release wasm wasm-check wasm-closure deps spec spec-fast format format-check boundary-check verify-static grammar-check grammar-check-ext grammar-test grammar-update syntax-gen version-check version-sync probes macro-parity runtime-check lsp-check lsp-check-native nvim-check showcase clean distclean
 
 all: build
 
@@ -83,6 +84,9 @@ deps: $(DEP_FILES)
 $(BIN): $(DEP_FILES) $(SOURCES)
 	@mkdir -p bin
 	$(CRYSTAL) build $(CRYSTAL_FLAGS) src/main.cr -o $(BIN)
+
+wasm wasm-check wasm-closure: deps
+	CRYSTAL="$(CRYSTAL)" bash tools/build/wasm/build.sh $@
 
 release: deps
 	@mkdir -p bin

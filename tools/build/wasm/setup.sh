@@ -5,6 +5,9 @@ cd "${1:?expected scratch directory}"
 
 fetch() {
   local url=$1 digest=$2 file=${1##*/}
+  if [[ -f $file ]] && printf '%s  %s\n' "$digest" "$file" | sha256sum -c --status; then
+    return
+  fi
   curl --fail --location --silent --show-error --retry 3 "$url" -o "$file"
   printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
 }

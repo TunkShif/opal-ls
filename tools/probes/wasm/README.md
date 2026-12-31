@@ -19,19 +19,37 @@ Timings and memory are measurements excluded from answer comparisons.
 MEMFS buffers, JS and engine overhead are outside the Boehm heap. Browser
 latency and total resident memory require separate measurements.
 
+## Local build
+
+Run `make wasm` from the repository root. It produces the experimental
+`build/wasm/opal-wasm.tar.gz` after the native and WASM bridge replies match.
+Use `make wasm-check` for the same build plus both session tests.
+`make wasm-closure` runs the separate optimized compiler regression.
+
+Install the usual native Opal dependencies, Node 24 or newer and Docker.
+On Apple Silicon the first build prepares a Linux x86_64 sysroot and QEMU
+in build/wasm. It needs network access to fetch toolchain inputs and
+container images. Subsequent builds reuse them. No host LLVM installation
+is required. For Ubuntu 24.04 x86_64, install libz3-4, libedit2, libxml2,
+libpcre2-8-0 and zstd. The workflow uses this path.
+
+To try a native LLVM 24 build of the pinned Crystal fork, pass
+`make wasm CROSS=/absolute/path/to/crystal`. This overrides the compiler
+executable. The build still stages the matching fork sources and runtime
+archives and links with the pinned Emscripten image.
+
 ## GitHub Actions
 
 [WASM readiness](../../../.github/workflows/wasm.yml) runs manually or via
-`workflow_call` on Ubuntu 24.04 x86_64. Use this workflow for the eventual
-browser target build. Keep the current one-shot session artifact separate
-from any distributable browser module. The workflow has read-only repository
+`workflow_call` on Ubuntu 24.04 x86_64. It calls `make wasm-check` and uploads
+the verified archive as `opal-wasm` separately from the test evidence. The workflow has read-only repository
 access and publishes no releases.
 
 The native reference uses the repository's Crystal setup action. The cross
 compiler, SDK, libLLVM and libyaml downloads are checksum verified. The
 snapshot libLLVM package can disappear from the LLVM apt mirror. If it
 does, verify a replacement with the compiler and both probes before updating
-its URL and digest in `setup.sh`.
+its URL and digest in `tools/build/wasm/setup.sh`.
 
 The default job uses the fork's default optimization and em++ -O2. Download
 `wasm-session-probe` and run the following from its extracted root with Node 24.
@@ -57,13 +75,12 @@ runner expects the staged stdlib at `$D/stdlib`.
 ```sh
 crystal build -Dwithout_mt -Dcrystal_tree_sitter_no_init tools/probes/wasm/bridge.cr -o "$D/native-bridge"
 node tools/probes/wasm/bridge.cjs native "$D"
-bash tools/probes/wasm/compile.sh "$D" bridge
+bash tools/build/wasm/compile.sh "$D" bridge
 # Inside the pinned SDK image with the repo as working directory
-bash tools/probes/wasm/link.sh "$D" bridge
+bash tools/build/wasm/link.sh "$D" bridge
 ```
 
-The native run saves expected JSON responses. The link step uses the
-session probe's C objects, validates the WASM module and runs the Node
+The native run saves expected JSON responses. The link step compiles the C objects, validates the WASM module and runs the Node
 replay. To repeat from the workflow artifact, place the matching stdlib
 sources in `build/wasm/stdlib` and run
 `node tools/probes/wasm/bridge.cjs wasm "$PWD/build/wasm"`.

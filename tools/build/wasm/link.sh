@@ -9,7 +9,7 @@ g=$PWD/vendor/tree-sitter-crystal/src
 cd "$d"
 exports=_opal_probe_run
 case "$mode" in
-  session)
+  session|bridge)
     emcc -O2 -fPIC -fwasm-exceptions -I"$ts/include" -I"$ts/src" -c "$ts/src/lib.c" -o ts.o
     for f in parser scanner; do
       emcc -O2 -fPIC -fwasm-exceptions -I"$g" -c "$g/$f.c" -o "$f.o"
@@ -23,11 +23,9 @@ case "$mode" in
       emar rcs ../libyaml.a ./*.o
     )
     args=(-O2 ts.o parser.o scanner.o libyaml.a wasm-deps/nothreads/*.a)
-    ;;
-  bridge)
-    # Reuse the C objects built by the session probe in this scratch directory.
-    args=(-O2 ts.o parser.o scanner.o libyaml.a wasm-deps/nothreads/*.a)
-    exports=_opal_boot,_opal_request,_opal_response_size,_malloc,_free
+    if [[ $mode == bridge ]]; then
+      exports=_opal_boot,_opal_request,_opal_response_size,_malloc,_free
+    fi
     ;;
   closure) args=(-O0 wasm-deps/nothreads/libgc.a) ;;
   *) exit 2 ;;
