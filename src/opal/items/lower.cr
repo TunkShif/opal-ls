@@ -373,9 +373,9 @@ module Opal::Items
         # always recorded: `skip_file` only ends a file at the top level.
         record_inline(InlineKind::Statement, node, owner, vis) unless static_top_level_skip?(node, owner)
       when .macro_if?, .macro_unless?
-        # Unknown `{% if %}` is recorded before its static fallback items, so a
+        # Dynamic `{% if %}` is recorded before its static fallback items, so a
         # later pass can expand it and skip those items when expansion works.
-        if macro_if_has_unknown?(node)
+        if macro_if_has_unknown?(node) || macro_assigns_local?(node)
           record_inline(InlineKind::CondIf, node, owner, vis)
           lower_macro_if(node, dest, owner, vis) unless @skip_dynamic_fallback
         else
@@ -991,6 +991,18 @@ module Opal::Items
       return true if cond.nil? || cond.has_unknown?
       alt = node.field(Syntax::Field::Else)
       alt && alt.kind.macro_elsif? ? macro_if_has_unknown?(alt) : false
+    end
+
+    # Crystal evaluates an entire conditional in one macro interpreter.
+    # Splitting a flag-known branch into separate tags loses assignments
+    # used by later splices, loops or nested conditions in that branch.
+    private def macro_assigns_local?(node : Syntax::Node) : Bool
+      found = false
+      node.walk do |n|
+        found = true if (n.kind.assign? || n.kind.op_assign?) && n.field(Syntax::Field::Lhs).try(&.kind.identifier?)
+        !found
+      end
+      found
     end
 
     private def dynamic_macro_node?(node : Syntax::Node) : Bool

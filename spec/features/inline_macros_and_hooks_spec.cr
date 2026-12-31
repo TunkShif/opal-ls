@@ -894,3 +894,33 @@ describe "inline macros and hooks" do
     end
   end
 end
+
+describe "macro locals in flag-selected branches" do
+  it "shares assignments across splices and nested conditionals in the selected branch" do
+    src = <<-CR
+      {% if flag?(:win32) %}
+      {% elsif flag?(:wasm32) %}
+      {% else %}
+        {% enabled = flag?(:linux) %}
+        {% label = "generated" %}
+        def {{ label.id }}; 1; end
+        {% if enabled %}
+          def active; true; end
+        {% end %}
+      {% end %}
+      {% unless flag?(:win32) %}
+        {% names = ["first", "second"] %}
+        {% for name in names %}
+          def {{ name.id }}; end
+        {% end %}
+      {% end %}
+      CR
+    with_feat(app_files(src)) do |c|
+      map = c.server.index.def_map
+      map.declarations_incomplete?(Opal::Semantics::DefMap::PROGRAM).should be_false
+      %w(generated active first second).each do |name|
+        map.program.members[name].size.should eq 1
+      end
+    end
+  end
+end

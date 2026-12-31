@@ -926,7 +926,7 @@ describe Lower do
     names.should eq ["F", "ok"]
   end
 
-  it "records {% for %} and {% %} nested in a pure-flag {% if %} in source order" do
+  it "keeps flag branches with local assignments together and orders their static fallback" do
     linux = Items.flags_for_triple("x86_64-unknown-linux-gnu")
     t = items_of(<<-CR)
       {% if flag?(:linux) %}
@@ -938,10 +938,12 @@ describe Lower do
         def late; end
       {% end %}
       CR
-    t.inline_macros.map(&.kind).should eq [InlineKind::Statement, InlineKind::For]
+    t.inline_macros.map(&.kind).should eq [InlineKind::CondIf, InlineKind::Statement, InlineKind::For]
     early = find(t, "early")
     late = find(t, "late")
-    stmt, loop = t.inline_macros
+    branch, stmt, loop = t.inline_macros
+    branch.order.should be < early.order
+    branch.conditions.should be_empty
     early.order.should be < stmt.order
     stmt.order.should be < loop.order
     loop.order.should be < late.order
