@@ -93,8 +93,10 @@ WASM exports. It checks errors, subsequent queries, edits across two files,
 a stale close after reopening, diagnostics and Unicode positions. The
 native executable reads one JSON message per line solely for this test.
 
-Before publishing a browser target, verify the compiler release regression,
-bound request sizes, test worker restarts and queued edits, and decide which
+The Node worker adapter in the extracted archive exercises queued edits,
+stale query rejection and replay of unsaved buffers after termination.
+Repeat those checks in browser workers before publishing a browser target.
+Verify the compiler release regression, bound request sizes and decide which
 completion details and diagnostic metadata the editor needs. The current
 probe uses full-text changes. The separate lifecycle probe exercises
 incremental UTF-16 edits directly against the session.

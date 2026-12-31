@@ -34,6 +34,34 @@ async function main() {
 main().catch(console.error);
 ```
 
+## Run queries off the main thread
+
+Use the Node worker adapter for asynchronous requests. It initializes the
+session and manages request IDs and workspace revisions.
+
+```js
+const createWorker = require("./worker.cjs");
+
+async function check() {
+  const client = await createWorker({"shard.yml": "name: demo\n", "demo.cr": ""});
+  try {
+    await client.setText("demo.cr", "value = 42\nvalue.to_s\n");
+    console.log(await client.query("demo.cr", "hover", {line: 1, column: 1}));
+    await client.close("demo.cr");
+  } finally {
+    await client.dispose();
+  }
+}
+check().catch(console.error);
+```
+
+`setText` opens or replaces an overlay. Calls are processed in submission
+order. A query overtaken by a later edit rejects with `stale_revision`.
+Discard that result and query the latest state. Calling `restart()` terminates
+the worker, rejects pending requests and reopens the latest submitted text
+of every open document over the original file snapshot. Await restart before
+resuming work. Calling `dispose()` permanently stops the client.
+
 The package contains a Node CommonJS loader, TypeScript declarations, the
 Emscripten module and glue, source stdlib, compiler versions, license files
 and the experimental [worker contract](../../../docs/dev/design/wasm-bridge.md).
