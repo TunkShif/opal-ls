@@ -10,6 +10,7 @@ module Opal::HIR
     EMPTY_BINDINGS = [] of BindingId
 
     getter range : TextRange
+    getter? method_body : Bool
     getter root : ExprId
     getter exprs : Array(Expr)
     getter bindings : Array(Binding)
@@ -22,7 +23,7 @@ module Opal::HIR
     @first_assigns : Hash(BindingId, ExprId)? = nil
     @assign_targets : Set(ExprId)? = nil
 
-    def initialize(@range, @root, @exprs, @bindings, @scopes, @param_defaults = [] of ParamDefault)
+    def initialize(@range, @root, @exprs, @bindings, @scopes, @param_defaults = [] of ParamDefault, @method_body = false)
     end
 
     # Setter calls omit the assignment value from their explicit argument list.

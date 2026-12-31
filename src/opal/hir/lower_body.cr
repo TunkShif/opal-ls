@@ -51,7 +51,7 @@ module Opal::HIR
       unless extra.empty?
         root = add(ExprKind::Begin, node.range, children: [root] + extra)
       end
-      Body.new(node.range, root, @exprs, @bindings, @scopes, defaults)
+      Body.new(node.range, root, @exprs, @bindings, @scopes, defaults, method_body: true)
     end
 
     # -- dispatch -------------------------------------------------------------

@@ -152,10 +152,10 @@ module Opal::Types
 
     MAX_TREES   = 256
     MAX_RESULTS = 256
-    # By file, revision and body range (bounded LRU). Not the start alone:
-    # a file body starts where its first item does, so a file opening with
-    # `def` would share the def's entry.
-    @results = {} of {FileId, UInt64, TextRange} => Types::InferResult
+    # In a single-def file without a trailing newline even the complete
+    # ranges can coincide. The two HIR arenas have unrelated expression ids.
+    private alias BodyKey = {TextRange, Bool}
+    @results = {} of {FileId, UInt64, BodyKey} => Types::InferResult
     @max_results : Int32
 
     getter summaries : Types::Summaries
@@ -199,7 +199,7 @@ module Opal::Types
     # bytes per call (Marten's 89k calls: ~13 MB), against ~100 KB per
     # body for a kept `Infer`: the background warm-up fills these, not
     # `@results`.
-    @call_facts = {} of FileId => {UInt64, Hash(TextRange, BodyCalls)}
+    @call_facts = {} of FileId => {UInt64, Hash(BodyKey, BodyCalls)}
     # Files whose every body has been populated in `@call_facts` at the
     # recorded revision (e.g. by background warm-up), allowing `References`
     # to scan call facts directly without re-parsing the file from disk.
@@ -235,11 +235,11 @@ module Opal::Types
     # Calls of *body* (one of *state*'s `Bodies`), by name.
     def body_call_facts(state : FileState, body : HIR::Body) : BodyCalls
       rev, per_body = @call_facts[state.id]?.try { |e| e[0] == state.revision ? e : nil } ||
-                      (@call_facts[state.id] = {state.revision, {} of TextRange => BodyCalls})
-      if calls = per_body[body.range]?
+                      (@call_facts[state.id] = {state.revision, {} of BodyKey => BodyCalls})
+      if calls = per_body[{body.range, body.method_body?}]?
         return calls
       end
-      inf = @results[{state.id, state.revision, body.range}]? || begin
+      inf = @results[{state.id, state.revision, {body.range, body.method_body?}}]? || begin
         live, _, status = @summaries.open_scope { run(state, body) }
         live.completion_status = live.completion_status.merge(status)
         live.to_result
@@ -258,7 +258,7 @@ module Opal::Types
         named = e.named_args.compact_map { |(n, v)| named_key_range(state, body.expr(v), n) }
         (calls[name] ||= [] of CallFact) << CallFact.new(nr, !res.nil?, kind, targets, !e.receiver.nil?, named, inits || [] of {Int32, UInt32})
       end
-      per_body[body.range] = calls
+      per_body[{body.range, body.method_body?}] = calls
     end
 
     # The `k` of `k: v` written before the value *v* (named argument).
@@ -299,7 +299,7 @@ module Opal::Types
     # read are kept with it: an edit that drops one of them drops the result
     # (`#invalidate_summaries`), even in a file this one only calls into.
     def infer_body(state : FileState, body : HIR::Body) : Types::InferResult
-      key = {state.id, state.revision, body.range}
+      key = {state.id, state.revision, {body.range, body.method_body?}}
       if cached = @results.delete(key)
         @results[key] = cached
         return cached
@@ -322,7 +322,7 @@ module Opal::Types
 
     # Summaries each cached `@results` entry read (`set` is empty after
     # `#evict_file` drops its entry).
-    @result_reads = {} of {FileId, UInt64, TextRange} => Set(Types::Summaries::Read)
+    @result_reads = {} of {FileId, UInt64, BodyKey} => Set(Types::Summaries::Read)
 
     # Drops cached inference results for *file* (e.g. after `didChange` or
     # `didClose`) so stale revisions do not linger in `@results`.
@@ -351,7 +351,7 @@ module Opal::Types
       # is the program (code inside `class Foo ... end` gets Foo through
       # `type_body_ns`). `namespace_at(0)` would pick a type declared at
       # the start of the file.
-      is_def = body_is_def?(state, body)
+      is_def = body.method_body?
       ns = is_def ? @def_map.namespace_at(state.id, body.range.start) : Semantics::DefMap::PROGRAM
       info = @def_map[ns]
       self_t = self_type(ns)
@@ -378,7 +378,7 @@ module Opal::Types
           node = n.parent
         end
       end
-      cur_def = def_site(state, ns, body.range)
+      cur_def = def_site(state, ns, body.range) if is_def
       def_scope = cur_def.try(&.item.object_id) || 0_u64
       ctx = Types::DefContext.new(ns, self_t, info.type_params + free, @table.param_scope(ns, free, def_scope))
       inf = Types::Infer.new(body, ctx, @table)
@@ -520,11 +520,6 @@ module Opal::Types
         sites.each { |s| return s if s.file == state.id && s.item.range == range && s.item.kind.def? }
       end
       nil
-    end
-
-    private def body_is_def?(state : FileState, body : HIR::Body) : Bool
-      node = state.tree.node_at(body.range.start, body.range.end) || return false
-      node.kind.method_def? || node.kind.abstract_method_def?
     end
 
     def file_path(file : FileId) : String?

@@ -87,3 +87,18 @@ describe Opal::IDE::Typing do
     seen["bad_macro"]?.try(&.failure).should_not be_nil
   end
 end
+
+describe Opal::IDE::Typing do
+  it "keeps call facts distinct when a method occupies the entire file" do
+    vfs = Opal::VFS.new
+    state = vfs.open(Opal::VFS.uri_for("/only.cr"), "def example; inner_call; end", 1_i64)
+    map = Opal::Semantics::DefMap.new
+    map.add_file(state.id, Opal::Items::Lower.lower(state.tree))
+    typing = Opal::IDE::Typing.new(map, vfs)
+    bodies = Opal::IDE::Bodies.new(state)
+    method = bodies.of_def(state.tree.root.named_children.first)
+    method.range.should eq bodies.file_body.range
+    typing.body_call_facts(state, bodies.file_body).should be_empty
+    typing.body_call_facts(state, method).has_key?("inner_call").should be_true
+  end
+end
