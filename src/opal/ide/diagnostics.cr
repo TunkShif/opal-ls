@@ -139,6 +139,8 @@ module Opal::IDE
         check_names(diags, audit)
       end
 
+      check_types(diags, audit) if @options.max_tier >= 5
+
       diags.sort_by! { |d| {d.range.start, d.range.end, d.code, d.message} }
       DiagnosticsResult.new(diags, audit)
     end
@@ -444,3 +446,4 @@ require "./diagnostics/control_flow"
 require "./diagnostics/macros"
 require "./diagnostics/calls"
 require "./diagnostics/names"
+require "./diagnostics/types"

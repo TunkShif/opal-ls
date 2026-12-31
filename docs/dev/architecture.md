@@ -264,9 +264,8 @@ big tables via `truncated_value`.
 
 - `Index::View`: project (resolved entries from `Project.resolve_entries`,
   else `src/`), nested projects,
-  spec programs (spec files grouped by their top `spec_helper`, like
-  `crystal spec`; support files under `spec/` join the program that
-  requires them), per-file views for scripts/loose files, a library
+  one spec program per project root, optional source programs, per-file
+  views for scripts/loose files, and a library
   view (all indexed files) for stdlib/shard files outside the project. One DefMap and one
   `IDE::Typing` per view.
 - `Semantics::DefId` = file + item index path. `Item#move_to` keeps it
@@ -276,7 +275,18 @@ big tables via `truncated_value`.
   path, ivar) → candidate files (word index ∩ program) → exact or
   possible references; `rename_plan` (override family, refusals);
   incoming calls group exact references by enclosing def.
-- `lsp/code_actions.cr`: quick fixes from compiler diagnostics only.
+- The main program takes precedence. Spec helpers and optional source
+  files join the spec program when its require closure includes them.
+  Otherwise, source files with one enclosing secondary entry share its
+  view. Ambiguous files stay isolated.
+- `IDE::Diagnostics` checks file and method bodies against the current
+  view. Inference and call-fact caches distinguish these bodies even
+  when they have the same source range. The audit probe counts accepted,
+  rejected and incomplete evidence per run.
+- `lsp/diagnostics.cr` checks the document revision and program generation
+  before publishing. It merges native and compiler diagnostics.
+  `IDE::CodeActions` computes byte-range edits for both sources and
+  `lsp/code_actions.cr` converts them to client positions.
 - `lsp/job.cr` (Phase 10): references/rename/incoming calls run as
   jobs on fibers; `References` calls a checkpoint per candidate file and
   body (cancel, budget, `Fiber.yield`). Cancelled by `$/cancelRequest`,

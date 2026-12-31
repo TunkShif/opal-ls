@@ -871,6 +871,7 @@ module Opal::Types
       a = @table[actual]
       r = @table[restriction]
       return Compatibility::Compatible if a.kind.no_return? || r.kind.type_param?
+      return Compatibility::Incompatible if r.kind.no_return? && !a.kind.type_param?
       # Check union *actual* BEFORE union *restriction* so union-vs-union
       # (`Int32 | Float64` against `Int | Float`) tests each actual member
       # against the entire restriction union (Crystal never autocasts union

@@ -23,7 +23,7 @@ fixes, feature completeness, and internal architecture refactoring:
 | Area | Status | Direction |
 |---|---|---|
 | Semantic soundness & bugfixes | In progress | Close remaining type-inference, generic substitution, and file-private scoping edge cases |
-| Compiler-free analysis & diagnostics | Planned | Bring macro expansion and inference to parity for responsive native diagnostics and macro previews without `crystal build` |
+| Compiler-free analysis & diagnostics | In progress | Expand native diagnostics coverage and finish removing compiler dependencies |
 | IDE ergonomics & DSL support | In progress | Static code actions, hover/inlay/completion polish, call-site awareness for untyped defs, macro/DSL completions, per-project settings, and cross-project navigation |
 | Reusable core & web showcase | Planned | Extract a protocol-free semantic/IDE layer, target WebAssembly, and ship an interactive browser playground |
 | Editor integrations & packaging | Planned | Finalize `opal-ls` release packaging alongside first-class Zed and VS Code support |
@@ -43,12 +43,15 @@ HIR/CFG dataflow analysis, and per-call-shape method summaries. Type inference
 is conservative: values whose types cannot be determined from available
 evidence remain unknown rather than using name-based heuristics.
 
-The release goal is to provide native syntax/semantic diagnostics and macro
-expansion previews without invoking `crystal build`, and to expose the
-protocol-free semantic core for standalone tooling and WebAssembly targets.
-Currently, `crystal` is still invoked in the background as a transitional layer
-for diagnostics, formatting, `crystal tool expand`, and residual compiler facts
-while native parity is completed.
+Opal checks unsaved buffers without running `crystal build`. Live diagnostics
+cover syntax, requires, declarations, control flow, macro failures, calls,
+constant lookup and type restrictions. The checker skips uncertain cases.
+Use [diagnostic settings](docs/settings.md#diagnostics) to adjust the delay
+or disable individual rules.
+
+Background compiler checks can still report additional errors on save.
+Setting `compiler.enabled` to `false` leaves live native diagnostics available.
+Formatting and compiler expansion previews still use the Crystal toolchain.
 
 ## Features
 
@@ -59,6 +62,7 @@ while native parity is completed.
 | Inlay hints | Types of locals, block parameters, return types and untyped ivars |
 | Signature help | Overloads matching the arguments so far, including `Foo.new(` |
 | Completion | Members, paths, constants, ivars, keywords, snippets, `require` paths, exhaustive `case` |
+| Live diagnostics | Errors on unsaved edits, method spelling suggestions and missing `require` fixes |
 | Refactoring & code actions | Rename by identity, quick fixes from diagnostics, `{ }` ↔ `do end` rewrite |
 | Compiler integration | Diagnostics from `crystal build`, formatting, `crystal tool expand` preview, residual compiler facts (undeclared ivars, def-body macros, fallback generated members) |
 | Language coverage | Flow narrowing, generics, splats, declaration macros & hooks, value-position macros, `{% if %}` branches, C bindings, `forward_missing_to` |

@@ -797,3 +797,89 @@ describe "union argument coverage" do
     end
   end
 end
+
+describe "type restrictions" do
+  it "checks return values, typed locals, ivar initializers and later writes" do
+    src = <<-CR
+      class Example
+        @value : Int32 = "wrong"
+        def set : String
+          @value = "wrong"
+          n : Int32 = "wrong"
+          n = "wrong"
+          42
+        end
+        def never : NoReturn; 42; end
+        def self.number : Int64
+          1
+        end
+      end
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      ds = diag_for(s, root, "src/app.cr").diagnostics
+      ds.map(&.code).sort.should eq %w(type.assign_mismatch type.assign_mismatch type.assign_mismatch type.assign_mismatch type.return_mismatch type.return_mismatch type.return_mismatch)
+      ds.select(&.code.==("type.assign_mismatch")).each do |d|
+        src.byte_slice(d.range.start, d.range.size).should eq %("wrong")
+      end
+      options = IDE::DiagnosticsOptions.new(max_tier: 4)
+      diag_for(s, root, "src/app.cr", options).diagnostics.should be_empty
+    end
+  end
+
+  it "respects discarded returns, self, assignment conversions and incomplete bodies" do
+    src = <<-CR
+      abstract class Base
+        abstract def describe : String
+      end
+      class Example
+        def self.make : self; new; end
+        def self.all : Array(self); [new]; end
+        def discard : Nil; 1; end
+        def void : Void; 1; end
+        def stub : String; end
+        def converted : UInt8
+          x : UInt8 = 1
+          x
+        end
+        def stop : String; raise "stop"; end
+        def dynamic : String; {{ "ok" }}; end
+      end
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      diag_for(s, root, "src/app.cr").diagnostics.should be_empty
+    end
+  end
+
+  it "checks exact and minimum generic arity without rejecting bare and variadic types" do
+    src = <<-CR
+      class Pair(A, B); end
+      class PackArgs(A, *B); end
+      Pair(Int32)
+      Pair(Int32, String, Int32)
+      PackArgs()
+      PackArgs(Int32)
+      PackArgs(Int32, String, Bool)
+      Pair
+      Tuple()
+      NamedTuple(a: Int32)
+      Union(Int32, String)
+      Proc(Nil)
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      ds = diag_for(s, root, "src/app.cr").diagnostics.select(&.code.==("type.generic_arity"))
+      ds.map { |d| src.byte_slice(d.range.start, d.range.size) }.should eq ["Pair(Int32)", "Pair(Int32, String, Int32)", "PackArgs()"]
+    end
+  end
+
+  it "aborts a cancelled diagnostic pass and recomputes on the same document" do
+    with_diag_project({"src/app.cr" => "def f : String; 1; end"}, PRELUDE_FILES) do |s, root|
+      begin
+        Cooperative.arm(0.seconds, interval: 1) { true }
+        expect_raises(Cooperative::Abort) { diag_for(s, root, "src/app.cr") }
+      ensure
+        Cooperative.disarm
+      end
+      diag_for(s, root, "src/app.cr").diagnostics.map(&.code).should eq ["type.return_mismatch"]
+    end
+  end
+end

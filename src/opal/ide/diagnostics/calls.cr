@@ -110,7 +110,13 @@ module Opal::IDE
       nodes
     end
 
+    @declaration_ranges : Array(TextRange)?
+
     private def collect_decl_macro_call_ranges : Array(TextRange)
+      @declaration_ranges ||= declaration_macro_ranges
+    end
+
+    private def declaration_macro_ranges : Array(TextRange)
       items = @index.entry?(@state.id).try(&.items) || Items::Lower.lower(@state.tree)
       ranges = [] of TextRange
       # Lowering records *potential* macro calls, including ordinary T.new.

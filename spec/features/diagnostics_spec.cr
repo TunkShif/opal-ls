@@ -229,3 +229,21 @@ describe "diagnostics across workspace changes" do
     end
   end
 end
+
+describe "type restriction publication" do
+  it "publishes only the current version after a dependency changes during debounce" do
+    files = {"src/app.cr" => "require \"./model\"\n", "src/model.cr" => "class Model; end\n"}
+    with_client(files, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 30}) do |c|
+      u = c.open("src/app.cr")
+      model = c.open("src/model.cr")
+      c.notify("textDocument/didChange", {textDocument: {uri: u, version: 2}, contentChanges: [{text: "require \"./model\"\ndef f : Model; 1; end\n"}]})
+      c.notify("textDocument/didChange", {textDocument: {uri: model, version: 2}, contentChanges: [{text: "alias Model = Int32\n"}]})
+      c.wait_diagnostics
+      c.notifications("textDocument/publishDiagnostics").should be_empty
+      c.notify("textDocument/didChange", {textDocument: {uri: u, version: 3}, contentChanges: [{text: "def f : Int32; \"text\"; end\n"}]})
+      c.wait_diagnostics
+      c.diagnostics("src/app.cr").not_nil!.map(&.["code"].as_s).should eq ["type.return_mismatch"]
+      c.notifications("textDocument/publishDiagnostics").last["version"].should eq 3
+    end
+  end
+end
