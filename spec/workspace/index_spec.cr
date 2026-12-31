@@ -1042,3 +1042,54 @@ private class MemoryCacheAdapter < Workspace::CacheAdapter
     @expansion_flushes += 1
   end
 end
+
+describe "spec program views" do
+  it "shares helpers and optional library entries without leaking them to the main program" do
+    with_project({
+      "shard.yml"              => "name: app\n",
+      "src/app.cr"             => "class App; end",
+      "src/cli.cr"             => "require \"./cli/run\"\n",
+      "src/cli/run.cr"         => "class Run; end",
+      "src/unused.cr"          => "class Unused; end",
+      "spec/spec_helper.cr"    => "require \"../src/app\"\nrequire \"../src/cli\"\n",
+      "spec/support/custom.cr" => "require \"../spec_helper\"\n",
+      "spec/a_spec.cr"         => "require \"./support/custom\"\nclass SpecA; end",
+      "spec/b_spec.cr"         => "require \"../src/app\"\nrequire \"./spec_helper\"\nclass SpecB; end",
+    }) do |root|
+      vfs = VFS.new
+      idx = Index.new(project(root), vfs).tap(&.load(workers: 1))
+      id = ->(path : String) { vfs.id_for(VFS.uri_for(File.join(root, path))) }
+      view = idx.def_map_for(id.call("src/cli/run.cr"))
+      view.lookup_path("SpecB").should_not be_nil
+      view.lookup_path("SpecA").should_not be_nil
+      idx.def_map_for(id.call("spec/support/custom.cr")).should be view
+      idx.def_map.lookup_path("Run").should be_nil
+      idx.isolated_project_file?(id.call("src/unused.cr")).should be_true
+      idx.isolated_project_file?(id.call("src/cli.cr")).should be_false
+    end
+  end
+end
+
+describe "optional source programs" do
+  it "uses a unique enclosing entry and drops it after a require edit" do
+    with_project({
+      "shard.yml"        => "name: app\n",
+      "src/app.cr"       => "class App; end",
+      "src/tools.cr"     => "require \"./app\"\nrequire \"./tools/run\"\nclass Tools; end",
+      "src/tools/run.cr" => "class Run; end",
+    }) do |root|
+      vfs = VFS.new
+      idx = Index.new(project(root), vfs).tap(&.load(workers: 1))
+      uri = VFS.uri_for(File.join(root, "src/tools.cr"))
+      run = vfs.id_for(VFS.uri_for(File.join(root, "src/tools/run.cr")))
+      map = idx.def_map_for(run)
+      map.lookup_path("Tools").should_not be_nil
+      map.lookup_path("App").should_not be_nil
+      idx.built_def_map_for?(run).should be map
+      idx.def_map.lookup_path("Tools").should be_nil
+      idx.update(vfs.open(uri, "class Tools; end", 1))
+      idx.def_map_for(run).lookup_path("Tools").should be_nil
+      idx.isolated_project_file?(run).should be_true
+    end
+  end
+end

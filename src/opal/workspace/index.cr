@@ -225,17 +225,10 @@ module Opal::Workspace
       if (group = spec_group(entry))
         return @spec_views[group]?.try(&.def_map)
       end
-      if (sv = @support_views[file]?)
-        return sv.def_map
+      @spec_views.each_value do |v|
+        return v.def_map if v.files.try(&.includes?(file))
       end
-      if entry.path.includes?("/spec/")
-        @spec_views.each_value do |v|
-          if (map = v.def_map) && v.files.try(&.includes?(file))
-            return map
-          end
-        end
-      end
-      if (fv = @file_views[file]?)
+      if (fv = @file_views[@secondary_roots.try(&.[file]?) || file]?)
         return fv.def_map
       end
       @nested_views.each_value do |v|
@@ -270,6 +263,10 @@ module Opal::Workspace
       if (view = spec_view_containing(file, entry))
         return view
       end
+      if entry.path.starts_with?(File.join(@project.root, "src") + "/") &&
+         (root = secondary_roots[file]?)
+        return @file_views[root] ||= View.new([root])
+      end
       @file_views[file] ||= begin
         # Inside a nested project (its own `shard.yml` below the root):
         # that project's program, else the file alone.
@@ -287,22 +284,58 @@ module Opal::Workspace
     # declarations into the project or building a second DefMap.
     def spec_extension?(file : FileId, name : String) : Bool
       return false unless files_of(@project_view).includes?(file)
-      helper_groups(@project.root).any? do |group|
-        files = files_of(spec_view(group))
-        files.includes?(file) && files.any? do |id|
-          next false if files_of(@project_view).includes?(id)
-          entry = @entries[id]? || next false
-          found = false
-          entry.items.each_item do |item|
-            found = true if (item.kind.def? || item.kind.macro?) && item.name == name
-          end
-          found
+      view = spec_view(@project.root)
+      return false if view.roots.empty?
+      files = files_of(view)
+      return false unless files.includes?(file)
+      files.any? do |id|
+        next false if files_of(@project_view).includes?(id)
+        entry = @entries[id]? || next false
+        found = false
+        entry.items.each_item do |item|
+          found = true if (item.kind.def? || item.kind.macro?) && item.name == name
         end
+        found
+      end
+    end
+
+    # Optional source programs outside the main and spec closures. Use a
+    # unique enclosing entry, never a union of unrelated sibling programs.
+    # Multiple consumers or a cycle with no entry leave the file isolated.
+    @secondary_roots : Hash(FileId, FileId)?
+
+    private def secondary_roots : Hash(FileId, FileId)
+      @secondary_roots ||= begin
+        roots = {} of FileId => FileId
+        if @project.resolved_entries.has_shard
+          src = File.join(@project.root, "src") + "/"
+          main = files_of(@project_view)
+          sources = Set(FileId).new
+          required = Set(FileId).new
+          @entries.each do |id, entry|
+            next unless entry.path.starts_with?(src) && !main.includes?(id)
+            sources << id
+            entry.requires.each { |path| required << id_of(path) if path.starts_with?(src) }
+          end
+          ambiguous = Set(FileId).new
+          (sources - required).each do |root|
+            Cooperative.checkpoint
+            next if @entries[root].requires.empty?
+            closure([root]).each do |id|
+              next unless sources.includes?(id)
+              ambiguous << id if roots.has_key?(id)
+              roots[id] = root
+            end
+          end
+          ambiguous.each { |id| roots.delete(id) }
+        end
+        roots
       end
     end
 
     def isolated_project_file?(file : FileId) : Bool
       view = view_for(file)
+      return false if @secondary_roots.try(&.has_key?(file))
       return false unless @file_views[file]?.try(&.same?(view))
       return false if @nested_views.each_value.any?(&.same?(view))
       @project.resolved_entries.has_shard
@@ -311,86 +344,34 @@ module Opal::Workspace
     @nested_views = {} of String => View
     @loaded_nested_specs = Set(String).new
     @library_view : View? = nil
-    # Spec programs by (project root, first required file).
-    @spec_views = {} of {String, String} => View
+    # Crystal compiles the spec files of one project as a single program,
+    # regardless of helper names, leading stdlib requires or helper depth.
+    @spec_views = {} of String => View
 
-    # `crystal spec` compiles every `spec/**/*_spec.cr` of a project as one
-    # program. Spec files whose first `require` is the same file (the
-    # spec helper) are grouped into one view the same way: they are
-    # written to compile together, and one view means one DefMap and one
-    # summary cache however many of them are open.
-    private def spec_group(entry : Entry) : {String, String}?
-      return nil unless entry.path.ends_with?("_spec.cr")
+    private def spec_group(entry : Entry) : String?
+      return unless entry.path.ends_with?("_spec.cr")
       root = Project.find_root(entry.path) || @project.root
-      spec_dir = File.join(root, "spec") + "/"
-      return nil unless entry.path.starts_with?(spec_dir)
-      first = entry.requires.first?
-      return nil unless first
-      {root, top_helper(first, spec_dir)}
-    end
-
-    # Per-directory helpers usually chain up (`spec/a/b/spec_helper.cr`
-    # requires `../spec_helper`): follow first requires while they stay
-    # in `spec/` and are named like the helper, so every spec of the
-    # project lands in one group.
-    private def top_helper(helper : String, spec_dir : String) : String
-      seen = Set{helper}
-      name = File.basename(helper)
-      cur = helper
-      while (e = @entries[id_of(cur)]?) && (nxt = e.requires.first?)
-        break unless nxt.starts_with?(spec_dir) && File.basename(nxt).in?(name, "spec_helper.cr") && seen.add?(nxt)
-        cur = nxt
-      end
-      cur
+      root if entry.path.starts_with?(File.join(root, "spec") + "/")
     end
 
     private def spec_view_containing(file : FileId, entry : Entry) : View?
-      return @support_views[file] if @support_views.has_key?(file)
-      @support_views[file] = spec_view_containing_uncached(file, entry)
-    end
-
-    private def spec_view_containing_uncached(file : FileId, entry : Entry) : View?
       root = Project.find_root(entry.path) || @project.root
-      return nil unless entry.path.starts_with?(File.join(root, "spec") + "/")
-      # Build the views of this project's spec groups (cheap: one per
-      # helper), then pick the one whose closure has the file.
-      helper_groups(root).each do |g|
-        v = spec_view(g)
-        return v if files_of(v).includes?(file)
-      end
-      nil
+      return unless entry.path.starts_with?(File.join(root, "spec") + "/") ||
+                    entry.path.starts_with?(File.join(root, "src") + "/")
+      # A library may only load extensions (e.g. its CLI or testing API)
+      # from its spec helper. Require actual closure membership for these.
+      view = spec_view(root)
+      view if !view.roots.empty? && files_of(view).includes?(file)
     end
 
-    @helper_groups = {} of String => Array({String, String})
-    # File → its spec program, for support files (cleared with the views).
-    @support_views = {} of FileId => View?
-
-    private def helper_groups(root : String) : Array({String, String})
-      @helper_groups[root] ||= helper_groups_uncached(root)
-    end
-
-    private def helper_groups_uncached(root : String) : Array({String, String})
-      ensure_nested_specs_loaded(root)
-      spec_dir = File.join(root, "spec") + "/"
-      groups = Set({String, String}).new
-      @entries.each_value do |e|
-        next unless e.path.ends_with?("_spec.cr") && e.path.starts_with?(spec_dir)
-        g = spec_group(e)
-        groups << g if g
-      end
-      groups.to_a
-    end
-
-    private def spec_view(group : {String, String}) : View
-      @spec_views[group] ||= begin
-        root, helper = group
+    private def spec_view(root : String) : View
+      @spec_views[root] ||= begin
         ensure_nested_specs_loaded(root)
         spec_dir = File.join(root, "spec") + "/"
         files = [] of FileId
         @entries.each do |id, e|
           next unless e.path.ends_with?("_spec.cr") && e.path.starts_with?(spec_dir)
-          first = e.requires.first? || next
-          files << id if top_helper(first, spec_dir) == helper && Project.find_root(e.path) == root
+          files << id if spec_group(e) == root
         end
         View.new(files.sort_by { |id| @entries[id]?.try(&.path) || "" })
       end
@@ -776,25 +757,8 @@ module Opal::Workspace
       if reqs_changed && (spec_path?(old_path) || spec_path?(new_path))
         path_for_root = new_path || old_path.not_nil!
         root = Project.find_root(path_for_root) || @project.root
-        @helper_groups.delete(root)
-        @support_views.clear
-
-        old_group = old_entry.try { |e| spec_group(e) }
-        new_group = new_entry.try { |e| spec_group(e) }
-        if !path_for_root.ends_with?("_spec.cr")
-          @spec_views.keys.each do |g|
-            next unless g[0] == root
-            if sv = @spec_views.delete(g)
-              invalidated_live = true if invalidate_view(sv)
-            end
-          end
-        else
-          {old_group, new_group}.each do |g|
-            next unless g
-            if sv = @spec_views.delete(g)
-              invalidated_live = true if invalidate_view(sv)
-            end
-          end
+        if sv = @spec_views.delete(root)
+          invalidated_live = true if invalidate_view(sv)
         end
       end
 
@@ -815,6 +779,7 @@ module Opal::Workspace
       end
 
       if reqs_changed
+        @secondary_roots = nil
         if fv = @file_views.delete(file)
           invalidated_live = true if invalidate_view(fv)
         end
@@ -848,12 +813,11 @@ module Opal::Workspace
       @tree_generation &+= 1_u64
       @project_view.def_map = nil
       @project_view.files = nil
+      @secondary_roots = nil
       @file_views.clear
       @nested_views.each_value { |v| v.def_map = nil; v.files = nil }
       @library_view = nil
       @spec_views.clear
-      @helper_groups.clear
-      @support_views.clear
       @non_project_lru.clear
       @view_deps.clear
       record_update_outcome(reason, file_path, nil, false) if reason
