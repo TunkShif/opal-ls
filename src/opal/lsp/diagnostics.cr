@@ -504,6 +504,13 @@ module Opal::LSP
       return unless @state.initialized? && native_diagnostics_enabled?
       return if indexes.empty?
 
+      # A still-open buffer can outlive its workspace folder. The fallback
+      # index serves navigation, but cannot publish for an unowned document.
+      if (path = VFS.path_for(state.uri)) && !owner_index(path)
+        clear_native_diagnostics_for(state.id, state.uri)
+        return
+      end
+
       file_id = state.id
       uri = state.uri
       doc_rev = state.revision

@@ -265,7 +265,7 @@ module Opal::Types
         uncertainty = UncertaintyReason::IncompleteDeclarations if uncertainty.none?
       elsif any_candidate_cap
         uncertainty = UncertaintyReason::CandidateCap if uncertainty.none?
-      elsif !all_unique && !winners.empty? && uncertainty.none?
+      elsif !all_unique && !any_uncovered && !winners.empty? && uncertainty.none?
         uncertainty = UncertaintyReason::AmbiguousOverloads
       end
 

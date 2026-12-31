@@ -90,7 +90,17 @@ module Opal::IDE
       @state : FileState,
       @index : Workspace::Index,
       @options : DiagnosticsOptions = DiagnosticsOptions.new,
+      @bodies : Types::Bodies? = nil,
+      @typing : Typing? = nil,
     )
+    end
+
+    private def resolve_bodies : Types::Bodies
+      @bodies ||= Types::Bodies.new(@state)
+    end
+
+    private def resolve_typing : Typing
+      @typing ||= Typing.new(@index.def_map_for(@state.id), @index.vfs, @index.project.crystal_version)
     end
 
     def run : DiagnosticsResult
@@ -119,6 +129,14 @@ module Opal::IDE
       if @options.max_tier >= 3
         Cooperative.checkpoint
         check_macros(diags, audit)
+      end
+
+      # Semantic call dispatch, arity, union coverage, constants, and visibility.
+      if @options.max_tier >= 4
+        Cooperative.checkpoint
+        check_calls(diags, audit)
+        Cooperative.checkpoint
+        check_names(diags, audit)
       end
 
       diags.sort_by! { |d| {d.range.start, d.range.end, d.code, d.message} }
@@ -424,3 +442,5 @@ end
 require "./diagnostics/declarations"
 require "./diagnostics/control_flow"
 require "./diagnostics/macros"
+require "./diagnostics/calls"
+require "./diagnostics/names"

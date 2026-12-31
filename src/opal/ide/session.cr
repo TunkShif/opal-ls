@@ -13,6 +13,7 @@ require "./completion"
 require "./semantic_tokens"
 require "./macro_expand"
 require "./diagnostics"
+require "./code_actions"
 
 module Opal::IDE
   # Result of a document lifecycle mutation (`open`, `change`, `close`,
@@ -844,7 +845,17 @@ module Opal::IDE
       options : DiagnosticsOptions = DiagnosticsOptions.new,
     ) : DiagnosticsResult
       idx = index_for_query(state.id)
-      Diagnostics.new(state, idx, options).run
+      # Only instantiate/fetch Bodies and Typing when call/type checks are enabled.
+      if options.enabled && options.max_tier >= 4
+        Diagnostics.new(state, idx, options, bodies: bodies(state), typing: typing(state, idx)).run
+      else
+        Diagnostics.new(state, idx, options).run
+      end
+    end
+
+    def quick_fixes(state : FileState, message : String, diag_range : TextRange) : Array(QuickFixAction)
+      idx = index_for_query(state.id)
+      CodeActions.quick_fixes_for(state, idx, message, diag_range)
     end
 
     private def type_hierarchy(

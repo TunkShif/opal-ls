@@ -110,6 +110,7 @@ module Opal::Workspace
     end
 
     getter project : Project
+    getter vfs : VFS
     getter rebuilds = 0
     getter last_update_reason : UpdateReason = UpdateReason::Unchanged
     getter last_update_detail : String? = nil
@@ -281,6 +282,32 @@ module Opal::Workspace
       end
     end
 
+    # Library methods may rely on extensions installed only by a consuming
+    # spec program. Look for evidence in that closure without merging its
+    # declarations into the project or building a second DefMap.
+    def spec_extension?(file : FileId, name : String) : Bool
+      return false unless files_of(@project_view).includes?(file)
+      helper_groups(@project.root).any? do |group|
+        files = files_of(spec_view(group))
+        files.includes?(file) && files.any? do |id|
+          next false if files_of(@project_view).includes?(id)
+          entry = @entries[id]? || next false
+          found = false
+          entry.items.each_item do |item|
+            found = true if (item.kind.def? || item.kind.macro?) && item.name == name
+          end
+          found
+        end
+      end
+    end
+
+    def isolated_project_file?(file : FileId) : Bool
+      view = view_for(file)
+      return false unless @file_views[file]?.try(&.same?(view))
+      return false if @nested_views.each_value.any?(&.same?(view))
+      @project.resolved_entries.has_shard
+    end
+
     @nested_views = {} of String => View
     @loaded_nested_specs = Set(String).new
     @library_view : View? = nil
@@ -311,7 +338,7 @@ module Opal::Workspace
       name = File.basename(helper)
       cur = helper
       while (e = @entries[id_of(cur)]?) && (nxt = e.requires.first?)
-        break unless nxt.starts_with?(spec_dir) && File.basename(nxt) == name && seen.add?(nxt)
+        break unless nxt.starts_with?(spec_dir) && File.basename(nxt).in?(name, "spec_helper.cr") && seen.add?(nxt)
         cur = nxt
       end
       cur

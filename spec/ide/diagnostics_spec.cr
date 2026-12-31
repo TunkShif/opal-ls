@@ -722,3 +722,78 @@ describe IDE::Diagnostics do
     end
   end
 end
+
+require "../support/prelude"
+
+describe "native call and name diagnostics" do
+  it "distinguishes dispatch, argument shape, access and constant errors" do
+    src = <<-CR
+      class Widget
+        private class Hidden; end
+        def render(x : Int32); end
+        def paint(*, color); end
+        def run; end
+        private def secret; end
+        protected def internal; end
+      end
+      w = Widget.new
+      w.rendr
+      w.render
+      w.run(extra: 1)
+      w.paint
+      w.render("bad")
+      w.secret
+      w.internal
+      Widget::Hidden
+      MissingWidget
+      maybe = rand > 0 ? w : nil
+      maybe.run
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      ds = diag_for(s, root, "src/app.cr").diagnostics
+      ds.map(&.code).sort.should eq %w(call.undefined_method call.arity call.unknown_named_arg call.missing_named_arg call.no_overload call.private_method call.protected_method name.private_type name.undefined_constant call.uncovered_union).sort
+      ds.find(&.code.==("call.undefined_method")).not_nil!.message.should contain("Did you mean 'render'?")
+    end
+  end
+
+  it "checks generated constructors and abstains on uncertain dispatch" do
+    src = <<-CR
+      enum Small : UInt8
+        X
+      end
+      class Box
+        def []=(key : Int32, value : String); end
+        def test(x : Box | Nil)
+          x.test(nil)
+        end
+      end
+      a = Box.new
+      a[1] = "ok"
+      a[1], a[2] = "ok", "ok"
+      Small.new(1)
+      Box.new(1)
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      diag_for(s, root, "src/app.cr").diagnostics.map(&.code).should eq ["call.arity"]
+    end
+  end
+end
+
+describe "union argument coverage" do
+  it "reports a missing argument alternative only when no overload accepts it" do
+    src = <<-CR
+      class Receiver
+        def accept(x : String); end
+        def both(x : String); end
+        def both(x : Nil); end
+      end
+      x = rand > 0 ? "hello" : nil
+      r = Receiver.new
+      r.accept(x)
+      r.both(x)
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      diag_for(s, root, "src/app.cr").diagnostics.map(&.code).should eq ["call.uncovered_union"]
+    end
+  end
+end

@@ -200,3 +200,32 @@ describe "native diagnostics" do
     end
   end
 end
+
+describe "live semantic diagnostics" do
+  it "clears a method arity error when an unsaved declaration changes" do
+    with_client({"src/app.cr" => ""}, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      u = c.open("src/app.cr")
+      text = "class View\n  def render(x); end\nend\nView.new.render\n"
+      c.notify("textDocument/didChange", {textDocument: {uri: u, version: 2}, contentChanges: [{text: text}]})
+      c.diagnostics("src/app.cr").not_nil!.map(&.["code"].as_s).should eq ["call.arity"]
+      c.notify("textDocument/didChange", {textDocument: {uri: u, version: 3}, contentChanges: [{text: text.sub("(x)", "")}]})
+      c.diagnostics("src/app.cr").should eq [] of JSON::Any
+    end
+  end
+end
+
+describe "diagnostics across workspace changes" do
+  it "clears native findings when an open document loses its workspace" do
+    files = {"app/src/app.cr" => "", "tool/src/tool.cr" => "1.tool_error\n"}
+    c = FeatureClient.new(files, PRELUDE_FILES, folders: ["app", "tool"], diagnostics: {enabled: true, debounceMs: 0})
+    begin
+      c.open("tool/src/tool.cr")
+      c.diagnostics("tool/src/tool.cr").not_nil!.map(&.["code"].as_s).should eq ["call.undefined_method"]
+      folder = {uri: c.uri("tool"), name: "tool"}
+      c.notify("workspace/didChangeWorkspaceFolders", {event: {added: [] of String, removed: [folder]}})
+      c.diagnostics("tool/src/tool.cr").should eq [] of JSON::Any
+    ensure
+      c.cleanup
+    end
+  end
+end

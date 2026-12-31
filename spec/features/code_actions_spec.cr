@@ -48,3 +48,23 @@ describe "block form code action" do
     end
   end
 end
+
+describe "live diagnostic quick fixes" do
+  it "edits unsaved text using the native typo and missing constant diagnostics" do
+    files = {
+      "shard.yml"     => "name: app\n",
+      "src/app.cr"    => "",
+      "src/widget.cr" => "class Widget; end\n",
+    }
+    with_client(files, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      u = c.open("src/app.cr")
+      text = "class View\n  def render; end\nend\nView.new.rendr\nWidget.new\n"
+      c.notify("textDocument/didChange", {textDocument: {uri: u, version: 2}, contentChanges: [{text: text}]})
+      ds = c.diagnostics("src/app.cr").not_nil!
+      ds.map(&.["code"].as_s).sort.should eq ["call.undefined_method", "name.undefined_constant"]
+      acts = c.request("textDocument/codeAction", {textDocument: {uri: u}, range: ds.first["range"], context: {diagnostics: ds, only: ["quickfix"]}}).as_a
+      acts.map(&.["title"].as_s).sort.should eq [%(Add require "./widget"), "Replace with 'render'"]
+      acts.map(&.["edit"]["changes"][u][0]["newText"].as_s).sort.should eq ["render", %(require "./widget"\n)]
+    end
+  end
+end
