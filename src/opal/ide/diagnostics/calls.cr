@@ -185,22 +185,9 @@ module Opal::IDE
 
         # Determine receiver type and whether an explicit non-`self` receiver was written.
         recv_id = e.receiver
-        if recv_id.nil?
-          # Receiverless calls inside `file_body` can be top-level DSLs or spec helpers;
-          # still check visibility if they resolved to a protected method.
-          if (want_priv || want_prot) && !call_res.candidates.empty?
-            check_call_visibility(
-              e, name, nr, call_res, body, res, map, table, caller_ns,
-              explicit_non_self: false, diags: diags, audit: audit,
-              want_priv: want_priv, want_prot: want_prot,
-            )
-          end
-          next
-        end
-
-        recv_expr = body.expr(recv_id)
-        recv_t = res.type_of(recv_id)
-        explicit_non_self = !recv_expr.kind.self?
+        recv_expr = recv_id.try { |id| body.expr(id) }
+        recv_t = recv_id.try { |id| res.type_of(id) }
+        explicit_non_self = !!(recv_expr && !recv_expr.kind.self?)
 
         # 1. Visibility checks on resolved calls (`call.private_method`, `call.protected_method`).
         if (want_priv || want_prot) && !call_res.candidates.empty?
@@ -213,8 +200,18 @@ module Opal::IDE
           end
         end
 
+        # A bare call has no receiver type. Only diagnose an argument
+        # mismatch when lookup proves the entire top-level overload family.
+        unless recv_t
+          next unless call_res.kind.name_only? || (call_res.coverage.partial? && !call_res.candidates.empty?)
+          unless program_dispatch?(e, name, caller_ns, call_res, body, map)
+            audit.record(RuleEvidence::Incomplete, RULE_CALL_ARITY, "calls.implicit_dispatch")
+            next
+          end
+        end
+
         # 2. Unresolved method on concrete known receiver (`call.undefined_method`).
-        if call_res.kind.unresolved?
+        if recv_t && call_res.kind.unresolved?
           next unless want_undef || (name == "new" && want_arity)
           if !call_res.coverage.partial? || !call_res.uncertainty.none?
             audit.record(RuleEvidence::Incomplete, RULE_CALL_UNDEFINED_METHOD, "calls.#{call_res.uncertainty.to_s.underscore}")
@@ -267,16 +264,18 @@ module Opal::IDE
             audit.record(RuleEvidence::Incomplete, RULE_CALL_ARITY, "calls.#{call_res.uncertainty.to_s.underscore}")
             next
           end
-          unless concrete_call_receiver?(recv_t, map, table, allow_virtual: true)
-            audit.record(RuleEvidence::Incomplete, RULE_CALL_ARITY, "calls.non_concrete_receiver")
-            next
-          end
-          if receiver_has_fallback?(recv_t, name, map, table)
-            audit.record(RuleEvidence::Incomplete, RULE_CALL_ARITY, "calls.receiver_fallback")
-            next
-          end
-          if name == "new" && check_generated_constructor(e, nr, recv_t, body, res, map, table, diags, audit, false, false)
-            next
+          if recv_t
+            unless concrete_call_receiver?(recv_t, map, table, allow_virtual: true)
+              audit.record(RuleEvidence::Incomplete, RULE_CALL_ARITY, "calls.non_concrete_receiver")
+              next
+            end
+            if receiver_has_fallback?(recv_t, name, map, table)
+              audit.record(RuleEvidence::Incomplete, RULE_CALL_ARITY, "calls.receiver_fallback")
+              next
+            end
+            if name == "new" && check_generated_constructor(e, nr, recv_t, body, res, map, table, diags, audit, false, false)
+              next
+            end
           end
           check_name_only_call(
             e, name, nr, recv_t, call_res, body, res, map, table, diags, audit,
@@ -291,11 +290,10 @@ module Opal::IDE
         # 4. Partial union coverage (`call.uncovered_union`).
         if call_res.coverage.partial? && call_res.uncertainty.none? && !call_res.candidates.empty?
           next unless want_union
-          rt = table[recv_t]
-          unless rt.kind.union?
-            if concrete_call_receiver?(recv_t, map, table, allow_virtual: false) &&
-               !receiver_has_fallback?(recv_t, name, map, table) &&
-               !@index.isolated_project_file?(@state.id) &&
+          unless recv_t && table[recv_t].kind.union?
+            known_dispatch = !recv_t || (concrete_call_receiver?(recv_t, map, table, allow_virtual: false) &&
+                                         !receiver_has_fallback?(recv_t, name, map, table))
+            if known_dispatch && !@index.isolated_project_file?(@state.id) &&
                (missing = uncovered_argument(e, call_res, body, res, map, table))
               diags << Diagnostic.new(range: nr, severity: DiagnosticSeverity::Error,
                 code: RULE_CALL_UNCOVERED_UNION,
@@ -321,7 +319,7 @@ module Opal::IDE
           end
           # A restriction bounds permitted instantiations. It doesn't mean
           # every member actually reaches this method at any call site.
-          unless witnessed_union?(body, recv_expr)
+          unless recv_expr && witnessed_union?(body, recv_expr)
             audit.record(RuleEvidence::Incomplete, RULE_CALL_UNCOVERED_UNION, "calls.unproven_union")
             next
           end
@@ -343,6 +341,24 @@ module Opal::IDE
         end
 
         audit.record(RuleEvidence::Accepted, RULE_CALL_UNDEFINED_METHOD)
+      end
+    end
+
+    # Crystal can retry lookup in Program after a failed instance or
+    # file-private match. Blocks can also rebind self through `with ... yield`.
+    # Require all visible declarations to be represented in the resolution.
+    private def program_dispatch?(e, name, caller_ns, resolution, body, map) : Bool
+      program = Semantics::DefMap::PROGRAM
+      unless e.global?
+        return false unless caller_ns == program
+        return false if e.syntax.implicit_object_call? || body.scope(e.scope).kind.block?
+      end
+      family = resolution.family
+      return false if family.empty? || !family.all? { |m| m.owner == program && m.site.item.kind.def? }
+      return false if has_method_missing?(map, program, class_side: false)
+      map.lookup_member(program, name).all? do |site|
+        (site.item.visibility.private? && site.file != @state.id) ||
+          family.any? { |m| m.site.item.same?(site.item) }
       end
     end
 
@@ -500,13 +516,6 @@ module Opal::IDE
       t.args.any? { |a| contains_type_param?(a, table, depth + 1) }
     end
 
-    private def contains_unknown_or_param?(ty_id : Types::TyId, table : Types::TypeTable, depth : Int32 = 0) : Bool
-      return true if depth > 6
-      t = table[ty_id]
-      return true if t.kind.unknown? || t.kind.pending? || t.kind.type_param?
-      t.args.any? { |a| contains_unknown_or_param?(a, table, depth + 1) }
-    end
-
     # True when any member of *recv_t* defines `method_missing` / `forward_missing_to`
     # or is a compiler-special type for *name* (`Proc#call`/`[]`/`arity`, `Enum#value`,
     # `Tuple`/`NamedTuple` indexers).
@@ -582,7 +591,7 @@ module Opal::IDE
       index = unions.first
       return unless witnessed_union?(body, body.expr(args[index]))
       ty = res.type_of(args[index])
-      return if contains_unknown_or_param?(ty, table) || abstract_argument?(ty, map, table)
+      return if incomplete_type?(ty, table) || abstract_argument?(ty, map, table)
       resolver = Types::CallResolver.new(table)
       table.members(ty).find do |member|
         resolution.candidates.all? do |c|
@@ -665,7 +674,7 @@ module Opal::IDE
       e : HIR::Expr,
       name : String,
       nr : TextRange,
-      recv_t : Types::TyId,
+      recv_t : Types::TyId?,
       call_res : Types::CallResolution,
       body : HIR::Body,
       res : Types::InferResult,
@@ -679,6 +688,7 @@ module Opal::IDE
       want_missing_named : Bool,
       want_no_overload : Bool,
     ) : Nil
+      call_label = recv_t ? "#{table.to_s(recv_t)}##{name}" : name
       family = call_res.family
       return if family.empty?
       # Abstain if any candidate in the family is a macro or lacks a parsed signature.
@@ -731,7 +741,7 @@ module Opal::IDE
                     elsif structural_errors.all? { |(c, _)| c == RULE_CALL_MISSING_NAMED_ARG }
                       structural_errors.first
                     else
-                      {RULE_CALL_ARITY, "wrong number of arguments for '#{table.to_s(recv_t)}##{name}' (given #{pos_count})"}
+                      {RULE_CALL_ARITY, "wrong number of arguments for '#{call_label}' (given #{pos_count})"}
                     end
 
         return if code == RULE_CALL_ARITY && !want_arity
@@ -757,7 +767,7 @@ module Opal::IDE
         audit.record(RuleEvidence::Incomplete, RULE_CALL_NO_OVERLOAD, "calls.abstract_or_virtual_arg")
         return
       end
-      if arg_types.any? { |t| contains_unknown_or_param?(t, table) }
+      if arg_types.any? { |t| incomplete_type?(t, table) }
         audit.record(RuleEvidence::Incomplete, RULE_CALL_NO_OVERLOAD, "calls.unknown_arg_type")
         return
       end
@@ -778,7 +788,7 @@ module Opal::IDE
         range: nr,
         severity: DiagnosticSeverity::Error,
         code: RULE_CALL_NO_OVERLOAD,
-        message: "no overload matches '#{table.to_s(recv_t)}##{name}' with type#{arg_types.size == 1 ? "" : "s"} (#{arg_desc})",
+        message: "no overload matches '#{call_label}' with type#{arg_types.size == 1 ? "" : "s"} (#{arg_desc})",
         related: related,
       )
       audit.record(RuleEvidence::Rejected, RULE_CALL_NO_OVERLOAD)

@@ -883,3 +883,118 @@ describe "type restrictions" do
     end
   end
 end
+
+describe "top-level method calls" do
+  it "checks bare, qualified and nested calls against program overloads" do
+    src = <<-CR
+      def double(n : Int32); n * 2; end
+      def paint(*, color); end
+      def ping; end
+      private def local_only(x); end
+      result = double("bad")
+      double()
+      ::double "wrong"
+      paint()
+      ping(extra: 1)
+      local_only()
+      def caller
+        double "wrong"
+      end
+      class Wrapper
+        def run
+          ::double("bad")
+        end
+      end
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      ds = diag_for(s, root, "src/app.cr").diagnostics
+      ds.map(&.code).sort.should eq %w(call.no_overload call.arity call.no_overload call.missing_named_arg call.unknown_named_arg call.arity call.no_overload call.no_overload).sort
+      ds.select(&.code.==("call.no_overload")).each do |d|
+        d.message.should contain("no overload matches 'double'")
+        d.related.size.should eq 1
+      end
+    end
+  end
+
+  it "checks witnessed argument unions and respects overload coverage" do
+    src = <<-CR
+      def accept(x : String); end
+      def both(x : String); end
+      def both(x : Nil); end
+      x = rand > 0 ? "hello" : nil
+      accept(x)
+      both(x)
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      diag_for(s, root, "src/app.cr").diagnostics.map(&.code).should eq ["call.uncovered_union"]
+    end
+  end
+
+  it "abstains on implicit receivers, fallback overloads and unknown inputs" do
+    src = <<-CR
+      def draw(n : Int32); end
+      private def draw(n : String); end
+      draw(1)
+      draw("ok")
+      def visit(n : Int32); end
+      class Example
+        def visit(n : String); end
+        def run; visit(1); end
+      end
+      def wrapper(x)
+        visit(x)
+      end
+      def inside
+        with Example.new yield
+      end
+      inside { visit("ok") }
+      def size(x : Int32); end
+      def apply(&block : String -> Int32)
+        yield "a"
+      end
+      apply(&.size)
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      diag_for(s, root, "src/app.cr").diagnostics.should be_empty
+    end
+  end
+end
+
+describe "incomplete structural types" do
+  it "abstains on unspecialized splats and nested recursive alias references" do
+    src = <<-CR
+      alias Tree = Int32 | Tuple(Symbol, Array(Tree))
+      def pair(*args : *Tuple(String, Int32)) : Tuple(String, Int32)
+        args
+      end
+      def options(**opts) : NamedTuple(value: Int32)
+        opts
+      end
+      def build
+        tree : Tree = {:add, [1, 2] of Tree}
+      end
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      result = diag_for(s, root, "src/app.cr")
+      result.diagnostics.should be_empty
+      result.audit.incomplete_reasons["type.open_restriction"].should eq 3
+    end
+  end
+end
+
+describe "top-level overload evidence" do
+  it "suppresses mismatches when a failed macro could add an overload" do
+    src = <<-CR
+      def accept(x : Int32); end
+      {% if env("FEATURE") %}
+        def accept(x : String); end
+      {% end %}
+      accept("value")
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      result = diag_for(s, root, "src/app.cr")
+      result.diagnostics.should be_empty
+      result.audit.incomplete.should be > 0
+    end
+  end
+end

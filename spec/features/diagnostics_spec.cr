@@ -244,3 +244,20 @@ describe "diagnostic scheduling" do
     end
   end
 end
+
+describe "program overload diagnostics" do
+  it "reports an unsaved top-level argument mismatch with the real prelude and clears it on edit", tags: "slow" do
+    files = {"shard.yml" => "name: demo\n", "src/demo.cr" => "def double(n : Int32); n * 2; end\n"}
+    with_client(files, real_stdlib: true, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      path = "src/demo.cr"
+      uri = c.open(path)
+      text = files[path] + %(result = double("bad")\n)
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 2}, contentChanges: [{text: text}]})
+      ds = c.diagnostics(path).not_nil!
+      ds.map(&.["code"].as_s).should eq ["call.no_overload"]
+      ds.first["range"]["start"].should eq JSON.parse(%({"line":1,"character":9}))
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 3}, contentChanges: [{text: text.sub("\"bad\"", "3")}]})
+      c.diagnostics(path).should eq [] of JSON::Any
+    end
+  end
+end

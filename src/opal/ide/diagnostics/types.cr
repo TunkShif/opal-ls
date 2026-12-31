@@ -111,13 +111,24 @@ module Opal::IDE
       end
     end
 
-    private def incomplete_type?(id : Types::TyId, table : Types::TypeTable) : Bool
+    private def incomplete_type?(id : Types::TyId, table : Types::TypeTable, depth = 0) : Bool
+      return true if depth > 6
       t = table[id]
       return true if t.kind.unknown? || t.kind.pending? || t.kind.type_param?
       if owner = t.def_id
-        return true if table.def_map.declarations_incomplete?(owner)
+        map = table.def_map
+        return true if map.declarations_incomplete?(owner)
+        info = map[owner]
+        # Recursive aliases leave nominal references at the recursion
+        # boundary. Bare generic and variadic names (including the Tuple
+        # placeholders for unspecialized *args and **kwargs) omit their
+        # parameters. Neither representation proves incompatibility.
+        return true if info.kind.alias?
+        if t.kind.named? && t.args.empty?
+          return true if !info.type_params.empty? || info.full_name.in?("Tuple", "NamedTuple", "Proc", "Union")
+        end
       end
-      t.args.any? { |arg| incomplete_type?(arg, table) }
+      t.args.any? { |arg| incomplete_type?(arg, table, depth + 1) }
     end
 
     private def check_compatibility(actual, expected, range, literal, code, diags, audit) : Nil
