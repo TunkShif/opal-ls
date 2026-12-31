@@ -1,48 +1,6 @@
 require "../spec_helper"
 
 describe Opal::IDE::Typing do
-  it "fires on_fact_body_used for synthetic and attached compiler fact bodies" do
-    src = <<-CR
-      class Box
-        getter val
-
-        def demo
-          a = val
-          b = extra
-          {a, b}
-        end
-      end
-      CR
-    vfs = Opal::VFS.new
-    uri = Opal::VFS.uri_for("/box.cr")
-    state = vfs.open(uri, src, 1_i64)
-    tree = Opal::Items::Lower.lower(state.tree)
-    map = Opal::Semantics::DefMap.new
-    map.add_file(state.id, tree)
-
-    facts = Opal::Workspace::CompilerFacts.new(
-      [
-        Opal::Compiler::Exporter::MethodFact.new("Box", false, "public", "/box.cr", 2, 3, "val()", body: "1"),
-        Opal::Compiler::Exporter::MethodFact.new("Box", false, "public", "/box.cr", 1, 1, "extra()", body: "\"hi\""),
-      ],
-      [] of Opal::Compiler::Exporter::IvarFact,
-    )
-    facts.apply(map, ->(_p : String) { state.id }, ->(_p : String) { src.as(String?) }, Set{state.id})
-
-    typing = Opal::IDE::Typing.new(map, vfs)
-    events = [] of {String, Symbol}
-    typing.on_fact_body_used = ->(site : Opal::Semantics::Site, kind : Symbol) do
-      events << {site.item.name, kind}
-    end
-
-    bodies = Opal::IDE::Bodies.new(state)
-    pos = src.byte_index("a = val").not_nil!.to_u32
-    typing.infer_at(state, bodies, pos).should_not be_nil
-
-    events.should contain({"val", :attached_body})
-    events.should contain({"extra", :synthetic_body})
-  end
-
   it "fires on_def_body_expansion with success and failure results" do
     src = <<-CR
       class Foo

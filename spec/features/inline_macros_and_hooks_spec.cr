@@ -23,7 +23,6 @@ end
 # `{% skip_file if compare_versions(Crystal::VERSION, ...) %}` run.
 private def with_feat(files : Hash(String, String), &)
   client = FeatureClient.new(files, PRELUDE_FILES, crystal_version: "1.22.2")
-  client.server.index.facts.methods.should be_empty
   yield client
 ensure
   client.try(&.cleanup)

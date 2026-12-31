@@ -82,21 +82,4 @@ describe "lib typedefs" do
       c.try(&.cleanup)
     end
   end
-
-  it "skips compiler facts owned by a typedef; the target's reach it", tags: "slow" do
-    {"LibX::Sem" => false, "Int32" => true}.each do |owner, listed|
-      c = FeatureClient.new(APP, real_stdlib: true)
-      begin
-        file = File.join(c.root, "src/gen.cr")
-        c.server.index.stdlib_facts = Opal::Workspace::CompilerFacts.new([
-          Opal::Compiler::Exporter::MethodFact.new(owner, false, "public", file, 1, 1, "zzz_gen() : Int32"),
-        ])
-        u = c.open("src/app.cr")
-        r = c.request("textDocument/completion", {textDocument: {uri: u}, position: c.pos("src/app.cr", "s.to_i64", 2)})
-        r["items"].as_a.map(&.["label"].as_s).includes?("zzz_gen").should eq listed
-      ensure
-        c.try(&.cleanup)
-      end
-    end
-  end
 end

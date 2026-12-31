@@ -261,13 +261,9 @@ module Opal::Types
     end
 
     # Type from the built-in rules (number operators, `Proc#call`) when
-    # the call has no candidate from source. Compiler
-    # facts (the stdlib export) give these methods as candidates with no
-    # body and often no return type: the rules still type them (`1 + x`
-    # with `x` unknown is Int32, not the union of every overload's
-    # return).
+    # the call has no candidate from source.
     private def builtin_return(res : CallResolution, recv : TyId, name : String, args : Array(TyId)) : TyId?
-      return nil unless res.candidates.all? { |c| c.match.site.item.origin.compiler? || c.match.site.item.origin.macro? }
+      return nil unless res.candidates.all? { |c| c.match.site.item.origin.macro? }
       primitive_op(recv, name, args) || generated_method(recv, name, args)
     end
 

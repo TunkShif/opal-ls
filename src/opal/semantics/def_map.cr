@@ -131,9 +131,6 @@ module Opal::Semantics
     @file_types = Hash(FileId, Hash(String, TypeId)).new
     getter flags : Set(String)
     getter expansions = ExpansionStore.new
-    # Materialized compiler body and header for a macro def in this view.
-    # Items may be shared across views, so do not mutate them to attach facts.
-    getter attached_facts = {} of UInt64 => {String, String?}
     # Source `def` bodies a macro actually read (`@type.methods`,
     # `method_added`, …). Empty unless something reflected a body, so a
     # normal def-body edit still skips a rebuild. Keyed by the def item's
@@ -319,7 +316,6 @@ module Opal::Semantics
       {
         types:                  @types.size,
         member_sites:           member_sites,
-        attached_facts:         @attached_facts.size,
         reflected_def_bodies:   reflected,
         constant_values:        @constant_values.size,
         ancestors_cache:        @ancestors_cache.size,
@@ -361,11 +357,10 @@ module Opal::Semantics
     end
 
     # Remember a real-file `def` whose source text a macro reflected.
-    # Expansion output and compiler facts are not file text, so a later
+    # Expansion output is not file text, so a later
     # body edit there is not tracked here.
     def record_reflected_def(site : Site, node : Syntax::Node) : Nil
       return if site.item.expansion
-      return if site.item.origin.compiler?
       return unless site.item.kind.def?
       return unless node.kind.method_def? || node.kind.abstract_method_def?
       bucket = (@reflected_def_bodies[site.file] ||= {} of TextRange => UInt64)
@@ -513,7 +508,7 @@ module Opal::Semantics
           @explicit_def_sites << {file, item, owner}
           @namespace_sites = nil
         end
-      elsif self[owner].kind.enum? && item.kind.constant? && !item.origin.compiler?
+      elsif self[owner].kind.enum? && item.kind.constant?
         register_enum_predicate(owner, file, item)
       end
     end
@@ -663,13 +658,6 @@ module Opal::Semantics
         record_segments(d, @ref_segments)
       end
       target
-    end
-
-    # Adds a member that has no source declaration of its own (compiler
-    # facts). *file* is where it was generated.
-    # Members do not affect ancestors or paths, so no cache is cleared.
-    def add_synthetic(owner : TypeId, file : FileId, item : Items::Item) : Nil
-      self[owner].members[member_key(item)] << Site.new(file, item)
     end
 
     # Class-level defs (`def self.x`) live under a distinct key.

@@ -10,7 +10,7 @@ module Opal::Cache
 
   # Bumped when the pack layout or any payload encoding changes (bump the
   # patch version too: an old pack must never be read by a new binary).
-  SCHEMA = 9_u32
+  SCHEMA = 10_u32
 
   MAGIC = "OPAL".to_slice
 
@@ -34,8 +34,8 @@ module Opal::Cache
     Stdlib
     Shard
     Local
-    Facts      # the stdlib's compiler facts (global layer)
-    Expansions # depth-0 macro expansions for a stdlib or shard pack
+    # Tag 3 belonged to retired compiler data. Never reuse it.
+    Expansions = 4 # depth-0 macro expansions for a stdlib or shard pack
   end
 
   # One file in a pack: how to validate it and its payload.
@@ -505,7 +505,7 @@ module Opal::Cache
       schema = u32(io)
       raise FormatError.new("schema #{schema}, expected #{SCHEMA}") unless schema == SCHEMA
       @build_key = raw(io)
-      @kind = PackKind.new(io.read_byte || raise FormatError.new("truncated"))
+      @kind = PackKind.from_value?(io.read_byte || raise FormatError.new("truncated")) || raise FormatError.new("unknown pack kind")
       @key = raw(io)
       u32(io).times { @strings << raw(io) }
       u32(io).times do

@@ -41,9 +41,8 @@ module Opal::Items
 
   # How we learned about an item.
   enum Origin
-    Source   # written in source
-    Macro    # synthesised from a known macro call (getter, record, ...)
-    Compiler # reported by the compiler (hooks, `{% for %}`, inferred ivars)
+    Source # written in source
+    Macro  # synthesised from a known macro call (getter, record, ...)
     # `@x = value` inside a def (type_inference.md rules): `detail` is the
     # value text, or for `@x = param` the param's restriction (`: T`) or
     # default (`= v`) text; `signature` is nil. `doc` holds the enclosing
@@ -228,19 +227,6 @@ module Opal::Items
     # An ivar/cvar from `@x = v` in a type body: `detail` is the value
     # text, not a type (`@x : T` declares the type).
     getter? initializer : Bool
-    # Compiler fact only: the body the compiler materialised for a
-    # generated def (`delegate size` → `headers.size(*args, **options)`),
-    # nil when it has none to parse. It is the source a summary reads,
-    # like the body of a def written in a file.
-    getter fact_body : String?
-    # Compiler fact only: the header the exporter parsed (`size(*args,
-    # **options)`), without `self.`. Typing rebuilds the synthetic def from
-    # it, so the original text is kept instead of `name + signature.to_s`.
-    getter fact_header : String?
-    # Compiler fact only: its position among the facts of one export. Facts
-    # generated at one location (`{% for %}`, the two `delegate` overloads)
-    # share a range, so caches keyed by a site use this to tell them apart.
-    getter fact_index : UInt32
     # Statement order within the enclosing scope.
     getter order : UInt32
     # Digest of a `macro` body's source. `0` for every other kind, so an
@@ -274,7 +260,7 @@ module Opal::Items
     def initialize(@kind, @name, @range, @name_range, *, @visibility = Visibility::Public,
                    @origin = Origin::Source, @doc = nil, @annotations = [] of String,
                    @conditions = [] of Cond, @header = nil, @signature = nil, @detail = nil,
-                   @initializer = false, @fact_body = nil, @fact_header = nil, @fact_index = 0_u32,
+                   @initializer = false,
                    @order = 0_u32, @body_hash = 0_u64)
     end
 
@@ -325,11 +311,10 @@ module Opal::Items
       @annotations = fresh + @annotations unless fresh.empty?
     end
 
-    # Discriminator for caches keyed by a site. Facts are numbered,
-    # macro-expanded items use their expansion id and raw range, and
+    # Discriminator for caches keyed by a site. Expanded items use
+    # their expansion id and raw range, and
     # other items (source, built-in macro) use 0.
-    def fact_key : UInt32
-      return fact_index + 1 if origin.compiler?
+    def expansion_key : UInt32
       if exp = @expansion
         h = StableHash.hash("#{exp[0]}:#{exp[1].start}:#{exp[1].end}").to_u32!
         h | 0x8000_0000_u32
@@ -353,9 +338,6 @@ module Opal::Items
         signature: @signature,
         detail: @detail,
         initializer: @initializer,
-        fact_body: @fact_body,
-        fact_header: @fact_header,
-        fact_index: @fact_index,
         order: @order,
         body_hash: @body_hash,
       )

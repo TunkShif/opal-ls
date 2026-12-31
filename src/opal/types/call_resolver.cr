@@ -344,7 +344,7 @@ module Opal::Types
       params = sig.params
       structural = Compatibility::Compatible
       # A block parameter makes the block mandatory on a def; without one a
-      # block is an error. A compiler fact whose exported body yields, or a
+      # block is an error. A
       # source def whose body yields, is the same (`delegate`'s forwarding
       # overload has the plain one's header and no `&block`): it needs a
       # block and cannot be called without one. Macro blocks are optional
@@ -353,9 +353,9 @@ module Opal::Types
       unless m.site.item.kind.macro?
         block_p = params.index(&.kind.block?)
         if site.block
-          return nil unless block_p || fact_yields?(m.site.item) || source_yields?(m.site)
+          return nil unless block_p || source_yields?(m.site)
         else
-          return nil if block_p || fact_yields?(m.site.item)
+          return nil if block_p
         end
       end
 
@@ -666,13 +666,6 @@ module Opal::Types
       ensure
         @cast = saved
       end
-    end
-
-    # A compiler fact has no `&block` parameter even when the code the
-    # compiler generated yields (`delegate`'s block-forwarding overload), so
-    # a call with a block still binds it.
-    private def fact_yields?(item : Items::Item) : Bool
-      item.origin.compiler? && item.fact_body.try { |b| Syntax::Scan.contains_keyword?(b, "yield") } || false
     end
 
     # A source def can accept a block without declaring `&block`: ask the

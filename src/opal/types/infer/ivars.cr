@@ -84,11 +84,8 @@ module Opal::Types
         types = [] of TyId
         assigned = [] of Semantics::Site
         if sites = info.members[name]?
-          # The compiler's type replaces a guess from an initializer's value.
-          compiled = sites.any? { |s| s.item.kind == kind && s.item.origin.compiler? }
           sites.each do |site|
             next unless site.item.kind == kind
-            next if compiled && site.item.initializer?
             if site.item.origin.assigned_or_param?
               assigned << site
               next

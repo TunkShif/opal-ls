@@ -716,7 +716,7 @@ module Opal
             end
           end
         end
-        sites.uniq { |s| {s.file.value, s.item.range.start, s.item.name, s.item.expansion, s.item.fact_key} }
+        sites.uniq { |s| {s.file.value, s.item.range.start, s.item.name, s.item.expansion, s.item.expansion_key} }
       end
 
       private def def_value(site : Semantics::Site) : V?
@@ -904,7 +904,7 @@ module Opal
       private def default_value_node : Syntax::Node?
         @sites.each do |site|
           item = site.item
-          next if item.origin.assigned_or_param? || item.origin.compiler?
+          next if item.origin.assigned_or_param?
           node = @node_loader.call(site) || next
           case node.kind
           when .type_declaration?

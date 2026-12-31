@@ -1,5 +1,4 @@
 require "./cache/pack"
-require "./cache/facts"
 require "./cache/store"
 require "./cache/local"
 require "./cache/index_adapter"

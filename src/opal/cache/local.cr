@@ -1,11 +1,9 @@
 require "file_utils"
-require "./facts"
 
 module Opal::Cache
   # The project-local layer, `<root>/.opal/cache/`: item trees and word
   # sets of every indexed file outside the global layer (project files,
-  # path dependencies, extra `CRYSTAL_PATH` entries), and the compiler
-  # facts of the last session (design/persistent-cache.md).
+  # path dependencies, extra `CRYSTAL_PATH` entries).
   #
   # Entries are validated by size and modification time (nanoseconds):
   # a hit needs no read of the file. Requires are resolved on every load
@@ -49,10 +47,6 @@ module Opal::Cache
 
     def items_path : String
       File.join(@dir, "items.pack")
-    end
-
-    def facts_path : String
-      File.join(@dir, "facts.pack")
     end
 
     def dirs_path : String
@@ -179,31 +173,6 @@ module Opal::Cache
       @dirs_changed = false
     rescue ex
       Log.warn { "cache: cannot write #{dirs_path}: #{ex.message}" }
-    end
-
-    # Compiler facts per entry point from the last session (empty when
-    # none or the pack is stale).
-    def read_facts : Hash(String, Workspace::CompilerFacts)
-      result = {} of String => Workspace::CompilerFacts
-      pack = read(facts_path) || return result
-      pack.files.each_key do |entry|
-        r = pack.payload(entry) || next
-        result[entry] = Cache.read_facts(r)
-      end
-      result
-    rescue FormatError
-      {} of String => Workspace::CompilerFacts
-    end
-
-    def write_facts(facts : Hash(String, Workspace::CompilerFacts)) : Nil
-      w = Writer.new(PackKind::Local, @key)
-      facts.each do |entry, f|
-        w.add(FileMeta.new(entry, 0_i64, 0_i64, 0_u64)) { |p| Cache.write_facts(p, f) }
-      end
-      ensure_dir
-      w.write(facts_path)
-    rescue ex
-      Log.warn { "cache: cannot write #{facts_path}: #{ex.message}" }
     end
 
     # Deletes the project's cache directory.

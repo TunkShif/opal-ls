@@ -185,12 +185,10 @@ module Opal::Semantics
       DeclChanged
       DefReordered
       ReflectedDefBody
-      AttachedFact
       MethodAddedHook
       SuppressedOrShadowedRange
       MethodReflectionRead
       ClassDefMacroCollision
-      CompilerFacts
       StructureMismatch
       ExpansionRootMismatch
       ExpansionSideEffect
@@ -622,7 +620,7 @@ module Opal::Semantics
       loader = ->(site : Site) do
         if def_map.enum_derived?(site.item) && site.item.kind.def?
           synthetic_def_node(site.item.name, site.item.signature.try(&.return_type))
-        elsif site.file == file && site.item.expansion.nil? && !site.item.origin.compiler?
+        elsif site.file == file && site.item.expansion.nil?
           r = old_to_new_item[site.item.object_id]?.try(&.range) || site.item.range
           parse_node_from_text(new_text, new_line_index, r)
         else
@@ -3211,7 +3209,6 @@ module Opal::Semantics
       if exp_ref = site.item.expansion
         return def_map.expansions.node_at(exp_ref[0], exp_ref[1])
       end
-      return nil if site.item.origin.compiler?
       # Range-only parses drop preceding annotations. Load from the full file
       # tree when the item carries annotations so `Def#annotation` sees them.
       if (site.item.kind.def? || site.item.kind.macro?) && !site.item.annotations.empty?
@@ -3849,14 +3846,11 @@ module Opal::Semantics
       removed_defs : Array({TypeId, Items::Item}),
     ) : Bool
       affected_ns = Set(TypeId).new
-      changed_names = Set(String).new
       class_def_names = Set(String).new
       removed_class_def_names = Set(String).new
 
       removed_defs.each do |(ns, old_d)|
-        return reject_false(EarlyCutoffReject::AttachedFact) if def_map.attached_facts.has_key?(old_d.object_id)
         affected_ns << ns
-        changed_names << old_d.name
         if old_d.signature.try(&.receiver) == "self"
           class_def_names << old_d.name
           removed_class_def_names << old_d.name
@@ -3865,7 +3859,6 @@ module Opal::Semantics
 
       added_defs.each do |(ns, new_d)|
         affected_ns << ns
-        changed_names << new_d.name
         class_def_names << new_d.name if new_d.signature.try(&.receiver) == "self"
       end
 
@@ -3908,18 +3901,6 @@ module Opal::Semantics
         unless removed_class_def_names.empty?
           if removed_class_def_names.any? { |name| BUILTIN_NAMES.includes?(name) || def_map.types.any? { |t| t.members[name]?.try(&.any?(&.item.kind.macro?)) || false } }
             return reject_false(EarlyCutoffReject::ClassDefMacroCollision)
-          end
-        end
-      end
-
-      # Guard 5: compiler facts for the same owner/name in this file.
-      affected_ns.each do |ns|
-        info = def_map[ns]
-        changed_names.each do |name|
-          {"", "self."}.each do |prefix|
-            if sites = info.members["#{prefix}#{name}"]?
-              return reject_false(EarlyCutoffReject::CompilerFacts) if sites.any? { |s| s.file == file && s.item.origin.compiler? }
-            end
           end
         end
       end

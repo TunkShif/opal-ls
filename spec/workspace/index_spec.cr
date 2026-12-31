@@ -501,36 +501,6 @@ describe "DefIds and the word index" do
     end
   end
 
-  it "invokes on_facts_delta with classified CompilerFacts delta counts when enabled" do
-    with_project({
-      "shard.yml"  => "name: delta_demo\nversion: 0.1.0\ntargets:\n  delta_demo:\n    main: src/app.cr\n",
-      "src/app.cr" => "class Demo\n  custom_dsl :x\nend\n",
-    }) do |root|
-      vfs = VFS.new
-      idx = Index.new(project(root), vfs)
-      idx.load(workers: 1)
-
-      app_path = File.join(root, "src/app.cr")
-      idx.facts = CompilerFacts.new(
-        [
-          Compiler::Exporter::MethodFact.new("Ghost", false, "public", app_path, 1, 1, "g()"),
-          Compiler::Exporter::MethodFact.new("Demo", false, "public", app_path, 2, 3, "gen_x()"),
-        ],
-        [] of Compiler::Exporter::IvarFact,
-      )
-
-      seen = [] of FactsDelta
-      idx.on_facts_delta = ->(d : FactsDelta) { seen << d }
-      idx.def_map
-
-      seen.size.should eq 1
-      seen.first.missing_owner_count.should eq 1
-      seen.first.missing_member_count.should eq 1
-      seen.first.missing_member_macro_count.should eq 1
-      seen.first.entries.should be_empty
-    end
-  end
-
   it "classifies edit and invalidation reasons with early-cutoff rejection details" do
     # Regression coverage for #95 (observability for #94).
     app_src = <<-CR
@@ -716,40 +686,6 @@ describe "DefIds and the word index" do
         idx.def_map
       end
       idx.recent_invalidations.size.should eq Index::MAX_INVALIDATION_EVENTS
-    end
-  end
-
-  it "invokes registered on_def_map_built hooks with finalized visible files" do
-    with_project({
-      "shard.yml"  => "name: hook_demo\ntargets:\n  hook_demo:\n    main: src/app.cr\n",
-      "src/app.cr" => "class App; end\n",
-    }) do |root|
-      vfs = VFS.new
-      idx = Index.new(project(root), vfs).tap(&.load(workers: 1))
-      app_id = vfs.id_for(VFS.uri_for(File.join(root, "src/app.cr")))
-
-      order = [] of Symbol
-      idx.on_def_map_built do |map, visible|
-        order << :first
-        visible.should contain(app_id)
-        owner = map.lookup_path("App").not_nil!
-        r = TextRange.empty(0_u32)
-        item = Items::Item.new(Items::ItemKind::Def, "injected", r, r, origin: Items::Origin::Macro)
-        map.add_synthetic(owner, app_id, item)
-      end
-      idx.on_def_map_built do |_map, _visible|
-        order << :second
-      end
-
-      map = idx.def_map
-      order.should eq [:first, :second]
-      app = map.lookup_path("App").not_nil!
-      map.lookup_member(app, "injected").size.should eq 1
-
-      # Explicit invalidate_maps forces a rebuild that re-runs hooks.
-      idx.invalidate_maps
-      idx.def_map.should_not be map
-      order.should eq [:first, :second, :first, :second]
     end
   end
 

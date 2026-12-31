@@ -73,12 +73,11 @@ module Opal::Types
     # `self` for calls without a receiver), if any.
     record Summary, returns : TyId, yields : Array(TyId), with_self : TyId? = nil
 
-    # (file, item object id, def fingerprint, fact key, self type, argument
+    # (file, item object id, def fingerprint, expansion key, self type, argument
     # types). Keying by `Item#object_id` keeps shifted defs cached across
-    # edits when `Item#move_to` updates their ranges in place. The fact key
+    # edits when `Item#move_to` updates their ranges in place. The expansion key
     # tells apart items that share a location: the members one `{% for %}`
-    # generates, and the two overloads of one `delegate`. Other items
-    # (source, macro) all use 0; facts use their index + 1 (`Item#fact_key`).
+    # generates, and the two overloads of one `delegate`. Other items use 0.
     #
     # The fingerprint is the def's own text (`#def_hash`), not the file
     # revision: a body edit elsewhere in the file keeps this summary.
@@ -96,7 +95,7 @@ module Opal::Types
     # (`@x = expr`, untyped accessor/record defaults, `Origin::Assigned`).
     # Keyed separately from defs so generated accessors, multi-target
     # assignments, and macro-expanded sites sharing `range.start` do not collide.
-    private record InitKey, file : Int32, start : UInt32, name_start : UInt32, fact_key : UInt32, rev : UInt64, self_t : Int32, body : Bool
+    private record InitKey, file : Int32, start : UInt32, name_start : UInt32, expansion_key : UInt32, rev : UInt64, self_t : Int32, body : Bool
 
     alias AnyKey = Key | EKey | InitKey
     alias ShapeKey = { {Int32, UInt64, UInt32}, Int32 }
@@ -246,7 +245,7 @@ module Opal::Types
     @stack = [] of AnyKey
     @index_of = {} of AnyKey => Int32
     @lowlink = [] of Int32
-    # Distinct live call shapes per (file, item object_id, fact_key, self_t).
+    # Distinct live call shapes per (file, item object_id, expansion_key, self_t).
     # Maintained as a Set of live Keys and cleaned in `#drop_key` so repeated
     # edits never leak toward `MAX_SHAPES`.
     @shapes = {} of ShapeKey => Set(Key)
@@ -299,8 +298,7 @@ module Opal::Types
     property revision_of : RevisionOf? = nil
 
     # Text fingerprint of *range* in *file* at *rev*: what a def's summary
-    # is keyed on. Nil when the range is not plain text of the file (a
-    # compiler fact's range is not), so the revision is used instead.
+    # is keyed on. Nil when the range is not plain text of the file, so the revision is used instead.
     alias FingerprintOf = Proc(FileId, UInt64, TextRange, UInt64?)
     property fingerprint_of : FingerprintOf? = nil
 
@@ -321,7 +319,7 @@ module Opal::Types
 
     def yield_info(site : Semantics::Site, & : -> YieldInfo) : YieldInfo
       fid = site.file.value.to_i32
-      k = {site.item.object_id, site.item.fact_key, def_hash(site)}
+      k = {site.item.object_id, site.item.expansion_key, def_hash(site)}
       if cached = @yield_info_cache[fid]?.try(&.[k]?)
         return cached
       end
@@ -348,7 +346,7 @@ module Opal::Types
       has_block_slot : Bool = false,
       &block : (Array(TyId), Array(Int32)?) -> Summary?
     ) : Summary
-      def_key = {site.file.value.to_i32, site.item.object_id, def_hash(site), site.item.fact_key}
+      def_key = {site.file.value.to_i32, site.item.object_id, def_hash(site), site.item.expansion_key}
       omitted = nil if omitted.try(&.empty?)
       args = [] of TyId if !has_block_slot && !omitted && args.all? { |a| @table.unknown?(a) }
       shape_key = { {def_key[0], def_key[1], def_key[3]}, self_t.value }
@@ -394,7 +392,7 @@ module Opal::Types
     end
 
     # Fingerprint of the def at *site*: its own text, or the file revision
-    # when the range is not text of the file (compiler facts, synthesized
+    # when the range is not text of the file (synthesized
     # defs).
     private def def_hash(site : Semantics::Site) : UInt64
       rev = @revision_of.try(&.call(site.file)) || 0_u64
@@ -417,7 +415,7 @@ module Opal::Types
     # via the same Tarjan SCC engine.
     def ivar_init(site : Semantics::Site, self_t : TyId, *, body = false, &block : -> Summary?) : Summary
       rev = @revision_of.try(&.call(site.file)) || 0_u64
-      compute(InitKey.new(site.file.value.to_i32, site.item.range.start, site.item.name_range.start, site.item.fact_key, rev, self_t.value, body)) { block.call }
+      compute(InitKey.new(site.file.value.to_i32, site.item.range.start, site.item.name_range.start, site.item.expansion_key, rev, self_t.value, body)) { block.call }
     end
 
     # Drops the summaries of the defs of *file* whose text changed (or whose

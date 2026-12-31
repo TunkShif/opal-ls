@@ -517,8 +517,7 @@ module Opal::Items
               locals[lhs.text] = nil unless locals.has_key?(lhs.text)
             end
           when .out?
-            # `LibX.f(out @x)` (rule 7): assigned, but typed by compiler facts
-            # only; recorded with an untypeable value.
+            # `LibX.f(out @x)` (rule 7): record the write with an unknown value.
             if (iv = n.named_child(0)) && (iv.kind.instance_var? || iv.kind.class_var?)
               k = iv.kind.instance_var? ? ItemKind::InstanceVar : ItemKind::ClassVar
               found << Item.new(k, iv.text, n.range, iv.range, origin: Origin::Assigned, doc: def_name,

@@ -163,11 +163,8 @@ module Opal::Types
     getter crystal_version : String?
 
     # Optional audit hooks (zero allocations when nil):
-    # - `on_fact_body_used`: called when `def_node` returns a `:synthetic_body`
-    #   (`Origin::Compiler`) or `:attached_body` (`DefMap#attached_facts`) node.
     # - `on_def_body_expansion`: called with the full `Macros::Result` whenever
     #   `expand_def_body` runs an uncached expansion.
-    property on_fact_body_used : Proc(Semantics::Site, Symbol, Nil)? = nil
     property on_def_body_expansion : Proc(Semantics::Site, Macros::Result, Nil)? = nil
 
     def initialize(
@@ -572,14 +569,10 @@ module Opal::Types
     # A def inside a declaration-level macro block has no node in an open
     # file's tree (the block is `macro_content`): its range is parsed from
     # the buffer's text like a closed file's.
-    # The macro that generated a def: the accessor or `record` call
-    # around a macro-origin item (`property`). A compiler fact points at
-    # the code that expanded it: a macro call (`make_greet`), or `include
-    # Hook` / `extend Hook` for the module's hook (`Hook.included`). Nil
-    # when there is none (`{% for %}` in a class).
+    # The macro that generated a def: the enclosing macro call, if available.
     def generator(site : Semantics::Site) : String?
       item = site.item
-      return nil unless item.origin.macro? || item.origin.compiler?
+      return nil unless item.origin.macro?
       if item.origin.macro?
         # User-written declarations inside `{{ yield }}` belong to source,
         # not to the enclosing macro call.
@@ -617,30 +610,13 @@ module Opal::Types
 
     def def_node(site : Semantics::Site) : Syntax::Node?
       item = site.item
-      # A compiler fact's range is the code that generated the def, not a
-      # def; its body comes from the facts.
-      if item.origin.compiler?
-        if node = fact_node(item, item.fact_body, item.fact_header)
-          @on_fact_body_used.try(&.call(site, :synthetic_body))
-          return node
-        end
-        return nil
-      end
       # Synthesized declaration-macro items have their CST in the DefMap's
       # ExpansionStore; exact-source (`{{ yield }}`) items use the real file.
-      node = if item.origin.macro? && !item.exact_source? && (exp = item.expansion)
-               @def_map.expansions.node_at(exp[0], exp[1])
-             else
-               source_def_node(site)
-             end
-      # Either kind of macro def can still contain a def-body macro.
-      if (fact = @def_map.attached_facts[item.object_id]?) && (node.nil? || unexpanded_macro_body?(node))
-        if materialised = fact_node(item, fact[0], fact[1])
-          @on_fact_body_used.try(&.call(site, :attached_body))
-          return materialised
-        end
+      if item.origin.macro? && !item.exact_source? && (exp = item.expansion)
+        @def_map.expansions.node_at(exp[0], exp[1])
+      else
+        source_def_node(site)
       end
-      node
     end
 
     private def source_def_node(site : Semantics::Site) : Syntax::Node?
@@ -659,46 +635,6 @@ module Opal::Types
       end
     end
 
-    # Synthetic def of a compiler fact, by item: `def <header>` followed by
-    # the body the compiler materialised. Positions in it belong to this
-    # text, never to the client's file, so nothing here can be published.
-    @fact_nodes = {} of Items::Item => Syntax::Node?
-
-    private def fact_node(item : Items::Item, body : String?, header : String?) : Syntax::Node?
-      return unless body
-      @fact_nodes.fetch(item) do
-        @fact_nodes.shift if @fact_nodes.size >= MAX_TREES
-        @fact_nodes[item] = parse_fact_node(item, body, header)
-      end
-    end
-
-    # True when *node* is not a def with a Crystal body, or that body still
-    # contains macro syntax (`{%` / `{{`).
-    private def unexpanded_macro_body?(node : Syntax::Node) : Bool
-      return true unless node.kind.method_def? || node.kind.abstract_method_def?
-      body = node.field(Syntax::Field::Body)
-      text = body.try(&.text) || ""
-      return true if text.strip.empty?
-      text.includes?("{%") || text.includes?("{{")
-    end
-
-    # Nil when the fact has no usable body or the body does not parse as
-    # code; the annotation (or unknown) then types the call, as before.
-    private def parse_fact_node(item : Items::Item, body : String, header : String?) : Syntax::Node?
-      sig = item.signature || return nil
-      src = String.build do |io|
-        # The exporter's own header text when there is one: it parsed once
-        # already, so it cannot differ from what `signature.to_s` rebuilds.
-        head = header || (item.name + sig.to_s)
-        io << "def " << (sig.receiver ? "self." : "") << head << '\n'
-        io << body << "\nend\n"
-      end
-      tree = @sources.parse(src)
-      return nil if tree.has_error?
-      tree.root.named_children.first?
-    end
-
-    # The def, constant, or ivar declaration node spanning exactly *r* in *tree*.
     private def node_at(tree : Syntax::Tree, r : TextRange, kind : Items::ItemKind) : Syntax::Node?
       node = tree.node_at(r.start, r.end)
       while n = node
@@ -804,7 +740,6 @@ module Opal::Types
         call_facts_files:      @call_facts.size,
         call_facts_bodies:     call_facts_bodies,
         call_facts_calls:      call_facts_calls,
-        fact_nodes:            @fact_nodes.size,
         expansions:            @expansions.size,
         summaries_cached:      @summaries.size,
         summaries_computed:    @summaries.computed,
@@ -821,8 +756,7 @@ module Opal::Types
     end
 
     # Fingerprint of the text at *r* in *file*: what a def summary is keyed
-    # on. Nil when *r* is not plain text of the file (a compiler fact's
-    # range, a synthesized def), so `Summaries` falls back to the revision.
+    # on. Nil when *r* is not plain text of the file (a synthesized def), so `Summaries` falls back to the revision.
     # Memoized per revision: every summary lookup asks for the def's text.
     def range_fingerprint(file : FileId, rev : UInt64, r : TextRange) : UInt64?
       memo = @fingerprints[file]?

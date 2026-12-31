@@ -200,7 +200,7 @@ describe Cache do
     linux_new.conditions[0].has_unknown?.should be_true
     box.inline_macros[1].order.should be < linux_new.order
 
-    Cache::SCHEMA.should eq 9_u32
+    Cache::SCHEMA.should eq 10_u32
     pack = round_trip({"/x/inline.cr" => tree})
     back = pack.payload("/x/inline.cr").not_nil!.tree
     same!(tree, back)
@@ -406,9 +406,14 @@ describe Cache do
     end.to_slice
     expect_raises(Cache::FormatError) { Cache::Pack.read_expansions_bytes(wrong_kind, expected_key: "pack-k") }
 
+    # A valid checksum must not let a retired kind alias expansions.
+    Cache::PackKind::Expansions.value.should eq 4
+    retired = Cache::Writer.new(Cache::PackKind.new(3_u8), "pack-k").to_slice
+    expect_raises(Cache::FormatError, "unknown pack kind") { Cache::Pack.new(retired) }
+
     # Wrong schema with valid checksum
     old_schema_body = bytes[0, bytes.size - 8].dup
-    IO::ByteFormat::LittleEndian.encode(7_u32, old_schema_body[4, 4])
+    IO::ByteFormat::LittleEndian.encode(9_u32, old_schema_body[4, 4])
     old_schema_io = IO::Memory.new
     old_schema_io.write(old_schema_body)
     old_schema_io.write_bytes(StableHash.hash(old_schema_body), IO::ByteFormat::LittleEndian)

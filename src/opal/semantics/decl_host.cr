@@ -686,7 +686,7 @@ module Opal::Semantics
           end
         end
       end
-      sites.uniq { |s| {s.file.value, s.item.range.start, s.item.name, s.item.expansion, s.item.fact_key} }
+      sites.uniq { |s| {s.file.value, s.item.range.start, s.item.name, s.item.expansion, s.item.expansion_key} }
     end
 
     def self.method_entries(

@@ -490,9 +490,7 @@ module Opal::IDE
       sites = map[owner].members[target.name]? || return nil
       if sites.any? { |s| accessor_macro_item?(map, s.item) }
         "`#{target.name}` comes from an accessor macro; rename the accessor instead"
-      elsif sites.any? { |s| s.item.origin.macro? && !s.item.exact_source? } || sites.all?(&.item.origin.compiler?)
-        # Compiler facts also type ivars written in source; only an ivar
-        # known from them alone was made by a macro.
+      elsif sites.any? { |s| s.item.origin.macro? && !s.item.exact_source? }
         "`#{target.name}` is defined by a macro"
       end
     end

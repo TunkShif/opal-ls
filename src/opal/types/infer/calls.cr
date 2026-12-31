@@ -10,7 +10,7 @@ module Opal::Types
       if cache = @summaries
         return cache.yield_info(site) { compute_yield_info(site) }
       end
-      @yields_cache[{site.file.value.to_i32, site.item.range, site.item.fact_key}] ||= compute_yield_info(site)
+      @yields_cache[{site.file.value.to_i32, site.item.range, site.item.expansion_key}] ||= compute_yield_info(site)
     end
 
     private def compute_yield_info(site : Semantics::Site) : Summaries::YieldInfo
@@ -1525,9 +1525,7 @@ module Opal::Types
       end
       # The annotation is a restriction: the compiler gives the call the
       # body's type when that one is narrower (`def f : Number; 1; end`
-      # is Int32 at the call). A compiler fact has the body the compiler
-      # typed, when it could be exported; expanded macro defs carry bodies
-      # via exact source, `ExpansionStore`, or an attached compiler fact.
+      # is Int32 at the call). Macro defs carry bodies via exact source or ExpansionStore.
       # Summarising every annotated def would blow the summary budget, so
       # only when the annotation can be narrowed: a named type with subtypes,
       # or a union with 2+ non-nil members or a `T?` whose T has subtypes
@@ -1543,12 +1541,10 @@ module Opal::Types
     end
 
     # A def whose body a summary can read: written in a file, expanded by the
-    # declaration macro evaluator (exact source, expansion text, or attached
-    # compiler fact), or a compiler fact that carries the materialised body.
+    # declaration macro evaluator (exact source or expansion text).
     private def body_source?(item : Items::Item) : Bool
       return true if item.origin.source?
-      return !item.fact_body.nil? if item.origin.compiler?
-      return true if item.origin.macro? && !item.builtin_macro_item? && (item.exact_source? || !item.expansion.nil? || map.attached_facts.has_key?(item.object_id))
+      return true if item.origin.macro? && !item.builtin_macro_item? && (item.exact_source? || !item.expansion.nil?)
       false
     end
 

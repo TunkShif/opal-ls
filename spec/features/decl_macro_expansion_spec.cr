@@ -357,8 +357,8 @@ describe "declaration macro expansion end-to-end" do
     end
   end
 
-  describe "fail-closed behavior and CompilerFacts fallback & dedup" do
-    it "survives broken macros and merges CompilerFacts without duplicating expanded methods" do
+  describe "failed declaration expansion" do
+    it "preserves surrounding declarations and only emits successful expansions" do
       src = <<-CR
         macro boom_macro
           {% raise "boom" %}
@@ -416,61 +416,11 @@ describe "declaration macro expansion end-to-end" do
         c.hover!("src/app.cr", "y = After.new.still_works").should contain("y : String")
         c.hover!("src/app.cr", "e = b.expanded_fn").should contain("e : Int32")
 
-        # Inject CompilerFacts at `partial_gen` for BOTH the already-expanded `expanded_fn`
-        # and an unexpanded `fallback_fn`, plus a fallback method at `boom_macro` inside `Box`.
-        app_path = File.join(c.root, "src/app.cr")
-        partial_pos = c.pos("src/app.cr", "  partial_gen", 2)
-        boom_pos = c.pos("src/app.cr", "  boom_macro", 2)
-
-        facts = Workspace::CompilerFacts.snapshot(
-          [
-            Compiler::Exporter::MethodFact.new(
-              owner: "Box",
-              class_level: false,
-              visibility: "public",
-              file: app_path,
-              line: partial_pos[:line] + 1,
-              column: partial_pos[:character] + 1,
-              header: "expanded_fn() : Int32",
-            ),
-            Compiler::Exporter::MethodFact.new(
-              owner: "Box",
-              class_level: false,
-              visibility: "public",
-              file: app_path,
-              line: partial_pos[:line] + 1,
-              column: partial_pos[:character] + 1,
-              header: "fallback_fn() : String",
-            ),
-            Compiler::Exporter::MethodFact.new(
-              owner: "Box",
-              class_level: false,
-              visibility: "public",
-              file: app_path,
-              line: boom_pos[:line] + 1,
-              column: boom_pos[:character] + 1,
-              header: "from_broken() : Bool",
-            ),
-          ],
-          [] of Compiler::Exporter::IvarFact,
-        )
-        c.server.index.facts = facts
-
         map = c.server.index.def_map
         box = map.lookup_path("Box").not_nil!
 
-        # Already-expanded method is NOT duplicated; unexpanded fallbacks ARE added.
         map[box].members["expanded_fn"].size.should eq 1
         map[box].members["expanded_fn"].first.item.origin.macro?.should be_true
-        map[box].members["fallback_fn"].size.should eq 1
-        map[box].members["fallback_fn"].first.item.origin.compiler?.should be_true
-        map[box].members["from_broken"].size.should eq 1
-        map[box].members["from_broken"].first.item.origin.compiler?.should be_true
-
-        # End-to-end LSP hovers resolve both expanded and compiler-fact fallback methods.
-        c.hover!("src/app.cr", "e = b.expanded_fn").should contain("e : Int32")
-        c.hover!("src/app.cr", "f = b.fallback_fn").should contain("f : String")
-        c.hover!("src/app.cr", "g = b.from_broken").should contain("g : Bool")
       end
     end
   end

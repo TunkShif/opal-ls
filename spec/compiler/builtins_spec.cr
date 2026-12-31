@@ -3,7 +3,7 @@ require "../support/feature_client"
 require "file_utils"
 
 # Methods the compiler defines with no location: they are in neither
-# source nor facts, so each one must resolve through a opal rule or be
+# source nor expansion output, so each one must resolve through an Opal rule or be
 # a listed gap. A builtin added by a later Crystal fails the first check.
 private PROGRAM = <<-CR
   enum Color : UInt8
@@ -43,15 +43,43 @@ private KNOWN = {
 private def fileless_shapes : Set(String)
   dir = File.tempname("opal-builtins")
   Dir.mkdir_p(dir)
-  File.write(File.join(dir, "program.cr"), PROGRAM + "\n" + Opal::Compiler::Exporter.source(nil, fileless: true))
+  probe = <<-'CR'
+      macro finished
+        {%
+          types = [@top_level] of TypeNode
+          queue = @top_level.constants.map { |c| @top_level.constant(c) }.select(&.is_a?(TypeNode))
+          queue.each do |t|
+            unless types.includes?(t)
+              types << t
+              t.constants.each { |c| x = t.constant(c); queue << x if x.is_a?(TypeNode) }
+            end
+          end
+          types.each do |t|
+            [{t.methods, false}, {t == @top_level ? [] of Def : t.class.methods, true}].each do |(defs, cls)|
+              defs.each do |m|
+                if m.filename.nil?
+                  args = m.args.map_with_index { |a, i| (i == m.splat_index ? "*" : "") + a.stringify }
+                  args << "**#{m.double_splat}" if m.double_splat
+                  args << "&#{m.block_arg}" if m.block_arg
+                  header = "#{m.name}(#{args.join(", ").id})"
+                  header += " : #{m.return_type}" if m.return_type
+                  header += " forall #{m.free_vars.join(", ").id}" unless m.free_vars.empty?
+                  puts "shape:#{(cls ? "self." : "").id}#{header.id}"
+                end
+              end
+            end
+          end
+        %}
+      end
+    CR
+  File.write(File.join(dir, "program.cr"), PROGRAM + "\n" + probe)
   stdout = IO::Memory.new
   status = Process.run(ENV["CRYSTAL"]? || "crystal", ["build", "--no-codegen", "--no-color", "program.cr"], chdir: dir, output: stdout, error: Process::Redirect::Inherit)
   status.success?.should be_true
   shapes = Set(String).new
   stdout.to_s.each_line do |line|
-    f = line.split('\t')
-    next unless f[0] == "opal:M" && f.size >= 8
-    shapes << (f[2] == "true" ? "self." : "") + f[7..].join('\t').sub(/value : ::\w+/, "value : <base>")
+    next unless line.starts_with?("shape:")
+    shapes << line.lchop("shape:").sub(/value : ::\w+/, "value : <base>")
   end
   shapes
 ensure

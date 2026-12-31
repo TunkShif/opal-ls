@@ -52,8 +52,6 @@ module Opal::Workspace
       InvalidateInitialLoad
       InvalidateFileRemoved
       InvalidateExpansionBudgets
-      InvalidateCompilerFacts
-      InvalidateStdlibFacts
       InvalidateUnsavedRequires
 
       def rebuild? : Bool
@@ -143,9 +141,6 @@ module Opal::Workspace
     property on_expansion_failure : Proc(Semantics::ExpansionFailure, Nil)? = nil
     property macro_stdout_io : IO? = nil
     property on_def_map_capped : Proc(Semantics::BuildStats, Nil)? = nil
-    # Optional post-build hooks invoked after a view's `DefMap` is built and
-    # its visible file closure is finalized, before publishing `view.def_map`.
-    @post_build_hooks = [] of Proc(Semantics::DefMap, Set(FileId), Nil)
     # Optional cooperative yield hook invoked periodically during `DefMap`
     # builds (e.g. `LSP::Job.checkpoint` / `Cooperative.checkpoint_now`).
     property on_build_yield : Proc(Nil)? = nil
@@ -163,12 +158,6 @@ module Opal::Workspace
       @max_finished_hooks = finished_hooks
       @max_expansion_time = max_expansion_time
       invalidate_maps(UpdateReason::InvalidateExpansionBudgets)
-    end
-
-    # Registers a post-build hook invoked after each view's `DefMap` is built
-    # and its visible file closure is finalized, before publishing `view.def_map`.
-    def on_def_map_built(&hook : Semantics::DefMap, Set(FileId) -> Nil) : Nil
-      @post_build_hooks << hook
     end
 
     def initialize(@project : Project, @vfs : VFS)
@@ -513,7 +502,6 @@ module Opal::Workspace
               updated = visible.dup
               builder.visited.each { |id| updated << id }
               set_view_files(view, updated)
-              visible = updated
             end
           elsif builder.visited != visible
             # `visited` is the files the walk actually reached. A require that
@@ -522,9 +510,7 @@ module Opal::Workspace
             # `visited` and was missing from that closure. Roots are visited.
             updated = builder.visited.dup
             set_view_files(view, updated)
-            visible = updated
           end
-          @post_build_hooks.each &.call(candidate, visible)
           raise StaleBuild.new if @tree_generation != build_gen
           view.def_map = candidate
           built = candidate
@@ -878,8 +864,8 @@ module Opal::Workspace
         {UpdateReason::RebuildReflectedBody, reject.snake_name}
       in .decl_changed?, .mixins_changed?, .def_reordered?, .structure_mismatch?
         {UpdateReason::RebuildDeclChanged, reject.snake_name}
-      in .attached_fact?, .method_added_hook?, .suppressed_or_shadowed_range?,
-         .method_reflection_read?, .class_def_macro_collision?, .compiler_facts?
+      in .method_added_hook?, .suppressed_or_shadowed_range?,
+         .method_reflection_read?, .class_def_macro_collision?
         {UpdateReason::RebuildDefGuard, reject.snake_name}
       in .fingerprint_unchanged?
         {UpdateReason::RebuildEarlyCutoffRejected, reject.snake_name}
@@ -1475,7 +1461,6 @@ module Opal::Workspace
         files: Int32,
         types: Int32,
         member_sites: Int32,
-        attached_facts: Int32,
         reflected_def_bodies: Int32,
         constant_values: Int32,
         ancestors_cache: Int32,
@@ -1491,7 +1476,6 @@ module Opal::Workspace
             files:                  v.files.try(&.size) || 0,
             types:                  ms[:types],
             member_sites:           ms[:member_sites],
-            attached_facts:         ms[:attached_facts],
             reflected_def_bodies:   ms[:reflected_def_bodies],
             constant_values:        ms[:constant_values],
             ancestors_cache:        ms[:ancestors_cache],
@@ -1643,17 +1627,6 @@ module Opal::Workspace
       found = false
       each_map { |m| found = true if m.macro_diagnostics.has_key?(file) }
       found
-    end
-
-    # Text of a file as the compiler saw it, unless an open buffer differs
-    # (then compiler locations may not match the indexed declarations).
-    private def saved_text(path : String) : String?
-      return nil unless File.file?(path)
-      text = File.read(path)
-      if (state = @vfs.file?(VFS.uri_for(path))) && state.overlay? && state.text != text
-        return nil
-      end
-      text
     end
 
     # Indexes *paths* and, transitively, what they require.

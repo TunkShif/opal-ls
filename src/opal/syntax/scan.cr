@@ -1,7 +1,7 @@
 module Opal::Syntax
   # Zero-allocation byte-level Crystal lexical scanner for contexts where a
   # full Tree-sitter CST is unavailable, incomplete (cursor lookahead),
-  # opaque (`macro_content`, compiler fact bodies), or intentionally bounded
+  # opaque (`macro_content`), or intentionally bounded
   # (truncated multi-kilobyte constant literals).
   module Scan
     # Skips a double-quoted string (or command `` `...` ``) starting at
