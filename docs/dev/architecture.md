@@ -271,7 +271,10 @@ big tables via `truncated_value`.
   to a public top-level overload after an instance or file-private mismatch.
   Independent return and local restrictions remain checkable.
 - `lsp/diagnostics.cr` checks the document revision and program generation
-  before publishing diagnostics under the client URI. On slice exhaustion,
+  before publishing diagnostics under the client URI. Once an overlay with
+  published syntax errors parses cleanly, the server runs a bounded syntax
+  and require scan before returning from the edit. It reuses that result
+  when semantic checks resume after debounce. On slice exhaustion,
   the worker publishes current syntax and require findings, including a
   clear for obsolete errors. It rotates the document behind other ready
   overlays and resumes after the last completed rule or method. Solver

@@ -437,3 +437,44 @@ describe "interrupted diagnostic publication" do
     end
   end
 end
+
+describe "syntax recovery during typing" do
+  it "clears a repaired macro call before debounce and publishes only the latest semantic result" do
+    path = "src/app.cr"
+    prefix = <<-CR
+      module Env
+        macro add_env(name)
+          def self.{{ name.id }}?
+            true
+          end
+        end
+      end
+      Env.add_env :
+      CR
+    with_client({path => prefix}, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 80}) do |c|
+      uri = c.open(path)
+      c.wait_diagnostics
+      c.diagnostics(path).not_nil!.map(&.["code"].as_s).should eq ["syntax.error"]
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 2}, contentChanges: [{text: prefix + "a\n1.obsolete\n"}]})
+      # No wait or intervening request. The local clear comes from didChange.
+      c.diagnostics(path).should eq [] of JSON::Any
+      c.notifications("textDocument/publishDiagnostics").last["version"].as_i.should eq 2
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 3}, contentChanges: [{text: prefix + "anewcustom\n1.current_wrong\n"}]})
+      c.wait_diagnostics
+      c.notifications("textDocument/publishDiagnostics").map(&.["version"].as_i).should eq [1, 2, 3]
+      c.diagnostics(path).not_nil!.first["message"].as_s.should contain("current_wrong")
+    end
+  end
+
+  it "keeps current unresolved requires through recovery without duplicate publication" do
+    path = "src/app.cr"
+    with_client({path => "def broken(\n"}, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 60}) do |c|
+      uri = c.open(path)
+      c.wait_diagnostics
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 2}, contentChanges: [{text: "require \"./missing\"\n"}]})
+      c.diagnostics(path).not_nil!.map(&.["code"].as_s).should eq ["workspace.unresolved_require"]
+      c.wait_diagnostics
+      c.notifications("textDocument/publishDiagnostics").map(&.["version"].as_i).should eq [1, 2]
+    end
+  end
+end

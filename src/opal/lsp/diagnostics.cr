@@ -34,6 +34,7 @@ module Opal::LSP
 
     # Retain only the last published URI so aliases and closed files clear.
     @published_uris = {} of String => String
+    @published_syntax = Set(String).new
     # Staleness guards for debounced/cooperative native diagnostic runs.
     @native_diag_gen = Hash(FileId, UInt64).new(0_u64)
     @program_diag_gen = 0_u64
@@ -87,6 +88,11 @@ module Opal::LSP
       debounce = @settings.int("diagnostics.debounceMs").milliseconds
       work = DiagnosticWork.new(Time.instant + debounce, state, @native_diag_gen[file_id], @program_diag_gen)
       @pending_diagnostics.delete(file_id)
+      # Replace a published syntax error before another foreground request
+      # can force a cold map. Reuse the bounded local scan after debounce.
+      if !@published_syntax.empty? && !state.tree.has_error? && @published_syntax.includes?(diag_file_key(state.uri))
+        return if run_native_diagnostics_for(work, local_only: true)
+      end
       if debounce <= Time::Span::ZERO
         return if run_native_diagnostics_for(work)
       end
@@ -141,7 +147,7 @@ module Opal::LSP
     end
 
     # True when complete or superseded. Never yield while a solver is active.
-    private def run_native_diagnostics_for(work : DiagnosticWork) : Bool
+    private def run_native_diagnostics_for(work : DiagnosticWork, *, local_only : Bool = false) : Bool
       state = work.state
       stale = -> { native_diag_stale?(work) }
       return true if stale.call
@@ -155,10 +161,12 @@ module Opal::LSP
           work.local = local_scan.run
           work.stalls = 0
         end
-        Cooperative.arm(@diagnostic_slice * (1 << work.stalls), interval: @diagnostic_interval, &stale)
-        Cooperative.checkpoint
-        scan = work.scan ||= @session.diagnostic_scan(state, options: options, semantic_only: true)
-        result = scan.run
+        unless local_only
+          Cooperative.arm(@diagnostic_slice * (1 << work.stalls), interval: @diagnostic_interval, &stale)
+          Cooperative.checkpoint
+          scan = work.scan ||= @session.diagnostic_scan(state, options: options, semantic_only: true)
+          result = scan.run
+        end
       rescue Cooperative::Abort
         @diagnostic_aborts += 1
         if work.progress == before
@@ -229,6 +237,8 @@ module Opal::LSP
     end
 
     private def publish_native(key : String, uri : String, diagnostics : Array(Diagnostic), version : Int64? = nil) : Nil
+      @published_syntax.delete(key)
+      @published_syntax << key if diagnostics.any? { |d| d.code == IDE::Diagnostics::RULE_SYNTAX_ERROR }
       old = @published_uris.delete(key)
       if old && old != uri
         @transport.write(JsonRpc.notification("textDocument/publishDiagnostics", PublishDiagnosticsParams.new(old, [] of Diagnostic)))
