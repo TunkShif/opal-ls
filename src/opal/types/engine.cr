@@ -154,7 +154,7 @@ module Opal::Types
     MAX_RESULTS = 256
     # In a single-def file without a trailing newline even the complete
     # ranges can coincide. The two HIR arenas have unrelated expression ids.
-    private alias BodyKey = {TextRange, Bool}
+    alias BodyKey = {TextRange, Bool}
     @results = {} of {FileId, UInt64, BodyKey} => Types::InferResult
     @max_results : Int32
 
@@ -226,6 +226,41 @@ module Opal::Types
           cached.calls[n]?.try &.each { |c| yield c }
         end
       end
+      true
+    end
+
+    # A demand search covers only the bodies that can call these names.
+    # Retain their keys, never answers, sites or syntax trees. Lookup must
+    # still find every body in the dependency-invalidated call fact cache.
+    private MAX_CALL_SEARCHES = 2048
+    @call_searches = {} of {FileId, Array(String)} => {UInt64, Array(BodyKey)}
+
+    def remember_call_search(state : FileState, names : Array(String), keys : Array(BodyKey)) : Nil
+      key = {state.id, names}
+      @call_searches.delete(key)
+      @call_searches.shift if @call_searches.size >= MAX_CALL_SEARCHES
+      @call_searches[key] = {state.revision, keys}
+    end
+
+    def each_searched_call_fact(file : FileId, names : Array(String), & : CallFact ->) : Bool
+      key = {file, names}
+      search = @call_searches[key]? || return false
+      revision, bodies = search
+      return false unless @vfs.current_revision_of(file) == revision
+      unless bodies.empty?
+        entry = @call_facts[file]? || return false
+        return false unless entry[0] == revision
+        cached = entry[1]
+        # Check the entire set before emitting anything. A missing body
+        # (including incomplete inference) requires a normal search.
+        return false unless bodies.all? { |body| cached.has_key?(body) }
+        bodies.each do |body|
+          calls = cached[body].calls
+          names.each { |name| calls[name]?.try &.each { |fact| yield fact } }
+        end
+      end
+      @call_searches.delete(key)
+      @call_searches[key] = search
       true
     end
 
@@ -753,6 +788,7 @@ module Opal::Types
         results_total:         @results.size,
         results_stale:         results_stale,
         call_facts_files:      @call_facts.size,
+        call_searches:         @call_searches.size,
         call_facts_bodies:     call_facts_bodies,
         call_facts_calls:      call_facts_calls,
         expansions:            @expansions.size,

@@ -220,9 +220,9 @@ module Opal::IDE
       candidates.each_with_index do |file, i|
         @checkpoint.call("#{i} of #{candidates.size} candidate files searched", file)
         # The file must see the target's declaration (one of them).
-        next unless target.is_a?(IvarTarget) || @index.visible_files(file).any? { |f| target_files.includes?(f) }
+        next unless target.is_a?(IvarTarget) || @index.visible_files(file).intersects?(target_files)
         if target.is_a?(MethodTarget) && (typing = @typing_for.try(&.call(file)))
-          if method_refs_from_complete_facts(file, typing, target, found)
+          if method_refs_from_cache(file, typing, target, found)
             break if found.size >= MAX_RESULTS
             next
           end
@@ -773,10 +773,14 @@ module Opal::IDE
       end
     end
 
-    private def method_refs_from_complete_facts(file : FileId, typing : Typing, target : MethodTarget, found : Array(Reference)) : Bool
+    private def method_refs_from_cache(file : FileId, typing : Typing, target : MethodTarget, found : Array(Reference)) : Bool
       keys = target.sites.map { |s| site_key(s) }.to_set
       names = method_call_names(target)
-      typing.each_complete_call_fact(file, names) do |c|
+      complete = typing.each_complete_call_fact(file, names) do |c|
+        record_method_call_fact(file, keys, c, found)
+      end
+      return true if complete
+      typing.each_searched_call_fact(file, names) do |c|
         record_method_call_fact(file, keys, c, found)
       end
     end
@@ -789,18 +793,26 @@ module Opal::IDE
       spelled = References.setter?(target.name) ? target.name.rchop('=') : target.name
       word = /(?<![\w@$])#{Regex.escape(spelled)}(?![\w?!])/
       # By range: a file body starts where a leading def does.
-      seen_bodies = Set(TextRange).new
+      seen_bodies = Set(Typing::BodyKey).new
+      matched = [] of Typing::BodyKey
       names = method_call_names(target)
       text.scan(word) do |m|
         off = m.byte_begin(0).to_u32
         body = ctx.bodies.at(off) || next
-        next unless seen_bodies.add?(body.range)
+        body_key = {body.range, body.method_body?}
+        next unless seen_bodies.add?(body_key)
         @checkpoint.call("", nil) if seen_bodies.size > 1
-        _, calls = ctx.typing.call_facts(ctx.state, ctx.bodies, off) || next
-        names.flat_map { |n| calls[n]? || [] of Typing::CallFact }.each do |c|
-          record_method_call_fact(ctx.state.id, keys, c, found)
+        # Only these expressions can contribute to Engine#body_call_facts.
+        # Comments, literals, declaration names and locals need no inference.
+        next unless body.exprs.any? { |e| e.kind.call? && names.includes?(e.name) }
+        matched << body_key
+        calls = ctx.typing.body_call_facts(ctx.state, body)
+        names.each do |name|
+          calls[name]?.try &.each { |c| record_method_call_fact(ctx.state.id, keys, c, found) }
         end
       end
+      # Cancellation unwinds before this point, leaving no partial coverage.
+      ctx.typing.remember_call_search(ctx.state, names, matched)
     end
 
     private def site_key(s : Semantics::Site) : {Int32, UInt32}

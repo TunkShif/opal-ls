@@ -422,6 +422,9 @@ describe "CPA inference baseline and solver observability" do
       typing.memory_stats[:call_facts_bodies].should eq 0
       typing.mark_call_facts_complete(state.id, state.revision, expected_bodies: 1)
       typing.each_complete_call_fact(state.id, ["d0"]) { |_| }.should be_false
+      body = bodies.at(off).not_nil!
+      typing.remember_call_search(state, ["d0"], [{body.range, body.method_body?}])
+      typing.each_searched_call_fact(state.id, ["d0"]) { |_| fail "partial body was reused" }.should be_false
     end
 
     it "prunes provably disjoint is_a? branches while keeping downcasts, modules, and reordered NamedTuples" do

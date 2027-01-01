@@ -240,14 +240,14 @@ private def dispatch_snapshot(session : IDE::Session, dep : FileState, app : Fil
     offset = offset_of(dep.text, "identify", nth: i)
     refs = session.references(dep, offset, include_declaration: false)
     edits = session.rename(dep, offset, "renamed").edits.not_nil!
-    {refs.map { |r| {session.vfs.uri(r.file), r.range, r.exact} }, edits.transform_keys { |id| session.vfs.uri(id) }}
+    {refs.map { |r| {session.vfs.uri(r.file), r.range, r.exact} }.sort_by { |uri, range, _| {uri, range.start} }, edits.transform_keys { |id| session.vfs.uri(id) }.transform_values { |list| list.sort_by { |range, _| range.start } }}
   end
   offset = offset_of(app.text, "identify")
   {uses, session.definition(app, offset).map { |l| {session.vfs.uri(l.file), l.range} }, session.hover(app, offset).try(&.markdown)}
 end
 
 describe IDE::Session do
-  it "keeps references and rename aligned with fresh dispatch after body-only dependency edits" do
+  it "keeps references and rename aligned with fresh dispatch after dependency and overload edits" do
     dep = <<-CR
       class A
         def identify; 1; end
@@ -271,7 +271,8 @@ describe IDE::Session do
         session = IDE::Session.new(project)
         owner = session.open(source, dep).state.not_nil!
         state = session.open(caller, app).state.not_nil!
-        [dep, dep.sub("A.new", "B.new"), dep, "\n" + dep, dep].each_with_index do |text, i|
+        overload = dep + "\nclass A; def identify(x : String); x; end; end\n"
+        [dep, dep.sub("A.new", "B.new"), dep, "\n" + dep, dep, overload, dep].each_with_index do |text, i|
           owner = session.change(source, text).state.not_nil! unless i == 0
           if warm
             typing = session.typing(state)
@@ -381,6 +382,41 @@ describe "semantic view eviction" do
       session.diagnostics(state).diagnostics.map(&.code).should eq ["call.undefined_method"]
       session.close(target)
       session.change(source, changed).affected_diagnostics.should be_empty
+    end
+  end
+end
+
+describe "method search coverage" do
+  it "reuses only finished searches and refreshes empty searches after edits" do
+    src = <<-CR
+      class Item
+        def probe; 1; end
+      end
+      def one; Item.new.probe; end
+      def two; Item.new.probe; end
+      def three; "probe"; end
+      CR
+    with_session_project({"src/app.cr" => src}, PRELUDE_FILES) do |root, project|
+      session = IDE::Session.new(project)
+      path = VFS.uri_for(File.join(root, "src/app.cr"))
+      state = session.open(path, src).state.not_nil!
+      engine = session.typing(state)
+      offset = offset_of(src, "probe")
+      stop = ->(_progress : String, file : FileId?) {
+        raise Cooperative::Abort.new if file.nil?
+        nil
+      }
+      expect_raises(Cooperative::Abort) { session.references(state, offset, on_progress: stop) }
+      engine.memory_stats[:call_searches].should eq 0
+      found = session.references(state, offset, include_declaration: false)
+      found.size.should eq 2
+      engine.memory_stats[:call_facts_bodies].should eq 2
+      engine.memory_stats[:call_searches].should eq 1
+      session.references(state, offset, include_declaration: false, on_progress: stop).should eq found
+      empty = session.change(path, src.gsub("Item.new.probe", "1")).state.not_nil!
+      session.references(empty, offset, include_declaration: false).should be_empty
+      restored = session.change(path, src).state.not_nil!
+      session.references(restored, offset, include_declaration: false).should eq found
     end
   end
 end
