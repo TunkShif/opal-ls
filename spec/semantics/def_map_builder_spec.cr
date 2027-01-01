@@ -6526,3 +6526,39 @@ describe "generic module and class type parameters in macro hooks" do
     bad_builder.last_reject.should eq DefMapBuilder::EarlyCutoffReject::NestedMacroCallChanged
   end
 end
+
+describe DefMapBuilder do
+  it "confines unknown static alias choices to verified stdlib namespaces, including cached failures" do
+    entry = "/lib/choice.cr"
+    files = {
+      entry => <<-CR,
+        {% if env("BACKEND") %}
+          require "./first"
+          alias Pattern::Backend = First
+        {% else %}
+          require "./second"
+          alias Pattern::Backend = Second
+        {% end %}
+        CR
+      "/lib/first.cr"  => "module Pattern::First; end",
+      "/lib/second.cr" => "module Pattern::Second; end",
+    }
+    cache = ExpansionCache.new
+    2.times do
+      map, _, _, _ = build_in_memory(files, [entry], cache: cache, stdlib_paths: files.keys.to_set)
+      map.stats.failed.should eq 1
+      map.declarations_incomplete?(DefMap::PROGRAM).should be_false
+      %w(Pattern Pattern::Backend Pattern::First Pattern::Second).each do |name|
+        map.declarations_incomplete?(map.lookup_path_raw(name).not_nil!).should be_true
+      end
+    end
+    map, _, _, _ = build_in_memory(files, [entry], cache: cache)
+    map.declarations_incomplete?(DefMap::PROGRAM).should be_true
+    files["/lib/second.cr"] += "\nrequire \"./extra\""
+    [nil, "def helper(x : String); end", "include Features", "{{ custom }}"].each do |extra|
+      files["/lib/extra.cr"] = extra if extra
+      map, _, _, _ = build_in_memory(files, [entry], cache: cache, stdlib_paths: files.keys.to_set)
+      map.declarations_incomplete?(DefMap::PROGRAM).should be_true
+    end
+  end
+end

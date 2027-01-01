@@ -256,6 +256,7 @@ module Opal::Semantics
     end
 
     getter visited = Set(FileId).new
+    @conditional_alias_files = Set(FileId).new
     getter expansion_count = 0
     # Counters for `#stats`; reset by `#build`.
     @stored_expansions = 0
@@ -486,6 +487,7 @@ module Opal::Semantics
     def build(roots : Array(FileId), extra : Array(FileId) = [] of FileId) : DefMap
       @def_map = DefMap.new(@flags, seed_intrinsics: @seed_intrinsics)
       @visited.clear
+      @conditional_alias_files.clear
       @expansion_count = 0
       @stored_expansions = 0
       @main_expansions = 0
@@ -1244,6 +1246,9 @@ module Opal::Semantics
           raw_ranges: nil,
           item_files: nil,
         )
+        if @conditional_alias_files.delete(file) && !isolate_alias_dependencies(file, tree)
+          @def_map.mark_type_incomplete(DefMap::PROGRAM)
+        end
       ensure
         @skip_current_scope = saved_skip
         @root_nested_expansions = saved_nested
@@ -2704,6 +2709,87 @@ module Opal::Semantics
       node_in_tree(tree, range)
     end
 
+    # Unknown stdlib inputs can select between static backend aliases. The
+    # fallback walk visits both branches. Defer attribution only for a file
+    # consisting solely of that choice, and verify its closure after the walk.
+    private def inline_failure_scope(im, file, ns, depth) : TypeId?
+      return ns unless depth == 0 && ns == DefMap::PROGRAM && im.kind.cond_if? && @stdlib_file.call(file)
+      tree = @file_tree.call(file) || return ns
+      return ns unless tree.inline_macros.size == 1 && !tree.items.empty?
+      name = tree.items.first.name
+      return ns unless name.includes?("::") && tree.items.all? { |item| item.kind.alias? && item.name == name }
+      node = parse_node_at(file, im.range) || return ns
+      branches = 0
+      requires = 0
+      loop do
+        last = node.kind.macro_else?
+        body = node.field(last ? Syntax::Field::Body : Syntax::Field::Then)
+        count = static_alias_requires(body) || return ns
+        branches += 1
+        requires += count
+        break if last
+        node = node.field(Syntax::Field::Else) || return ns
+      end
+      return ns unless branches == tree.items.size && requires == tree.requires.size
+      @conditional_alias_files << file
+      nil
+    end
+
+    private def static_alias_requires(body : Syntax::Node?) : Int32?
+      return nil unless body && body.named_children.all?(&.kind.macro_content?)
+      Syntax::Parser.with_tree(body.text) do |tree|
+        nodes = tree.root.named_children.reject(&.kind.comment?)
+        return nil if tree.root.has_error? || nodes.empty? || !nodes.pop.kind.alias_node?
+        nodes.size if nodes.all?(&.kind.require?)
+      end
+    end
+
+    private def isolate_alias_dependencies(file, tree) : Bool
+      files = Set(FileId).new
+      return false unless namespace_dependencies?(file, files)
+      files.delete(file)
+      id = @def_map.lookup_path_raw(tree.items.first.name) || return false
+      owner = @def_map[id].namespace || return false
+      return false if owner == DefMap::PROGRAM
+      types = files.flat_map { |dep| @def_map.declared_types_in(dep) }
+      tree.items.each do |item|
+        name = item.detail || return false
+        target = @def_map.lookup_path_raw(name, owner) || return false
+        return false unless types.includes?(target)
+      end
+      types.each { |tid| @def_map.mark_type_incomplete(tid) }
+      @def_map.mark_type_incomplete(owner)
+      @def_map.mark_type_incomplete(id)
+      true
+    end
+
+    # A required file could introduce a Program overload. Accept only
+    # indexed namespace declarations and literal conditional annotations.
+    private def namespace_dependencies?(file, files) : Bool
+      return true if files.includes?(file)
+      return false unless @visited.includes?(file) && @stdlib_file.call(file)
+      tree = @file_tree.call(file) || return false
+      return false if tree.recovered || !tree.mixins.empty? || !tree.macro_calls.empty?
+      unless files.empty?
+        return false unless tree.items.all?(&.kind.namespace?)
+        tree.inline_macros.each do |im|
+          node = parse_node_at(file, im.range) || return false
+          return false unless im.kind.cond_if? && !node.field(Syntax::Field::Else)
+          body = node.field(Syntax::Field::Then) || return false
+          return false unless body.named_children.all?(&.kind.macro_content?)
+          Syntax::Parser.with_tree(body.text) do |t|
+            return false if t.root.has_error? || !t.root.named_children.all?(&.kind.annotation_node?)
+          end
+        end
+      end
+      files << file
+      path = @file_path.call(file) || return false
+      tree.requires.all? do |req|
+        targets = @resolve_require.call(req.path, path)
+        !targets.empty? && targets.all? { |dep| namespace_dependencies?(dep, files) }
+      end
+    end
+
     # Returns true when the inline macro expanded (even if it emitted nothing).
     # False is fail-closed: a `{% if %}` / `{% begin %}` then keeps its static items.
     private def process_inline_macro(
@@ -2754,7 +2840,7 @@ module Opal::Semantics
             if hit.failed
               record_method_reflection_reads(hit.reads)
               record_confirmed_macro_diagnostic(hit.failure, hit.reads, ns, ns, real_file, real_range, parent_span_map)
-              record_failure("inline_cached_failure", "cached failure", inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: hit.output_capped, scope: ns)
+              record_failure("inline_cached_failure", "cached failure", inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: hit.output_capped, scope: inline_failure_scope(im, file, ns, depth))
               return false
             end
             text = hit.text
@@ -2795,7 +2881,7 @@ module Opal::Semantics
             deduped = DeclHost.dedupe_reads(decl_host.reads)
             record_method_reflection_reads(deduped)
             record_confirmed_macro_diagnostic(res.failure, deduped, ns, ns, real_file, real_range, parent_span_map)
-            record_failure("inline_eval", res.failure.try(&.message), inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: out_cap, scope: ns)
+            record_failure("inline_eval", res.failure.try(&.message), inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: out_cap, scope: inline_failure_scope(im, file, ns, depth))
             if depth == 0 && cache_key && (cache = @cache)
               cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true, output_capped: out_cap, failure: res.failure))
             end

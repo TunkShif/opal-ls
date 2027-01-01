@@ -1062,3 +1062,51 @@ describe "implicit method diagnostics" do
     end
   end
 end
+
+describe "diagnostics with the installed standard library" do
+  it "reports and clears unsaved errors with native and unknown environment inputs" do
+    bad = <<-CR
+      def add(a : String, b : String) : String
+        a + b
+      end
+      add(1, 2)
+      def example : String
+        42
+      end
+      x : String = 42
+      CR
+    good = bad.gsub("42", %("ok")).sub("add(1, 2)", %(add("a", "b")))
+    %w(loose virtual target isolated).each do |mode|
+      root = File.tempname("opal-stdlib")
+      Dir.mkdir(root)
+      begin
+        if mode.in?("target", "isolated")
+          File.write(File.join(root, "shard.yml"), "name: demo\ntargets:\n  demo:\n    main: app.cr\n")
+          File.write(File.join(root, "app.cr"), "")
+        end
+        path = File.join(root, mode == "isolated" ? "other.cr" : "app.cr")
+        File.write(path, good)
+        project = Workspace::Project.detect(root)
+        if mode == "virtual"
+          std = project.stdlib_dir.not_nil!
+          project = Workspace::Project.new(root, ["lib", std], std, project.crystal_version, "x86_64-unknown-linux-gnu")
+        end
+        session = IDE::Session.new(project)
+        uri = VFS.uri_for(path)
+        session.open(uri, good)
+        state = session.change(uri, bad).state.not_nil!
+        result = session.diagnostics(state)
+        if mode == "isolated"
+          result.audit.incomplete_reasons["type.incomplete_view"].should be > 0
+          result.diagnostics.map(&.code).should eq ["call.no_overload"]
+        else
+          result.diagnostics.map(&.code).sort.should eq %w(call.no_overload type.assign_mismatch type.return_mismatch)
+        end
+        session.diagnostics(session.change(uri, good).state.not_nil!).diagnostics.should be_empty
+        File.read(path).should eq good
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  end
+end
