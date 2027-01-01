@@ -273,7 +273,7 @@ module Opal::IDE
           _, calls = ctx.typing.call_facts(ctx.state, ctx.bodies, off) || next
           calls.each_value do |cs|
             cs.each do |c|
-              next unless c.targets.includes?(key) || c.init_targets.includes?(key)
+              next unless c.targets.any? { |t| site_key(t) == key } || c.init_targets.any? { |t| site_key(t) == key }
               c.named_args.each { |(n, r)| found << Reference.new(file, r, true, false) if n == target.name }
             end
           end
@@ -761,8 +761,8 @@ module Opal::IDE
 
     private def record_method_call_fact(file : FileId, keys : Set({Int32, UInt32}), c : Typing::CallFact, found : Array(Reference)) : Nil
       if c.resolved && !c.targets.empty?
-        return unless c.targets.any? { |t| keys.includes?(t) }
-        exact = c.kind.unique? || c.kind.multiple_runtime_targets? || c.targets.all? { |t| keys.includes?(t) }
+        return unless c.targets.any? { |t| keys.includes?(site_key(t)) }
+        exact = c.kind.unique? || c.kind.multiple_runtime_targets? || c.targets.all? { |t| keys.includes?(site_key(t)) }
         found << Reference.new(file, c.name_range, exact, false)
       elsif !c.resolved || c.kind.name_only? || c.kind.unresolved?
         # Unknown receiver or no fitting overload: same name, unknown
@@ -804,7 +804,7 @@ module Opal::IDE
     end
 
     private def site_key(s : Semantics::Site) : {Int32, UInt32}
-      # Same key as `Typing::CallFact#targets`.
+      # Compare current source locations even across independent program views.
       {s.file.value.to_i32, s.item.name_range.start}
     end
 

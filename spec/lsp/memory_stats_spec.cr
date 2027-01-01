@@ -277,7 +277,7 @@ describe "opal/memoryStats" do
         typing.call_facts(b_state, b_bodies, n.start_byte + 1) if n.kind.method_def?
         true
       end
-      typing.mark_call_facts_complete(b_id, b_state.revision)
+      typing.mark_call_facts_complete(b_id, b_state.revision, expected_bodies: 2)
       vfs.file?(b_uri).should be_nil
 
       context_calls = [] of FileId

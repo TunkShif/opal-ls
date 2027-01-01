@@ -182,13 +182,13 @@ module Opal::Types
     end
 
     # What a references search needs from one call: where its name is,
-    # how it resolved, and the targets (`{file, name start}` of each
-    # matched def). `resolved` is false when inference never evaluated
-    # the call.
+    # how it resolved, and the matched declarations. Keep sites so that
+    # position-only edits move targets along with their DefMap items.
+    # `resolved` is false when inference never evaluated the call.
     record CallFact, name_range : TextRange, resolved : Bool, kind : Types::ResolutionKind,
-      targets : Array({Int32, UInt32}), has_receiver : Bool,
+      targets : Array(Semantics::Site), has_receiver : Bool,
       named_args : Array({String, TextRange}) = [] of {String, TextRange},
-      init_targets : Array({Int32, UInt32}) = [] of {Int32, UInt32}
+      init_targets : Array(Semantics::Site) = [] of Semantics::Site
 
     alias BodyCalls = Hash(String, Array(CallFact))
 
@@ -196,13 +196,20 @@ module Opal::Types
     # bytes per call (Marten's 89k calls: ~13 MB), against ~100 KB per
     # body for a kept `Infer`: the background warm-up fills these, not
     # `@results`.
-    @call_facts = {} of FileId => {UInt64, Hash(BodyKey, BodyCalls)}
+    # Retain the direct reads even after the much larger inference result
+    # leaves the LRU. Summaries supplies their transitive invalidation.
+    private record CachedCalls, calls : BodyCalls, reads : Array(Summaries::Read)
+    @call_facts = {} of FileId => {UInt64, Hash(BodyKey, CachedCalls)}
     # Files whose every body has been populated in `@call_facts` at the
     # recorded revision (e.g. by background warm-up), allowing `References`
     # to scan call facts directly without re-parsing the file from disk.
     @call_facts_complete = {} of FileId => UInt64
 
-    def mark_call_facts_complete(file : FileId, revision : UInt64) : Nil
+    def mark_call_facts_complete(file : FileId, revision : UInt64, expected_bodies : Int32) : Nil
+      # Edits between warm-up slices can drop an earlier body's facts
+      # without changing this file's revision.
+      entry = @call_facts[file]?
+      return unless entry && entry[0] == revision && entry[1].size == expected_bodies
       @call_facts_complete[file] = revision
     end
 
@@ -213,10 +220,10 @@ module Opal::Types
       rev = @vfs.current_revision_of(file)
       return false if rev == 0_u64 || @call_facts_complete[file]? != rev
       entry = @call_facts[file]?
-      return true unless entry && entry[0] == rev
-      entry[1].each_value do |calls|
+      return false unless entry && entry[0] == rev
+      entry[1].each_value do |cached|
         names.each do |n|
-          calls[n]?.try &.each { |c| yield c }
+          cached.calls[n]?.try &.each { |c| yield c }
         end
       end
       true
@@ -231,15 +238,19 @@ module Opal::Types
 
     # Calls of *body* (one of *state*'s `Bodies`), by name.
     def body_call_facts(state : FileState, body : HIR::Body) : BodyCalls
-      rev, per_body = @call_facts[state.id]?.try { |e| e[0] == state.revision ? e : nil } ||
-                      (@call_facts[state.id] = {state.revision, {} of BodyKey => BodyCalls})
-      if calls = per_body[{body.range, body.method_body?}]?
-        return calls
+      body_key = {body.range, body.method_body?}
+      _, per_body = @call_facts[state.id]?.try { |e| e[0] == state.revision ? e : nil } ||
+                    (@call_facts[state.id] = {state.revision, {} of BodyKey => CachedCalls})
+      if cached = per_body[body_key]?
+        return cached.calls
       end
-      inf = @results[{state.id, state.revision, {body.range, body.method_body?}}]? || begin
-        live, _, status = @summaries.open_scope { run(state, body) }
+      key = {state.id, state.revision, body_key}
+      if inf = @results[key]?
+        reads = @result_reads[key]
+      else
+        live, reads, status = @summaries.open_scope { run(state, body) }
         live.completion_status = live.completion_status.merge(status)
-        live.to_result
+        inf = live.to_result
       end
       calls = BodyCalls.new
       body.exprs.each do |e|
@@ -247,15 +258,17 @@ module Opal::Types
         name = e.name || next
         nr = e.name_range || next
         res = inf.resolutions[e.id]?
-        targets = res ? res.matches.map { |m| {m.site.file.value.to_i32, m.site.item.name_range.start} } : [] of {Int32, UInt32}
+        targets = res ? res.matches.map(&.site) : [] of Semantics::Site
         # `Foo.new(...)` reaching `initialize`: its named arguments name
         # initialize's params (record fields).
-        inits = inf.initialize_resolution(e).try &.matches.map { |m| {m.site.file.value.to_i32, m.site.item.name_range.start} }
+        inits = inf.initialize_resolution(e).try &.matches.map(&.site)
         kind = res.try(&.kind) || Types::ResolutionKind::Unresolved
         named = e.named_args.compact_map { |(n, v)| named_key_range(state, body.expr(v), n) }
-        (calls[name] ||= [] of CallFact) << CallFact.new(nr, !res.nil?, kind, targets, !e.receiver.nil?, named, inits || [] of {Int32, UInt32})
+        (calls[name] ||= [] of CallFact) << CallFact.new(nr, !res.nil?, kind, targets, !e.receiver.nil?, named, inits || [] of Semantics::Site)
       end
-      per_body[{body.range, body.method_body?}] = calls
+      # A partial answer can help this request but cannot prove absence.
+      per_body[body_key] = CachedCalls.new(calls, reads.to_a) if inf.complete?
+      calls
     end
 
     # The `k` of `k: v` written before the value *v* (named argument).
@@ -730,8 +743,8 @@ module Opal::Types
       call_facts_calls = 0
       @call_facts.each_value do |(_, per_body)|
         call_facts_bodies += per_body.size
-        per_body.each_value do |calls|
-          calls.each_value { |arr| call_facts_calls += arr.size }
+        per_body.each_value do |cached|
+          cached.calls.each_value { |arr| call_facts_calls += arr.size }
         end
       end
       {
@@ -802,21 +815,20 @@ module Opal::Types
       end
       if changed_names && !changed_names.empty?
         @expansions.clear
-        invalidate_call_facts_for_names(file, changed_names)
       end
+      invalidate_call_facts(dropped, changed_names) unless dropped.empty? && (changed_names.nil? || changed_names.empty?)
       dropped.size
     end
 
-    private def invalidate_call_facts_for_names(edited_file : FileId, changed_names : Enumerable(String)) : Nil
+    private def invalidate_call_facts(dropped : Set(Summaries::Read), changed_names : Enumerable(String)?) : Nil
       return if @call_facts.empty?
       names = Set(String).new
-      changed_names.each { |n| names << n }
+      changed_names.try &.each { |n| names << n }
       names << "new" if names.includes?("initialize")
       @call_facts.each do |fid, (_, per_body)|
-        next if fid == edited_file
         any_dropped = false
-        per_body.reject! do |_, calls|
-          hit = names.any? { |n| calls.has_key?(n) }
+        per_body.reject! do |_, cached|
+          hit = cached.reads.any? { |read| dropped.includes?(read) } || names.any? { |n| cached.calls.has_key?(n) }
           any_dropped ||= hit
           hit
         end

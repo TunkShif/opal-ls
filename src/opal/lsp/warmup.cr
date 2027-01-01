@@ -271,7 +271,7 @@ module Opal::LSP
               record_warmup_file_timing(path, file_busy.total_milliseconds, file_done_bodies, file_incomplete)
             end
             if complete && vfs.revision_of(state.id) == state.revision
-              typing.mark_call_facts_complete(state.id, state.revision)
+              typing.mark_call_facts_complete(state.id, state.revision, expected_bodies: starts.size)
             end
           ensure
             state.tree.dispose unless opened_state

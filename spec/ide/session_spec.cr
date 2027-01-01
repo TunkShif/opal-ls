@@ -234,3 +234,65 @@ describe IDE::Session do
     end
   end
 end
+
+private def dispatch_snapshot(session : IDE::Session, dep : FileState, app : FileState)
+  uses = [0, 1].map do |i|
+    offset = offset_of(dep.text, "identify", nth: i)
+    refs = session.references(dep, offset, include_declaration: false)
+    edits = session.rename(dep, offset, "renamed").edits.not_nil!
+    {refs.map { |r| {session.vfs.uri(r.file), r.range, r.exact} }, edits.transform_keys { |id| session.vfs.uri(id) }}
+  end
+  offset = offset_of(app.text, "identify")
+  {uses, session.definition(app, offset).map { |l| {session.vfs.uri(l.file), l.range} }, session.hover(app, offset).try(&.markdown)}
+end
+
+describe IDE::Session do
+  it "keeps references and rename aligned with fresh dispatch after body-only dependency edits" do
+    dep = <<-CR
+      class A
+        def identify; 1; end
+      end
+      class B
+        def identify; "s"; end
+      end
+      class Maker
+        def make; A.new; end
+      end
+      CR
+    app = "require \"./shapes\"\nMaker.new.make.identify\n"
+    with_session_project({
+      "shard.yml"     => "name: demo\ntargets:\n  demo:\n    main: src/app.cr\n",
+      "src/shapes.cr" => dep,
+      "src/app.cr"    => app,
+    }, PRELUDE_FILES) do |root, project|
+      source = VFS.uri_for(File.join(root, "src/shapes.cr"))
+      caller = VFS.uri_for(File.join(root, "src/app.cr"))
+      [false, true].each do |warm|
+        session = IDE::Session.new(project)
+        owner = session.open(source, dep).state.not_nil!
+        state = session.open(caller, app).state.not_nil!
+        [dep, dep.sub("A.new", "B.new"), dep, "\n" + dep, dep].each_with_index do |text, i|
+          owner = session.change(source, text).state.not_nil! unless i == 0
+          if warm
+            typing = session.typing(state)
+            body = session.bodies(state).file_body
+            typing.infer_body(state, body)
+            typing.body_call_facts(state, body)
+            typing.mark_call_facts_complete(state.id, state.revision, expected_bodies: 1)
+          end
+          actual = dispatch_snapshot(session, owner, state)
+          fresh = IDE::Session.new(project)
+          expected = dispatch_snapshot(fresh, fresh.open(source, text).state.not_nil!, fresh.open(caller, app).state.not_nil!)
+          actual.should eq expected
+          start = offset_of(app, "identify")
+          range = TextRange.new(start, start + 8)
+          target = text.includes?("B.new") ? 1 : 0
+          actual[0][target][0].should eq [{caller, range, true}]
+          actual[0][target][1][caller].should eq [{range, "renamed"}]
+          actual[0][1 - target][0].should be_empty
+          actual[0][1 - target][1].has_key?(caller).should be_false
+        end
+      end
+    end
+  end
+end

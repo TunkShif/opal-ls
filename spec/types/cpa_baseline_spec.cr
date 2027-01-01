@@ -418,6 +418,10 @@ describe "CPA inference baseline and solver observability" do
       live.completion_status.incomplete?.should be_true
       live.completion_status.reason.should eq Types::IncompleteReason::DepthBudget
       typing.summaries.size.should eq 0
+      typing.call_facts(state, bodies, off)
+      typing.memory_stats[:call_facts_bodies].should eq 0
+      typing.mark_call_facts_complete(state.id, state.revision, expected_bodies: 1)
+      typing.each_complete_call_fact(state.id, ["d0"]) { |_| }.should be_false
     end
 
     it "prunes provably disjoint is_a? branches while keeping downcasts, modules, and reordered NamedTuples" do
