@@ -167,11 +167,50 @@ module Opal::IDE
 
     MAX_WORKSPACE_SYMBOLS = 512
 
+    # Keep one unranked candidate set in traversal order. A longer
+    # subsequence query can only narrow it. Never filter the truncated UI
+    # result, or sort the cached data in place (ties depend on input order).
+    class SymbolSearch
+      private MAX_CANDIDATES = 32_768
+      @prefix = ""
+      @revisions = [] of Workspace::Index::SymbolRevision
+      @own = [] of WorkspaceSymbolInfo
+      @other = [] of WorkspaceSymbolInfo
+
+      def search(indexes : Array(Workspace::Index), query : String) : Array(WorkspaceSymbolInfo)
+        q = query.downcase
+        if q.starts_with?(@prefix) && @revisions == indexes.map(&.symbol_revision)
+          own = @own.select { |s| Analysis.subsequence?(q, s.name.downcase) }
+          other = own.size >= MAX_WORKSPACE_SYMBOLS ? [] of WorkspaceSymbolInfo : @other.select { |s| Analysis.subsequence?(q, s.name.downcase) }
+        else
+          # A cold project map can yield while building. Finish those
+          # builds before taking any root's snapshot of live views.
+          indexes.each(&.def_map)
+          own, other = Analysis.symbol_candidates(indexes, q, indexes.map(&.project.root))
+          if own.size + other.size <= MAX_CANDIDATES
+            @prefix = q
+            @revisions = indexes.map(&.symbol_revision)
+            @own = own.dup
+            @other = other.dup
+          else
+            @revisions.clear
+            @own.clear
+            @other.clear
+          end
+        end
+        Analysis.rank_symbols(q, own, other)
+      end
+    end
+
     # Fuzzy subsequence match, case-insensitive, over every index (a file
-    # in several indexes counts once); files under one of *roots*
-    # (default: the indexes' roots) first.
+    # in several indexes counts once); files under one of *roots* first.
     def self.workspace_symbols(indexes : Array(Workspace::Index), query : String, roots : Array(String) = indexes.map(&.project.root)) : Array(WorkspaceSymbolInfo)
       q = query.downcase
+      own, other = symbol_candidates(indexes, q, roots)
+      rank_symbols(q, own, other)
+    end
+
+    def self.symbol_candidates(indexes, q, roots)
       own = [] of WorkspaceSymbolInfo
       other = [] of WorkspaceSymbolInfo
       prefixes = roots.map { |r| r.ends_with?('/') ? r : r + "/" }
@@ -208,8 +247,17 @@ module Opal::IDE
           end
         end
       end
-      rank = ->(s : WorkspaceSymbolInfo) { {s.name.downcase == q ? 0 : s.name.downcase.starts_with?(q) ? 1 : 2, s.name.size} }
-      (own.sort_by!(&rank) + other.sort_by!(&rank)).first(MAX_WORKSPACE_SYMBOLS)
+      {own, other}
+    end
+
+    def self.rank_symbols(q, own, other)
+      rank = ->(s : WorkspaceSymbolInfo) do
+        name = s.name.downcase
+        {name == q ? 0 : name.starts_with?(q) ? 1 : 2, s.name.size}
+      end
+      own.sort_by!(&rank)
+      return own.first(MAX_WORKSPACE_SYMBOLS) if own.size >= MAX_WORKSPACE_SYMBOLS
+      own.concat(other.sort_by!(&rank).first(MAX_WORKSPACE_SYMBOLS - own.size))
     end
 
     private def self.enclosing_container(map : Semantics::DefMap, exp : Semantics::Expansion) : String?
@@ -223,17 +271,19 @@ module Opal::IDE
                                 builtin_ranges : Array(TextRange), generated : Bool, &block : Items::Item, String? ->) : Nil
       items.each do |item|
         next if suppressed_item?(item, inline_ranges, builtin_ranges, generated)
-        path = item.header.try(&.path) || [item.name]
-        prefix = path[0...-1].join("::").presence
-        own = [container, prefix].compact.join("::").presence
+        own = container
+        if (path = item.header.try(&.path)) && path.size > 1
+          prefix = path[0...-1].join("::")
+          own = container ? "#{container}::#{prefix}" : prefix
+        end
         block.call(item, own)
         if item.kind.namespace?
-          each_named(item.children, [own, item.name].compact.join("::"), inline_ranges, builtin_ranges, generated, &block)
+          each_named(item.children, own ? "#{own}::#{item.name}" : item.name, inline_ranges, builtin_ranges, generated, &block)
         end
       end
     end
 
-    private def self.subsequence?(query : String, name : String) : Bool
+    def self.subsequence?(query : String, name : String) : Bool
       i = 0
       name.each_char do |c|
         break if i == query.size

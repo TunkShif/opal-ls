@@ -246,7 +246,13 @@ big tables via `truncated_value`.
   `IDE::Typing` per view.
 - `Semantics::DefId` = file + item index path. `Item#move_to` keeps it
   and the DefMap's sites valid across body edits.
-- `Index#files_with_word`: hashed identifier words of workspace files.
+- `Index#files_with_word` hashes ASCII identifier slices directly from
+  workspace file bytes, including the optional method suffix.
+- `Analysis::SymbolSearch` retains one prefix's unranked candidates per
+  session, up to 32,768 entries. Narrowing filters those candidates before
+  ranking and applying the 512-result limit. The ordered root revisions
+  change on file edits, lazy loads, map publication and view eviction.
+  The cache holds locations and names without keeping a view alive.
 - `IDE::References`: target at cursor (def header, call, constant
   path, ivar) → candidate files (word index ∩ program) → exact or
   possible references; `rename_plan` (override family, refusals);

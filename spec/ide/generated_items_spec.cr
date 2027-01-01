@@ -595,10 +595,15 @@ describe "document and workspace symbols after expansion" do
       index = Workspace::Index.new(proj, vfs)
       index.load(workers: 1)
       spec_id = vfs.id_for(VFS.uri_for(File.join(root, "spec/gen_spec.cr")))
+      search = IDE::Analysis::SymbolSearch.new
       index.def_map.lookup_path("SpecOnlyType").should be_nil
+      search.search([index], "SpecOnly").should be_empty
       index.def_map_for(spec_id).lookup_path("SpecOnlyType").should_not be_nil
       found = IDE::Analysis.workspace_symbols([index], "SpecOnlyType")
       found.map(&.name).should eq ["SpecOnlyType"]
+      search.search([index], "SpecOnlyType").should eq found
+      index.invalidate_maps
+      search.search([index], "SpecOnlyType").should be_empty
     end
   end
 

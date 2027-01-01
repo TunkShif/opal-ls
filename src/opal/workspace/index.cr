@@ -159,6 +159,17 @@ module Opal::Workspace
     # mutated trees or publishing a stale map.
     @tree_generation = 0_u64
 
+    # Identity only. A search can remember the ordered set of roots and
+    # their visible declarations without retaining an index or any views.
+    class SymbolRevision
+    end
+
+    @symbol_revision : SymbolRevision?
+
+    def symbol_revision : SymbolRevision
+      @symbol_revision ||= SymbolRevision.new
+    end
+
     def set_expansion_budgets(max_expansions : Int32, max_expansion_time : Time::Span?) : Nil
       clamped = max_expansions < 0 ? 0 : max_expansions
       finished_hooks = clamped == 0 ? 0 : Math.max(Semantics::DefMapBuilder::MAX_FINISHED_HOOKS, clamped // 10)
@@ -521,6 +532,7 @@ module Opal::Workspace
             set_view_files(view, updated)
           end
           raise StaleBuild.new if @tree_generation != build_gen
+          @symbol_revision = nil
           view.def_map = candidate
           built = candidate
         ensure
@@ -580,6 +592,7 @@ module Opal::Workspace
         break unless victim
         evicted = @non_project_lru.delete_at(victim)
         map = evicted.def_map || next
+        @symbol_revision = nil
         evicted.def_map = nil
         @view_evictions += 1
         @on_view_evicted.try &.call(map, evicted.files.not_nil!)
@@ -824,6 +837,7 @@ module Opal::Workspace
     # changed somewhere). When *reason* is given, records the non-edit
     # invalidation in the index's telemetry counters and ring buffer.
     def invalidate_maps(reason : UpdateReason? = nil, file_path : String? = nil) : Nil
+      @symbol_revision = nil
       @tree_generation &+= 1_u64
       @project_view.def_map = nil
       @project_view.files = nil
@@ -1003,6 +1017,7 @@ module Opal::Workspace
         id = @vfs.id_for(VFS.uri_for(l.path))
         # An open buffer is authoritative; keep its entry.
         return if keep_open && @entries[id]? && @vfs.open?(VFS.uri_for(l.path))
+        @symbol_revision = nil
         @entries[id] = entry
         if w = l.words
           @words[id] = w
@@ -1136,6 +1151,7 @@ module Opal::Workspace
     # `IDE::Typing#invalidate_summaries` can invalidate affected callers
     # without discarding the `Typing`.
     def update_with_changes(state : FileState) : {Bool, Semantics::DefMapBuilder::DefChanges?}
+      @symbol_revision = nil
       @tree_generation &+= 1_u64
       # An open buffer with no disk file counts as an existing file for
       # requires: update the resolver's set before this file's own
@@ -1372,6 +1388,7 @@ module Opal::Workspace
 
     # Removes a file (deleted from disk).
     def remove(file : FileId) : Nil
+      @symbol_revision = nil
       @tree_generation &+= 1_u64
       @words.delete(file)
       if removed = @entries.delete(file)

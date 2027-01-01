@@ -24,6 +24,22 @@ describe "document and workspace symbols" do
     end
   end
 
+  it "refreshes workspace symbol locations when overlays shift and close" do
+    path = "src/app.cr"
+    source = "class Reader; end\n"
+    with_client({path => source}) do |c|
+      uri = c.open(path)
+      lookup = ->(q : String) { c.request("workspace/symbol", {query: q}).as_a }
+      lookup.call("Re").first["location"]["range"]["start"]["line"].as_i.should eq 0
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 2}, contentChanges: [{text: "\n" + source}]})
+      lookup.call("Read").first["location"]["range"]["start"]["line"].as_i.should eq 1
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 3}, contentChanges: [{text: "class Writer; end\n"}]})
+      lookup.call("Reader").should be_empty
+      c.notify("textDocument/didClose", {textDocument: {uri: uri}})
+      lookup.call("Reader").first["location"]["range"]["start"]["line"].as_i.should eq 0
+    end
+  end
+
   it "finds workspace symbols, project files first" do
     with_client(APP) do |c|
       res = c.request("workspace/symbol", {query: "base"})

@@ -420,3 +420,48 @@ describe "method search coverage" do
     end
   end
 end
+
+describe "workspace symbol searches" do
+  it "narrows the untruncated candidates and preserves exact ranking across backspace and case changes" do
+    source = String.build do |io|
+      530.times { |i| io << "class Tag" << i << "; end\n" }
+      io << "class TagLongUnique; end\n"
+    end
+    with_session_project({"src/app.cr" => source}) do |_, project|
+      session = IDE::Session.new(project, workers: 1)
+      first = session.workspace_symbols("tag")
+      first.size.should eq IDE::Analysis::MAX_WORKSPACE_SYMBOLS
+      first.map(&.name).should_not contain("TagLongUnique")
+      first.clear
+      session.workspace_symbols("TaGU").map(&.name).should eq ["TagLongUnique"]
+      ["ta", "TAG1", "tag", "tgu", "unrelated", ""].each do |q|
+        session.workspace_symbols(q).should eq IDE::Analysis.workspace_symbols(session.indexes, q)
+      end
+    end
+  end
+
+  it "agrees with a fresh session after moved declarations, incomplete edits, undo and reopen" do
+    initial = "module App\n  class Widget\n    def work; end\n  end\nend\n"
+    with_session_project({"src/app.cr" => initial}) do |root, project|
+      uri = VFS.uri_for(File.join(root, "src/app.cr"))
+      session = IDE::Session.new(project, workers: 1)
+      session.open(uri, initial)
+      check = ->(text : String) do
+        fresh = IDE::Session.new(project, workers: 1)
+        fresh.open(uri, text)
+        ["w", "wi", "work", "w", "widget"].each do |q|
+          session.workspace_symbols(q).should eq IDE::Analysis.workspace_symbols(fresh.indexes, q)
+        end
+      end
+      check.call(initial)
+      ["\n\n" + initial, initial.sub("work", "work("), initial.sub("work", "write"), initial, initial.sub("Widget", "Window")].each do |text|
+        session.change(uri, text)
+        check.call(text)
+      end
+      session.close(uri)
+      check.call(initial)
+      session.open(uri, initial)
+      check.call(initial)
+    end
+  end
+end

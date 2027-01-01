@@ -469,8 +469,10 @@ module Opal::IDE
       analysis(state).document_symbols
     end
 
+    @symbol_search = Analysis::SymbolSearch.new
+
     def workspace_symbols(query : String) : Array(WorkspaceSymbolInfo)
-      Analysis.workspace_symbols(@indexes, query)
+      @symbol_search.search(@indexes, query)
     end
 
     def document_links(state : FileState) : Array(LinkInfo)
