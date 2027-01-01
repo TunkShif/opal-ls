@@ -60,6 +60,25 @@ module Opal::IDE
     getter incomplete_by_rule = Hash(String, Int32).new(0)
     getter incomplete_reasons = Hash(String, Int32).new(0)
 
+    # Move a completed check into the scan total. A cancelled check never
+    # contributes partial evidence or duplicate findings on retry.
+    def consume(batch : DiagnosticAudit) : Nil
+      @accepted += batch.accepted
+      @rejected += batch.rejected
+      @incomplete += batch.incomplete
+      batch.by_rule.each { |k, v| @by_rule[k] += v }
+      batch.incomplete_by_rule.each { |k, v| @incomplete_by_rule[k] += v }
+      batch.incomplete_reasons.each { |k, v| @incomplete_reasons[k] += v }
+      batch.clear
+    end
+
+    protected def clear : Nil
+      @accepted = @rejected = @incomplete = 0
+      @by_rule.clear
+      @incomplete_by_rule.clear
+      @incomplete_reasons.clear
+    end
+
     def record(evidence : RuleEvidence, code : String, reason : String? = nil) : Nil
       case evidence
       in .accepted?
@@ -95,6 +114,8 @@ module Opal::IDE
       @bodies : Types::Bodies? = nil,
       @typing : Typing? = nil,
       @reads : Set(Types::Summaries::Read)? = nil,
+      @semantic_only : Bool = false,
+      @on_complete : Proc(Bool, Nil)? = nil,
     )
     end
 
@@ -114,46 +135,64 @@ module Opal::IDE
       @typing ||= Typing.new(@index.def_map_for(@state.id), @index.vfs, @index.project.crystal_version)
     end
 
+    # One scan belongs to one immutable document and program generation.
+    # Re-enter only after unwinding the solver. The sequence of checks is
+    # stable for that snapshot, so completed bodies need no inference replay.
+    getter completed_checks = 0
+    @position = 0
+    @result = DiagnosticsResult.new([] of Diagnostic, DiagnosticAudit.new)
+    @batch = DiagnosticAudit.new
+    @method_nodes : Array(Syntax::Node)?
+
+    # Jump over the committed prefix in constant time even on large files.
+    private def check_methods(*, include_file : Bool = false, & : Syntax::Node?, Array(Diagnostic), DiagnosticAudit ->) : Nil
+      nodes = @method_nodes ||= collect_diagnostic_method_defs(@state.tree.root)
+      offset = include_file ? 1 : 0
+      count = nodes.size + offset
+      first = Math.min(@completed_checks - @position, count)
+      @position += first
+      (first...count).each do |i|
+        check { |diags, audit| yield i < offset ? nil : nodes[i - offset], diags, audit }
+      end
+    end
+
+    private def check(& : Array(Diagnostic), DiagnosticAudit ->) : Nil
+      @position += 1
+      return if @position <= @completed_checks
+      diags = @result.diagnostics
+      start = diags.size
+      begin
+        Cooperative.checkpoint
+        yield diags, @batch
+      rescue ex : Cooperative::Abort
+        diags.pop(diags.size - start)
+        @batch = DiagnosticAudit.new
+        raise ex
+      end
+      @result.audit.consume(@batch)
+      @completed_checks = @position
+    end
+
     def run : DiagnosticsResult
-      audit = DiagnosticAudit.new
-      diags = [] of Diagnostic
-      return DiagnosticsResult.new(diags, audit) unless @options.enabled
-
-      # Tier 1: syntax errors and unresolved `require` paths.
-      if @options.rule_enabled?(RULE_SYNTAX_ERROR, tier: 1)
-        check_syntax(diags, audit)
+      return @result unless @options.enabled
+      @position = 0
+      unless @semantic_only
+        check { |d, a| check_syntax(d, a) } if @options.rule_enabled?(RULE_SYNTAX_ERROR)
+        check { |d, a| check_requires(d, a) } if @options.rule_enabled?(RULE_UNRESOLVED_REQUIRE)
       end
-      Cooperative.checkpoint
-      if @options.rule_enabled?(RULE_UNRESOLVED_REQUIRE, tier: 1)
-        check_requires(diags, audit)
-      end
-
-      # Declarations and local control flow.
       if @options.max_tier >= 2
-        Cooperative.checkpoint
-        check_declarations(diags, audit)
-        Cooperative.checkpoint
-        check_control_flow(diags, audit)
+        check { |d, a| check_declarations(d, a) }
+        check { |d, a| check_control_flow(d, a) }
       end
-
-      # Confirmed declaration-level macro errors.
-      if @options.max_tier >= 3
-        Cooperative.checkpoint
-        check_macros(diags, audit)
-      end
-
-      # Semantic call dispatch, arity, union coverage, constants, and visibility.
+      check { |d, a| check_macros(d, a) } if @options.max_tier >= 3
       if @options.max_tier >= 4
-        Cooperative.checkpoint
-        check_calls(diags, audit)
-        Cooperative.checkpoint
-        check_names(diags, audit)
+        check_calls
+        check { |d, a| check_names(d, a) }
       end
-
-      check_types(diags, audit) if @options.max_tier >= 5
-
-      diags.sort_by! { |d| {d.range.start, d.range.end, d.code, d.message} }
-      DiagnosticsResult.new(diags, audit)
+      check_types if @options.max_tier >= 5
+      @result.diagnostics.sort_by! { |d| {d.range.start, d.range.end, d.code, d.message} }
+      @on_complete.try &.call(@complete_reads)
+      @result
     end
 
     # -- Tier 1A: Syntax errors (`syntax.error`) ------------------------------

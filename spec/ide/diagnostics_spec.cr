@@ -1116,3 +1116,55 @@ describe "diagnostics with the installed standard library" do
     end
   end
 end
+
+describe "resuming diagnostic checks" do
+  it "rolls back an interrupted require check without duplicating earlier findings" do
+    src = %(require "./one"\nrequire "./two"\n)
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      state = s.document(VFS.uri_for(File.join(root, "src/app.cr"))).not_nil!
+      scan = s.diagnostic_scan(state, options: IDE::DiagnosticsOptions.new(max_tier: 1))
+      checkpoints = 0
+      begin
+        Cooperative.arm(1.minute, interval: 1) do
+          checkpoints += 1 if scan.completed_checks == 1
+          checkpoints == 3
+        end
+        expect_raises(Cooperative::Abort) { scan.run }
+      ensure
+        Cooperative.disarm
+      end
+      result = scan.run
+      result.diagnostics.map(&.code).should eq ["workspace.unresolved_require"] * 2
+      result.audit.rejected.should eq 2
+    end
+  end
+
+  it "retains completed bodies and discards partial diagnostics and audit evidence" do
+    src = String.build do |io|
+      io << "require \"./missing\"\n"
+      60.times { |i| io << "def m#{i}; 1.wrong; 1.also_wrong; end\n" }
+      io << "def last : String; 1; end\n"
+    end
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      state = s.document(VFS.uri_for(File.join(root, "src/app.cr"))).not_nil!
+      scan = s.diagnostic_scan(state, options: IDE::DiagnosticsOptions.new)
+      3.times do
+        before = scan.completed_checks
+        begin
+          Cooperative.arm(1.minute, interval: 1) { scan.completed_checks >= before + 15 }
+          expect_raises(Cooperative::Abort) { scan.run }
+        ensure
+          Cooperative.disarm
+        end
+        scan.completed_checks.should eq before + 15
+      end
+      resumed = scan.run
+      fresh = s.diagnostics(state)
+      resumed.diagnostics.should eq fresh.diagnostics
+      resumed.diagnostics.count(&.code.==("call.undefined_method")).should eq 120
+      resumed.audit.by_rule.should eq fresh.audit.by_rule
+      resumed.audit.accepted.should eq fresh.audit.accepted
+      resumed.audit.incomplete_reasons.should eq fresh.audit.incomplete_reasons
+    end
+  end
+end

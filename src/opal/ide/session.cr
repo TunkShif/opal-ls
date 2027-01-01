@@ -856,21 +856,31 @@ module Opal::IDE
       *,
       options : DiagnosticsOptions = DiagnosticsOptions.new,
     ) : DiagnosticsResult
+      diagnostic_scan(state, options: options).run
+    end
+
+    def diagnostic_scan(state : FileState, *, options : DiagnosticsOptions, semantic_only : Bool = false) : Diagnostics
       idx = index_for_query(state.id)
       # Only instantiate/fetch Bodies and Typing when call/type checks are enabled.
       if options.enabled && options.max_tier >= 4
         # A diagnostic scan visits every method. Keep its HIR transient as
         # in workspace warm-up, while sharing the view's inference results.
         engine = typing(state, idx)
-        reads = state.overlay? ? Set(Types::Summaries::Read).new : nil
-        scan = Diagnostics.new(state, idx, options, typing: engine, reads: reads)
-        result = scan.run
-        if reads
-          @diagnostic_reads[state.id] = {engine.object_id, scan.complete_reads? ? reads : nil}
+        if state.overlay?
+          # A dependency may change between slices before we know the full
+          # read set. Invalidate conservatively until the scan commits.
+          file = state.id
+          identity = engine.object_id
+          @diagnostic_reads[file] = {identity, nil}
+          reads = Set(Types::Summaries::Read).new
+          commit = ->(complete : Bool) {
+            @diagnostic_reads[file] = {identity, complete ? reads : nil}
+            nil
+          }
         end
-        result
+        Diagnostics.new(state, idx, options, typing: engine, reads: reads, semantic_only: semantic_only, on_complete: commit)
       else
-        Diagnostics.new(state, idx, options).run
+        Diagnostics.new(state, idx, options, semantic_only: semantic_only)
       end
     end
 

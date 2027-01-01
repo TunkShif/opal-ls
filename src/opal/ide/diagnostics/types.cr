@@ -4,7 +4,7 @@ module Opal::IDE
     RULE_ASSIGN_MISMATCH = "type.assign_mismatch"
     RULE_GENERIC_ARITY   = "type.generic_arity"
 
-    private def check_types(diags : Array(Diagnostic), audit : DiagnosticAudit) : Nil
+    private def check_types : Nil
       returns = @options.rule_enabled?(RULE_RETURN_MISMATCH, tier: 5)
       assigns = @options.rule_enabled?(RULE_ASSIGN_MISMATCH, tier: 5)
       generics = @options.rule_enabled?(RULE_GENERIC_ARITY, tier: 5)
@@ -13,24 +13,25 @@ module Opal::IDE
       typing = resolve_typing
       map = typing.def_map
       if map.stats.any_capped? || @index.isolated_project_file?(@state.id)
-        audit.record(RuleEvidence::Incomplete, RULE_RETURN_MISMATCH, "type.incomplete_view") if returns
-        audit.record(RuleEvidence::Incomplete, RULE_ASSIGN_MISMATCH, "type.incomplete_view") if assigns
-        audit.record(RuleEvidence::Incomplete, RULE_GENERIC_ARITY, "type.incomplete_view") if generics
+        check do |_, audit|
+          audit.record(RuleEvidence::Incomplete, RULE_RETURN_MISMATCH, "type.incomplete_view") if returns
+          audit.record(RuleEvidence::Incomplete, RULE_ASSIGN_MISMATCH, "type.incomplete_view") if assigns
+          audit.record(RuleEvidence::Incomplete, RULE_GENERIC_ARITY, "type.incomplete_view") if generics
+        end
         return
       end
       ranges = collect_decl_macro_call_ranges
-      check_generic_arity(map, ranges, diags, audit) if generics
+      check { |d, a| check_generic_arity(map, ranges, d, a) } if generics
       return unless returns || assigns
       bodies = resolve_bodies
-      if assigns
-        check_restrictions(bodies.file_body, nil, ranges, diags, audit, assigns)
-      end
-      collect_diagnostic_method_defs(@state.tree.root).each do |node|
-        Cooperative.checkpoint
-        next if ranges.any? { |range| range.covers?(node.range) }
-        return_node = returns ? node.field(Syntax::Field::Type) : nil
-        next unless return_node || assigns
-        check_restrictions(bodies.of_def(node), return_node, ranges, diags, audit, assigns)
+      check_methods(include_file: assigns) do |node, diags, audit|
+        if node
+          next if ranges.any? { |range| range.covers?(node.range) }
+          return_node = returns ? node.field(Syntax::Field::Type) : nil
+          next unless return_node || assigns
+        end
+        body = node ? bodies.of_def(node) : bodies.file_body
+        check_restrictions(body, return_node, ranges, diags, audit, assigns)
       end
     end
 

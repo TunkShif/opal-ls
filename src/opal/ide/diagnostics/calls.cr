@@ -20,7 +20,7 @@ module Opal::IDE
       "class_property?", "class_property!", "forward_missing_to", "allocate",
     }
 
-    private def check_calls(diags : Array(Diagnostic), audit : DiagnosticAudit) : Nil
+    private def check_calls : Nil
       want_undef = @options.rule_enabled?(RULE_CALL_UNDEFINED_METHOD, tier: 4)
       want_arity = @options.rule_enabled?(RULE_CALL_ARITY, tier: 4)
       want_unknown_named = @options.rule_enabled?(RULE_CALL_UNKNOWN_NAMED_ARG, tier: 4)
@@ -38,47 +38,16 @@ module Opal::IDE
       table = typing.table
       has_object = !@index.project.stdlib_dir.nil? && map.program.types.has_key?("Object")
 
-      # Collect executable bodies: all non-macro-templated `method_def`s + top-level file body.
-      method_nodes = collect_diagnostic_method_defs(@state.tree.root)
       macro_call_ranges = collect_decl_macro_call_ranges
-
-      # Check top-level expressions in file_body (skipping declaration-level MacroCalls).
-      file_body = bodies.file_body
-      unless file_body.exprs.empty?
-        Cooperative.checkpoint
+      # The file body precedes the method bodies. Each is independently
+      # retryable, including the top-level macro exclusion logic.
+      check_methods(include_file: true) do |node, diags, audit|
+        body = node ? bodies.of_def(node) : bodies.file_body
+        next if !node && body.exprs.empty?
         check_body_calls(
-          file_body,
-          typing,
-          map,
-          table,
-          diags,
-          audit,
-          skip_ranges: macro_call_ranges,
-          is_file_body: true,
-          has_object: has_object,
-          want_undef: want_undef,
-          want_arity: want_arity,
-          want_unknown_named: want_unknown_named,
-          want_missing_named: want_missing_named,
-          want_no_overload: want_no_overload,
-          want_union: want_union,
-          want_priv: want_priv,
-          want_prot: want_prot,
-        )
-      end
-
-      method_nodes.each do |mnode|
-        Cooperative.checkpoint
-        body = bodies.of_def(mnode)
-        check_body_calls(
-          body,
-          typing,
-          map,
-          table,
-          diags,
-          audit,
-          skip_ranges: nil,
-          is_file_body: false,
+          body, typing, map, table, diags, audit,
+          skip_ranges: node ? nil : macro_call_ranges,
+          is_file_body: node.nil?,
           has_object: has_object,
           want_undef: want_undef,
           want_arity: want_arity,
