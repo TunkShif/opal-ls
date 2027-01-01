@@ -1084,6 +1084,16 @@ module Opal::Items
             end
           end
           if has_err
+            # A declaration can enclose the splits themselves. Reparse the
+            # intact wrapper so nested directives retain their lexical owner.
+            wrapped = Syntax::Parser.with_ranges(@tree.text, [body.range], @tree.line_index) do |whole|
+              nodes = whole.root.named_children.reject(&.kind.comment?)
+              next false if whole.has_error? || nodes.empty?
+              next false unless nodes.all? { |n| n.kind.lib_def? || n.kind.module_def? || n.kind.class_def? || n.kind.struct_def? || n.kind.enum_def? }
+              lower_body(whole.root, dest, owner, vis: vis)
+              true
+            end
+            return if wrapped
             joined_ok = Syntax::Parser.with_ranges(@tree.text, pieces.flatten, @tree.line_index) do |joined|
               if joined.has_error?
                 false

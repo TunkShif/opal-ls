@@ -2,7 +2,7 @@
   "name": "opal-crystal",
   "displayName": "Opal (Crystal Language Server)",
   "description": "Error-tolerant semantic analysis, completion, hover, inlay hints, navigation, and refactoring for Crystal powered by opal.",
-  "version": "0.29.16",
+  "version": "0.29.17",
   "publisher": "tunkshif",
   "icon": "images/icon.png",
   "galleryBanner": {

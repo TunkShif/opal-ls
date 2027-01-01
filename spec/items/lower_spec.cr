@@ -19,6 +19,26 @@ private def find(tree : ItemTree, name : String) : Item
 end
 
 describe Lower do
+  it "keeps directives and constants inside complete namespace wrappers" do
+    %w(lib module class struct).each do |kind|
+      source = <<-CR
+        {% begin %}
+          #{kind} Wrapped
+            {% version = env("VERSION") %}
+            VERSION = {{ version }}
+          end
+        {% end %}
+        CR
+      Syntax::Parser.with_tree(source) do |tree|
+        items = Lower.lower(tree)
+        items.items.map(&.name).should eq ["Wrapped"]
+        items.inline_macros.map(&.kind).should eq [InlineKind::Begin]
+        items.items.first.inline_macros.map(&.kind).should contain(InlineKind::Statement)
+        items.items.first.children.map(&.name).should contain("VERSION")
+      end
+    end
+  end
+
   it "keeps a standalone splice in a flag branch with an unrelated later parse error" do
     src = <<-CR
       {% if flag?(:demo) %}
