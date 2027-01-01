@@ -14,8 +14,9 @@ module Opal::LSP
     @foreground : Message?
     @burst_uri : String?
     @burst_until = Time.instant
-    @last_change = Time.instant
-    @settle = 40.milliseconds
+    # Remain below the default diagnostics debounce. A wall-clock deadline
+    # includes time spent applying the edit and serving earlier messages.
+    private SETTLE_WINDOW = 120.milliseconds
 
     def initialize(transport : Transport, @canonical : String -> String = ->(path : String) { path })
       spawn(name: "opal-reader") do
@@ -56,7 +57,6 @@ module Opal::LSP
         if entry.notification? && entry.method == "textDocument/didChange"
           fill
           merge_changes(entry)
-          @last_change = Time.instant
         end
         entry
       when ResponseError
@@ -133,10 +133,9 @@ module Opal::LSP
     private def settle_burst(msg : Message) : Nil
       path = @burst_uri
       return unless path && path == uri(msg) && Time.instant < @burst_until
-      deadline = Time.instant + @settle
       while @pending.size < LIMIT
         break unless @pending.all? { |m| m.is_a?(Message) && replaceable?(m) && same_document?(m, path) }
-        remaining = deadline - Time.instant
+        remaining = @burst_until - Time.instant
         break unless remaining > Time::Span.zero
         select
         when entry = @incoming.receive?
@@ -191,12 +190,8 @@ module Opal::LSP
         end
       end
       if stale
-        # Bound the delay using the observed edit cadence.
-        now = Time.instant
-        delay = (now - @last_change) + 15.milliseconds
-        @settle = delay.clamp(40.milliseconds, 120.milliseconds)
         @burst_uri = path
-        @burst_until = now + 250.milliseconds
+        @burst_until = Time.instant + SETTLE_WINDOW
         raise ResponseError.new(ErrorCode::ContentModified, "document changed during #{msg.method}")
       end
     end

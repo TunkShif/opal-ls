@@ -286,6 +286,16 @@ big tables via `truncated_value`.
   Incomplete inference makes the reader sensitive to any edit in its view.
   `IDE::CodeActions` computes byte-range edits and
   `lsp/code_actions.cr` converts them to client positions.
+- `lsp/inbox.cr` reads framed messages on a separate fiber. The dispatcher
+  remains the only writer. It batches adjacent changes to one URI in
+  increasing version order and preserves the order of incremental ranges.
+  Requests and lifecycle messages separate batches. A foreground read can
+  see up to 64 queued messages at a declaration build checkpoint. Explicit
+  cancellation returns `RequestCancelled`. A newer edit or close for the
+  same document returns `ContentModified` for superseded position-sensitive
+  reads. The builder unwinds and releases its view before dispatching edits.
+  After supersession, related reads can wait up to 120 ms for another edit.
+  An unrelated message ends that wait. No solver checkpoint yields.
 - `lsp/job.cr` (Phase 10): references/rename/incoming calls run as
   jobs on fibers; `References` calls a checkpoint per candidate file and
   body (cancel, budget, `Fiber.yield`). Cancelled by `$/cancelRequest`,
