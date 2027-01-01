@@ -17,7 +17,7 @@ module Opal::IDE
       want_priv = @options.rule_enabled?(RULE_PRIVATE_TYPE, tier: 4)
       return unless want_undef || want_priv
 
-      map = @index.def_map_for(@state.id)
+      map = diagnostic_map
       if map.stats.any_capped?
         audit.record(RuleEvidence::Incomplete, RULE_UNDEFINED_CONSTANT, "name.map_capped")
         return

@@ -131,6 +131,12 @@ module Opal::IDE
       @bodies ||= Types::Bodies.new(@state)
     end
 
+    # A suspended scan already owns its engine. Reuse that exact map
+    # even when other requests have since evicted it from the index.
+    private def diagnostic_map : Semantics::DefMap
+      @typing.try(&.def_map) || @index.def_map_for(@state.id)
+    end
+
     private def resolve_typing : Typing
       @typing ||= Typing.new(@index.def_map_for(@state.id), @index.vfs, @index.project.crystal_version)
     end

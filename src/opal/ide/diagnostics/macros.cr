@@ -21,7 +21,7 @@ module Opal::IDE
       want_missing = @options.rule_enabled?(RULE_MACRO_MISSING_ARG, tier: 3)
       return unless want_raise || want_arity || want_unknown_named || want_missing
 
-      map = @index.def_map_for(@state.id)
+      map = diagnostic_map
       if want_raise
         check_macro_raises(map, diags, audit)
       end

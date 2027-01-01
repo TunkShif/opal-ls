@@ -323,3 +323,64 @@ describe "diagnostic dependencies" do
     end
   end
 end
+
+describe "semantic view eviction" do
+  it "refreshes untouched diagnostics after eviction and rebuilds unsaved navigation from overlays" do
+    model = "class Circle\n  def area; 123; end\nend\n"
+    caller = "require \"./model\"\nCircle.new.area.upcase\n"
+    with_session_project({
+      "shard.yml"     => "name: demo\ntargets:\n  demo:\n    main: src/app.cr\n",
+      "src/app.cr"    => "class App; end\n",
+      "src/model.cr"  => model,
+      "src/caller.cr" => "require \"./model\"\n# disk\n",
+      "other.cr"      => "class Other; end\n",
+    }, PRELUDE_FILES) do |root, project|
+      session = IDE::Session.new(project)
+      idx = session.index
+      idx.max_non_project_views = 1
+      source = VFS.uri_for(File.join(root, "src/model.cr"))
+      target = VFS.uri_for(File.join(root, "src/caller.cr"))
+      session.open(source, model)
+      state = session.open(target, caller, 7_i64).state.not_nil!
+      other = session.document(VFS.uri_for(File.join(root, "other.cr"))).not_nil!
+      session.diagnostics(state).diagnostics.map(&.code).should eq ["call.undefined_method"]
+      original = idx.def_map_for(state.id)
+      idx.def_map_for(other.id)
+      idx.live_map?(original).should be_false
+      session.memory_stats[:typings][:count].should eq 0
+      changed = model.sub("123", %("s"))
+      session.change(source, changed).affected_diagnostics.should eq [state.id]
+      session.document(target).should be(state)
+      state.version.should eq 7
+      session.diagnostics(state).diagnostics.should be_empty
+      offset = offset_of(caller, "area")
+      fresh = IDE::Session.new(project)
+      fresh.open(source, changed)
+      expected = fresh.open(target, caller, 7_i64).state.not_nil!
+      locations = session.definition(state, offset)
+      locations.should_not be_empty
+      locations.map { |l| {session.vfs.uri(l.file), l.range} }.should eq(
+        fresh.definition(expected, offset).map { |l| {fresh.vfs.uri(l.file), l.range} })
+      session.references(state, offset).map { |r| {session.vfs.uri(r.file), r.range, r.exact, r.declaration} }.sort_by { |uri, range, _, _| {uri, range.start} }.should eq(
+        fresh.references(expected, offset).map { |r| {fresh.vfs.uri(r.file), r.range, r.exact, r.declaration} }.sort_by { |uri, range, _, _| {uri, range.start} })
+
+      # An unfinished reader owns its map even after the cache drops it.
+      scan = session.diagnostic_scan(state, options: IDE::DiagnosticsOptions.new)
+      begin
+        Cooperative.arm(1.minute, interval: 1) { scan.completed_checks >= 2 }
+        expect_raises(Cooperative::Abort) { scan.run }
+      ensure
+        Cooperative.disarm
+      end
+      idx.def_map_for(other.id)
+      builds = idx.rebuilds
+      scan.run.diagnostics.should be_empty
+      idx.rebuilds.should eq builds
+      # Committing that clean report must preserve the fallback dependency.
+      session.change(source, model).affected_diagnostics.should eq [state.id]
+      session.diagnostics(state).diagnostics.map(&.code).should eq ["call.undefined_method"]
+      session.close(target)
+      session.change(source, changed).affected_diagnostics.should be_empty
+    end
+  end
+end

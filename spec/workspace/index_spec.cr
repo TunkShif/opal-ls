@@ -347,7 +347,7 @@ describe "DefIds and the word index" do
       m2_rebuilt.lookup_path("T2").should_not be_nil
       idx.live_map?(proj_map).should be_true
 
-      # Views with open editor buffers are protected while open, then evicted on close.
+      # Open buffers keep their overlays independently of semantic residency.
       t1_uri = VFS.uri_for(File.join(root, "tool1.cr"))
       t2_uri = VFS.uri_for(File.join(root, "tool2.cr"))
       t3_uri = VFS.uri_for(File.join(root, "tool3.cr"))
@@ -357,7 +357,8 @@ describe "DefIds and the word index" do
       m1_open = idx.def_map_for(t1)
       m2_open = idx.def_map_for(t2)
       m3_open = idx.def_map_for(t3)
-      idx.live_map?(m1_open).should be_true
+      idx.live_map?(m1_open).should be_false
+      vfs.open?(t1_uri).should be_true
       idx.live_map?(m2_open).should be_true
       idx.live_map?(m3_open).should be_true
       vfs.close(t1_uri, reload: false)
@@ -1026,6 +1027,62 @@ describe "optional source programs" do
       idx.update(vfs.open(uri, "class Tools; end", 1))
       idx.def_map_for(run).lookup_path("Tools").should be_nil
       idx.isolated_project_file?(run).should be_true
+    end
+  end
+end
+
+describe "semantic map residency" do
+  it "protects suspended readers through nested scopes and releases them on cancellation" do
+    with_project({"shard.yml" => "name: x\n", "src/x.cr" => "class X; end", "a.cr" => "class A; end", "b.cr" => "class B; end"}) do |root|
+      vfs = VFS.new
+      idx = Index.new(project(root), vfs).tap(&.load(workers: 1))
+      idx.max_non_project_views = 1
+      a = vfs.id_for(VFS.uri_for(File.join(root, "a.cr")))
+      b = vfs.id_for(VFS.uri_for(File.join(root, "b.cr")))
+      ready = Channel(Nil).new
+      resume = Channel(Nil).new
+      done = Channel(Nil).new
+      spawn do
+        begin
+          idx.with_view_leases do
+            idx.with_view_leases { idx.def_map_for(a) }
+            ready.send(nil)
+            resume.receive
+            raise Cooperative::Abort.new
+          end
+        rescue Cooperative::Abort
+          done.send(nil)
+        end
+      end
+      ready.receive
+      held = idx.built_def_map_for?(a).not_nil!
+      active = idx.def_map_for(b)
+      idx.live_map?(held).should be_true
+      idx.live_map?(active).should be_true
+      resume.send(nil)
+      done.receive
+      idx.live_map?(held).should be_false
+      idx.live_map?(active).should be_true
+    end
+  end
+
+  it "keeps a recently queried view hot across a background scan" do
+    with_project({"shard.yml" => "name: x\n", "src/x.cr" => "class X; end", "a.cr" => "class A; end", "b.cr" => "class B; end", "c.cr" => "class C; end"}) do |root|
+      vfs = VFS.new
+      idx = Index.new(project(root), vfs).tap(&.load(workers: 1))
+      idx.max_non_project_views = 2
+      a, b, c = ["a", "b", "c"].map { |name| vfs.id_for(VFS.uri_for(File.join(root, "#{name}.cr"))) }
+      hot = idx.def_map_for(a)
+      begin
+        Cooperative.arm(1.minute) { false }
+        idx.def_map_for(b)
+        idx.def_map_for(c)
+      ensure
+        Cooperative.disarm
+      end
+      idx.built_def_map_for?(a).should be(hot)
+      idx.built_def_map_for?(b).should be_nil
+      idx.built_def_map_for?(c).should_not be_nil
     end
   end
 end

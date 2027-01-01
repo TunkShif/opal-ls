@@ -13,7 +13,7 @@ module Opal::IDE
       return unless want_reopen || want_enum || want_param || want_vis
 
       if want_reopen || want_enum
-        map = @index.def_map_for(@state.id)
+        map = diagnostic_map
         check_reopen_kind_mismatch(map, diags, audit) if want_reopen
         Cooperative.checkpoint
         check_duplicate_enum_members(map, diags, audit) if want_enum

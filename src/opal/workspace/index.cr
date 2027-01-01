@@ -130,9 +130,18 @@ module Opal::Workspace
     # LRU of non-project views with a built DefMap; idle views past
     # `max_non_project_views` have their `def_map` dropped and rebuilt on demand.
     @non_project_lru = [] of View
+    @view_leases = {} of UInt64 => Set(View)
+    getter view_evictions = 0_i64
+    property on_view_evicted : Proc(Semantics::DefMap, Set(FileId), Nil)?
     # Reverse dependency index: files → views whose `files` set includes them.
     @view_deps = {} of FileId => Set(View)
-    property max_non_project_views : Int32 = 12
+    getter max_non_project_views : Int32 = 12
+
+    def max_non_project_views=(limit : Int32) : Nil
+      @max_non_project_views = limit
+      evict_idle_views
+    end
+
     # Session-level cache of declaration-level macro expansions across DefMap rebuilds.
     getter expansion_cache = Semantics::ExpansionCache.new
     property max_expansions : Int32 = Semantics::DefMapBuilder::MAX_EXPANSIONS
@@ -525,37 +534,56 @@ module Opal::Workspace
       end
     end
 
-    private def touch_non_project_view(view : View) : Nil
-      return if view.same?(@project_view) || @max_non_project_views <= 0
-      @non_project_lru.delete(view)
-      @non_project_lru << view
-      evict_idle_views
+    # Request-local leases survive cooperative suspension. Nested requests
+    # on the same fiber share the outer lifetime, including cancellation.
+    def with_view_leases(& : -> T) : T forall T
+      owner = Fiber.current.object_id
+      return yield if @view_leases.has_key?(owner)
+      @view_leases[owner] = Set(View).new
+      begin
+        yield
+      ensure
+        @view_leases.delete(owner)
+        evict_idle_views
+      end
     end
 
-    # Drops DefMaps of idle (no open editor buffer) non-project views past
-    # `max_non_project_views`, oldest first. Prefers evicting loose/nested/
-    # library views before grouped spec views.
-    def evict_idle_views : Nil
+    private def touch_non_project_view(view : View) : Nil
+      return if view.same?(@project_view)
+      @view_leases[Fiber.current.object_id]?.try(&.add(view))
+      # Background diagnostics and warm-up scan many programs. Leave hits
+      # in place and admit new scans at the cold end of the interactive LRU.
+      if Cooperative.relevant?
+        @non_project_lru.unshift(view) unless @non_project_lru.includes?(view)
+      else
+        @non_project_lru.delete(view)
+        @non_project_lru << view
+      end
+      evict_idle_views(view)
+    end
+
+    # The VFS owns open text. A shared dependency must not pin every
+    # program that imports it. Keep the closure for routing and rebuilds.
+    def evict_idle_views(current : View? = nil) : Nil
       return if @max_non_project_views <= 0
       while @non_project_lru.size > @max_non_project_views
-        idx = @non_project_lru.index { |v| !spec_view_instance?(v) && !view_has_open_file?(v) } ||
-              @non_project_lru.index { |v| !view_has_open_file?(v) }
-        break unless idx
-        evicted = @non_project_lru.delete_at(idx)
+        oldest = nil
+        victim = nil
+        @non_project_lru.each_with_index do |view, i|
+          next if view.same?(current) || view.building || @view_leases.each_value.any?(&.includes?(view))
+          oldest ||= i
+          next if @spec_views.each_value.any?(&.same?(view))
+          victim = i
+          break
+        end
+        victim ||= oldest
+        break unless victim
+        evicted = @non_project_lru.delete_at(victim)
+        map = evicted.def_map || next
         evicted.def_map = nil
+        @view_evictions += 1
+        @on_view_evicted.try &.call(map, evicted.files.not_nil!)
       end
-    end
-
-    private def spec_view_instance?(view : View) : Bool
-      @spec_views.each_value.any?(&.same?(view))
-    end
-
-    private def view_has_open_file?(view : View) : Bool
-      files = view.files || return false
-      @vfs.each_open_id do |id|
-        return true if files.includes?(id)
-      end
-      false
     end
 
     private def view_roots(view : View) : Array(FileId)
@@ -1498,6 +1526,7 @@ module Opal::Workspace
         words_total:     words_total,
         rebuilds:        @rebuilds,
         view_stats:      view_stats,
+        view_evictions:  @view_evictions,
         expansion_cache: {
           entries:         @expansion_cache.size,
           total_bytes:     @expansion_cache.total_bytes,

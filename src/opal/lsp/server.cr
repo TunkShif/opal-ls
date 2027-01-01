@@ -351,7 +351,7 @@ module Opal::LSP
     # The index for a request on a document (or a hierarchy item); nil
     # for workspace-wide requests.
     private def request_index(method : String, params : JSON::Any) : Workspace::Index?
-      return nil if indexes.size <= 1
+      return indexes.first? if indexes.size <= 1
       file = if method.starts_with?("typeHierarchy/") && (f = params.dig?("item", "data", "file").try(&.as_i64?))
                FileId.new(f.to_u32)
              elsif uri = params.dig?("textDocument", "uri").try(&.as_s?) || params.dig?("item", "uri").try(&.as_s?)

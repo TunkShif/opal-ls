@@ -80,7 +80,10 @@ module Opal::IDE
     @typings = {} of UInt64 => {Semantics::DefMap, Typing}
     # Published answers can outlive the inference LRU. Keep their reads
     # separately, including clean answers that may acquire a new error.
-    @diagnostic_reads = {} of FileId => {UInt64, Set(Types::Summaries::Read)?}
+    # After eviction, retain just the shared file closure. Summary identities
+    # are engine-local and cannot be compared against a rebuilt program.
+    private alias DiagnosticReads = {UInt64, Set(Types::Summaries::Read)?} | Set(FileId)
+    @diagnostic_reads = {} of FileId => DiagnosticReads
     @typing_created = 0_i64
     @typing_discarded = 0_i64
     @typing_summaries_discarded = 0_i64
@@ -135,7 +138,7 @@ module Opal::IDE
       prev = @scoped[fid]?
       @scoped[fid] = idx
       begin
-        yield
+        idx.with_view_leases { yield }
       ensure
         prev ? (@scoped[fid] = prev) : @scoped.delete(fid)
       end
@@ -222,6 +225,7 @@ module Opal::IDE
       end
 
       i = Workspace::Index.new(project, @vfs)
+      i.on_view_evicted = ->(map : Semantics::DefMap, files : Set(FileId)) { release_typing(map, files) }
       configure.try(&.call(i))
       if load
         unless @indexes.empty?
@@ -406,6 +410,19 @@ module Opal::IDE
       TypeInfo.new(state, bodies(state), typing(state, idx)).tap do |t|
         t.aliases = aliases
         t.stdlib_dir = idx.project.stdlib_dir
+      end
+    end
+
+    # Token and declaration requests can evict a map without ever asking
+    # for another typing. Release its engine at the eviction boundary.
+    private def release_typing(map : Semantics::DefMap, files : Set(FileId)) : Nil
+      pair = @typings.delete(map.object_id) || return
+      engine = pair[1]
+      @typing_discarded += 1
+      @typing_summaries_discarded += engine.summaries.size
+      @diagnostic_reads.each do |reader, source|
+        next if source.is_a?(Set)
+        @diagnostic_reads[reader] = files if source[0] == engine.object_id
       end
     end
 
@@ -781,6 +798,9 @@ module Opal::IDE
                 end
       prune_dead_typings if decls_changed
       affected = [] of FileId
+      @diagnostic_reads.each do |reader, source|
+        affected << reader if reader != state.id && source.is_a?(Set) && source.includes?(state.id)
+      end
       @typings.each_value do |(m, t)|
         next unless @indexes.any?(&.map_contains_file?(m, state.id))
         @typing_selective_invalidations += 1
@@ -790,7 +810,9 @@ module Opal::IDE
           changed_names: changes.try(&.changed_names),
         )
         @typing_summaries_invalidated += dropped.size
-        @diagnostic_reads.each do |reader, (engine, reads)|
+        @diagnostic_reads.each do |reader, source|
+          next if source.is_a?(Set)
+          engine, reads = source
           next if reader == state.id || engine != t.object_id
           affected << reader if !reads || reads.intersects?(dropped)
         end
@@ -874,7 +896,11 @@ module Opal::IDE
           @diagnostic_reads[file] = {identity, nil}
           reads = Set(Types::Summaries::Read).new
           commit = ->(complete : Bool) {
-            @diagnostic_reads[file] = {identity, complete ? reads : nil}
+            # A suspended scan can finish after its map was evicted.
+            source = @diagnostic_reads[file]?
+            if source.is_a?(Tuple) && source[0] == identity
+              @diagnostic_reads[file] = {identity, complete ? reads : nil}
+            end
             nil
           }
         end
