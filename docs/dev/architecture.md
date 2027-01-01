@@ -374,7 +374,16 @@ big tables via `truncated_value`.
   cached summaries so interactive requests never freeze). Complete files set
   `mark_call_facts_complete` only when all bodies fit; `Typing#call_facts`
   is read directly by `References#method_refs` without pinning `Infer`
-  objects or closed files in VFS.
+  objects or closed files in VFS. `opal/perfStats` reports body progress
+  during warm-up and counts aborted slices with no net growth in cached
+  summaries as `stalled_slices`.
+- **Method references** use a bounded per-engine index of up to 2,048
+  file and name searches. A completed scan retains only the current revision
+  and body keys that could supply matching calls. A hit requires the same
+  file revision and all contributing bodies in the engine's call fact cache.
+  Missing or invalidated facts trigger a new scan. Each query compares the
+  live targets against the requested declaration sites, including rename
+  families. Cancellation never marks an unfinished file scan complete.
 
 ### Type definition and range formatting
 

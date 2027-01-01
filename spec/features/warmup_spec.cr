@@ -95,6 +95,7 @@ describe "background warm-up" do
       c.server.warmup_incomplete_bodies.should be > 0
       perf = c.request("opal/perfStats", {} of String => String)
       perf["warmup"]["aborted_slices"].as_i64.should be > 0
+      perf["warmup"]["stalled_slices"].should eq perf["warmup"]["aborted_slices"]
       perf["warmup"]["incomplete_bodies"].as_i64.should be > 0
       u = c.open("src/model.cr")
       refs = c.request("textDocument/references", {textDocument: {uri: u}, position: c.pos("src/model.cr", "name"), context: {includeDeclaration: false}})

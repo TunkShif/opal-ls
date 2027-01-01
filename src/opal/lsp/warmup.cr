@@ -66,6 +66,8 @@ module Opal::LSP
     getter warmup_restarts = 0_i64
     # Bodies aborted by a slice boundary (resumed later).
     getter warmup_aborted_slices = 0_i64
+    # Aborts with no net gain in cached summaries for the current engine.
+    getter warmup_stalled_slices = 0_i64
     getter warmup_incomplete_bodies = 0_i64
     property warmup_slice : Time::Span = SLICE
     property warmup_max_slices : Int32 = MAX_SLICES
@@ -94,6 +96,7 @@ module Opal::LSP
       return unless warmup_enabled? && !indexes.empty?
       @warmup_generation += 1
       @warmup_done = false
+      @warmup_bodies = 0
       @warmup_restarts += 1
       display_file = file ? display_path_for_telemetry(file) : nil
       @warmup_restart_events.shift if @warmup_restart_events.size >= MAX_WARMUP_RESTART_EVENTS
@@ -151,6 +154,7 @@ module Opal::LSP
         bodies:            @warmup_bodies,
         restarts:          @warmup_restarts,
         aborted_slices:    @warmup_aborted_slices,
+        stalled_slices:    @warmup_stalled_slices,
         incomplete_bodies: @warmup_incomplete_bodies,
         recent_restarts:   @warmup_restart_events.map do |ev|
           {
@@ -176,6 +180,7 @@ module Opal::LSP
     private def reset_warmup_perf_telemetry : Nil
       @warmup_restarts = 0_i64
       @warmup_aborted_slices = 0_i64
+      @warmup_stalled_slices = 0_i64
       @warmup_incomplete_bodies = 0_i64
       @warmup_restart_events.clear
       @warmup_slowest_files.clear
@@ -264,6 +269,7 @@ module Opal::LSP
                 busy += elapsed
                 file_busy += elapsed
                 bodies += 1
+                @warmup_bodies = bodies
                 file_done_bodies += 1
               end
             end
@@ -277,7 +283,6 @@ module Opal::LSP
             state.tree.dispose unless opened_state
           end
         end
-        @warmup_bodies = bodies
         @warmup_done = true
         Opal::Memory.trim
         Log.info { "warm-up: #{bodies} bodies in #{files.size} files, #{busy.total_milliseconds.round}ms busy, #{(Time.instant - started).total_milliseconds.round}ms total" }
@@ -301,6 +306,7 @@ module Opal::LSP
                             state : FileState, bodies : IDE::Bodies, offset : UInt32?) : BodyStep
       slices = 0
       loop do
+        cached_before = typing.summaries.size
         Cooperative.arm(@warmup_slice, interval: @warmup_interval) { gen != @warmup_generation || !@state.initialized? }
         begin
           # Call facts only (what a search reads), not the whole Infer:
@@ -311,15 +317,16 @@ module Opal::LSP
           return BodyStep::Done
         rescue Cooperative::Abort
           @warmup_aborted_slices += 1
+          @warmup_stalled_slices += 1 if typing.summaries.size <= cached_before
           slices += 1
           return BodyStep::Incomplete if slices >= @warmup_max_slices
-          # Let the dispatcher serve whatever was queued, then carry on with
-          # this body (its summaries so far stay cached).
-          Fiber.yield
-          return BodyStep::Stale unless gen == @warmup_generation && @state.initialized?
         ensure
           Cooperative.disarm
         end
+        # Release the hook before yielding to interactive work.
+        Fiber.yield
+        return BodyStep::Stale unless gen == @warmup_generation && @state.initialized?
+        return BodyStep::Incomplete if vfs.revision_of(state.id) != state.revision
       end
     end
 

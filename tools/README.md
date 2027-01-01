@@ -71,6 +71,7 @@ physical footprint on macOS (`footprint -p`; RSS printed next to it).
 |---|---|
 | `lsp_bench.py` | quick stdio session against `bin/opal` on this repo: semantic tokens, local definition/references/rename, hover timings |
 | `view_residency.py [--limit N] [--count N] [--hover] [--cycle N]` | Replays Opal probe tabs together, serially and with a shared dependency open. Reports JSON lines with post-GC live bytes, OS memory, maps, typing engines, cache sizes and recent/old tab timings. Use `--cycle 8` to check repeated tab switches and `OPAL_ARGS=--no-cache` for a cold run. |
+| `references.py [--matrix] [--headers-first]` | Pinned Marten search replay with 100 open specs. Reports full-result digests, server phases, queued and post-edit latency. The matrix includes cancellation and all combinations of warm-up and diagnostics. |
 | `soak.py [--specs N] [--searches N]` | index time and memory, memory after opening N specs, references cold/warm, hover p50/p99 while a references search runs, `$/cancelRequest`; prints `EXIT ok/FAIL` for the Phase 10 exit criteria |
 | `warm.py` | Phase 11 criteria: cold vs warm start (persistent cache, temp global dir), first references after the background warm-up vs warm, memory; prints `EXIT ok/FAIL` |
 | `sweep.py [--root DIR] [--seconds S] [--include-full] [--json OUT]` | random-position hover/definition/completion/... over source files: internal errors and timeouts (exit 1), p50/p95/p99/max per method, answers over 300 ms, optional JSON + memory/perf stats |
