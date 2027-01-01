@@ -272,10 +272,16 @@ big tables via `truncated_value`.
 - A failed declaration macro normally marks its enclosing namespace
   incomplete. For static standard-library wrappers and conditional files,
   the builder can defer attribution until the fallback walk has declared
-  the affected namespaces and verified required files. An opaque top-level
-  generator still makes Program overloads uncertain. Crystal can fall back
+  the affected namespaces and verified required files. Crystal can fall back
   to a public top-level overload after an instance or file-private mismatch.
-  Independent return and local restrictions remain checkable.
+- External generators (`run`, `system`, command literals) keep Program
+  incomplete. Opal never executes them. When they are the only gap, native
+  diagnostics check argument mismatches against visible methods and use
+  unique bare calls for return and local restrictions. This assumes the
+  tool does not silently add overloads for unrelated names. A name mentioned
+  in a template, command or argument, an incomplete receiver or include,
+  a missing fallback candidate, or a search limit blocks that exception.
+  Missing methods and partial unions still need complete evidence.
 - `lsp/diagnostics.cr` checks the document revision and program generation
   before publishing diagnostics under the client URI. Once an overlay with
   published syntax errors parses cleanly, the server runs a bounded syntax

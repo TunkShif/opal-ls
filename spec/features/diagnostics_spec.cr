@@ -306,6 +306,46 @@ describe "program overload diagnostics" do
     end
   end
 
+  # Exercise the real prelude, conditional OpenSSL imports and failed
+  # generator cache entries together, as in a server entrypoint.
+  it "publishes and clears unsaved bare-call errors alongside external generators", tags: "slow" do
+    path = "src/demo.cr"
+    source = <<-CR
+      require "http/client"
+      require "./assets"
+      def myf(x : Int32) : Int32
+        x + 1
+      end
+      CR
+    assets = <<-CR
+      module Assets
+        macro load
+          {{ run "generator" }}
+        end
+      end
+      Assets.load
+      {{ system "generator" }}
+      CR
+    files = {"shard.yml" => "name: demo\n", path => source, "src/assets.cr" => assets}
+    with_client(files, real_stdlib: true, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      uri = c.open(path)
+      c.wait_diagnostics
+      c.diagnostics(path).try(&.should be_empty)
+      bad = source.sub(") : Int32", ") : String") + %(\nmyf 233, 233\nmyf "233"\n)
+      [bad, source, bad].each_with_index do |text, i|
+        c.notify("textDocument/didChange", {textDocument: {uri: uri, version: i + 2}, contentChanges: [{text: text}]})
+        c.wait_diagnostics
+        ds = c.diagnostics(path).not_nil!
+        if text == source
+          ds.should be_empty
+        else
+          ds.map(&.["code"].as_s).sort.should eq %w(call.arity call.no_overload type.return_mismatch)
+          ds.select(&.["code"].as_s.starts_with?("call.")).map(&.["range"]["start"]["line"].as_i).sort.should eq [5, 6]
+        end
+      end
+    end
+  end
+
   it "reports an unsaved top-level argument mismatch with the real prelude and clears it on edit", tags: "slow" do
     files = {"shard.yml" => "name: demo\n", "src/demo.cr" => "def double(n : Int32); n * 2; end\n"}
     with_client(files, real_stdlib: true, diagnostics: {enabled: true, debounceMs: 0}) do |c|

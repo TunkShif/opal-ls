@@ -89,8 +89,10 @@ module Opal::IDE
       # An opaque declaration may add overloads or change field types.
       # A lexical restriction on an independent value remains checkable.
       uncertain = map.declarations_incomplete?(ctx.ns) && body.exprs.any? do |e|
-        e.kind.instance_var? || e.kind.class_var? || e.kind.self? ||
-          (e.kind.call? && (!e.receiver || result.resolutions[e.id]?.try(&.uncertainty.incomplete_declarations?)))
+        next true if e.kind.instance_var? || e.kind.class_var? || e.kind.self?
+        next false unless e.kind.call?
+        next result.resolutions[e.id]?.try(&.uncertainty.incomplete_declarations?) if e.receiver
+        !known_program_value?(e, body, result, map, table)
       end
       if return_node && uncertain
         audit.record(RuleEvidence::Incomplete, RULE_RETURN_MISMATCH, "type.incomplete_body")
@@ -118,13 +120,37 @@ module Opal::IDE
                         map[ns].members[name]?.try(&.find { |s| s.item.kind.instance_var? && !s.item.initializer? && !s.item.origin.assigned_or_param? }).try(&.item.detail)
                       end
         next unless restriction
-        if (uncertain && !value.kind.literal?) || (!target.binding && map.declarations_incomplete?(ns))
+        if (uncertain && !independent_value?(value, body, result, map, table)) || (!target.binding && map.declarations_incomplete?(ns))
           audit.record(RuleEvidence::Incomplete, RULE_ASSIGN_MISMATCH, "type.incomplete_body")
           next
         end
         expected = Types::TypeExprParser.parse(restriction, table, ns, ctx.scope(table), signature_self, file: @state.id)
         check_compatibility(result.type_of(value_id), expected, value.range, value.kind.literal? ? value.syntax : nil, RULE_ASSIGN_MISMATCH, diags, audit)
       end
+    end
+
+    # Program may have a gap even when a single visible def matches.
+    # A unique target alone does not prove coverage of union arguments.
+    private def known_program_value?(expr, body, result, map, table) : Bool
+      ctx = result.ctx
+      return false unless ctx.ns == Semantics::DefMap::PROGRAM
+      name = expr.name || return false
+      resolution = result.resolutions[expr.id]? || return false
+      return false unless resolution.kind.unique?
+      candidate = resolution.candidates.first
+      return false unless candidate.compat.compatible? && candidate.structural.compatible?
+      return false if candidate.arg_types.any? { |id| table[id].kind.union? || incomplete_type?(id, table) }
+      known_implicit_dispatch?(expr, name, ctx.ns, resolution, body, ctx.self_type, map, table)
+    end
+
+    # An unrelated unresolved call in the same file need not invalidate a
+    # local initializer built entirely from literals and checked bare calls.
+    private def independent_value?(expr, body, result, map, table, depth = 0) : Bool
+      return true if expr.kind.literal?
+      return false if depth > 6 || !expr.kind.call? || expr.receiver || expr.block
+      return false unless known_program_value?(expr, body, result, map, table)
+      expr.children.all? { |id| independent_value?(body.expr(id), body, result, map, table, depth + 1) } &&
+        expr.named_args.all? { |_, id| independent_value?(body.expr(id), body, result, map, table, depth + 1) }
     end
 
     private def incomplete_type?(id : Types::TyId, table : Types::TypeTable, depth = 0) : Bool

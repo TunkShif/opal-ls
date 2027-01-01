@@ -1008,7 +1008,7 @@ describe "top-level overload evidence" do
     end
   end
 
-  it "keeps independent restrictions while abstaining on opaque dispatch and fields" do
+  it "checks known program methods but abstains on incomplete receiver declarations and fields" do
     src = <<-CR
       module Generator
         macro load
@@ -1022,6 +1022,8 @@ describe "top-level overload evidence" do
       local : Int32 = "bad"
       class Partial
         Generator.load
+        def observe(x : Int32); end
+        def check; observe("bad"); end
         @field : Int32
         def initialize; @field = "bad"; end
         def wrong : Int32; "bad"; end
@@ -1031,9 +1033,123 @@ describe "top-level overload evidence" do
     with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
       result = diag_for(s, root, "src/app.cr")
       result.diagnostics.map(&.code).sort.should eq [
-        "type.assign_mismatch", "type.assign_mismatch", "type.return_mismatch", "type.return_mismatch",
+        "call.no_overload", "type.assign_mismatch", "type.assign_mismatch", "type.return_mismatch", "type.return_mismatch",
       ]
       result.audit.incomplete_reasons["calls.implicit_dispatch"].should be > 0
+    end
+  end
+
+  it "checks visible argument shapes across external generators without assuming missing methods" do
+    [%({{ run "generator" }}), %({{ system "generator" }}), "{{ `generator` }}"].each do |generator|
+      src = <<-CR
+        #{generator}
+        def accept(x : Int32); end
+        def paint(*, color); end
+        def ping; end
+        accept 1, 2
+        ::accept "bad"
+        paint()
+        ping(extra: 1)
+        accept 1
+        unknown_method(2)
+        def wrapper(x); accept(x); end
+        class Example
+          def helper(x : Int32); end
+          def run
+            helper("bad")
+            accept("bad")
+          end
+        end
+        CR
+      with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+        result = diag_for(s, root, "src/app.cr")
+        result.diagnostics.map(&.code).sort.should eq %w(call.arity call.missing_named_arg call.no_overload call.no_overload call.no_overload call.unknown_named_arg)
+      end
+    end
+  end
+
+  it "abstains on overloads mentioned in generator input and preserves unrelated diagnostics" do
+    src = <<-CR
+      def accept(x : Int32); end
+      def paint(x : Int32); end
+      def check(x : Int32); end
+      macro emit(name)
+        {{ run "generator", name }}
+      end
+      emit("paint")
+      {{ system("printf 'def accept(x : String); end'") }}
+      accept("ok")
+      paint("ok")
+      check("bad")
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      2.times do |i|
+        s.primary_index.invalidate_maps if i > 0
+        result = diag_for(s, root, "src/app.cr")
+        result.diagnostics.map(&.code).should eq ["call.no_overload"]
+        result.diagnostics.first.message.should contain("'check'")
+      end
+      s.primary_index.expansion_cache.hits.should be >= 2
+    end
+  end
+
+  it "checks restrictions on uniquely resolved calls but abstains on unknown dispatch" do
+    src = <<-CR
+      {{ run "generator" }}
+      def number : Int32; 1; end
+      def wrong : String; number; end
+      def uncertain : String; generated; 1; end
+      generated_call(1)
+      local : String = number
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      result = diag_for(s, root, "src/app.cr")
+      result.diagnostics.map(&.code).sort.should eq %w(type.assign_mismatch type.return_mismatch)
+      result.audit.incomplete_reasons["type.incomplete_body"].should be > 0
+    end
+  end
+
+  it "abstains on truncated families, incomplete includes and visible fallback overloads" do
+    overloads = (1..Types::CallResolver::MAX_CANDIDATES).map do |i|
+      "class Input#{i}; end\ndef accept(x : Input#{i}); end"
+    end
+    src = <<-CR
+      {{ run "generator" }}
+      #{overloads.join("\n")}
+      def accept(x : String); end
+      accept("ok")
+      def helper(x : String); end
+      class Wrapper
+        def helper(x : Int32); end
+        def run; helper("ok"); end
+      end
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      diag_for(s, root, "src/app.cr").diagnostics.should be_empty
+    end
+
+    src = <<-CR
+      {{ run "generator" }}
+      module Extensions
+        {{ run "other" }}
+      end
+      include Extensions
+      def accept(x : Int32); end
+      accept("ok")
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      diag_for(s, root, "src/app.cr").diagnostics.should be_empty
+    end
+  end
+
+  it "keeps conditional declarations uncertain alongside external generators in either order" do
+    generator = %({{ run "generator" }})
+    conditional = %({% if env("FEATURE") %}def accept(x : String); end{% end %})
+    [{generator, conditional}, {conditional, generator}].each do |first, last|
+      src = %(def accept(x : Int32); end\n#{first}\n#{last}\naccept("bad"))
+      with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+        diag_for(s, root, "src/app.cr").diagnostics.should be_empty
+      end
     end
   end
 

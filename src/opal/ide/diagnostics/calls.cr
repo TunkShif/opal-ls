@@ -169,10 +169,10 @@ module Opal::IDE
         end
 
         # A bare call can fall back from self to Program. Only diagnose
-        # mismatches when resolution covered every possible declaration.
+        # mismatches after checking both visible families and fallback paths.
         unless recv_t
           next unless call_res.kind.name_only? || (call_res.coverage.partial? && !call_res.candidates.empty?)
-          unless complete_implicit_dispatch?(e, name, caller_ns, call_res, body, res.ctx.self_type, map, table)
+          unless known_implicit_dispatch?(e, name, caller_ns, call_res, body, res.ctx.self_type, map, table)
             audit.record(RuleEvidence::Incomplete, RULE_CALL_ARITY, "calls.implicit_dispatch")
             next
           end
@@ -228,7 +228,7 @@ module Opal::IDE
         # 3. Name exists on receiver, but no overload matched (`call.arity` / named / `call.no_overload`).
         if call_res.kind.name_only?
           next unless want_arity || want_unknown_named || want_missing_named || want_no_overload
-          if !call_res.coverage.partial? || !call_res.uncertainty.none?
+          if recv_t && (!call_res.coverage.partial? || !call_res.uncertainty.none?)
             audit.record(RuleEvidence::Incomplete, RULE_CALL_ARITY, "calls.#{call_res.uncertainty.to_s.underscore}")
             next
           end
@@ -315,11 +315,24 @@ module Opal::IDE
     # Crystal can retry lookup in Program after a failed instance or
     # file-private match. Blocks can also rebind self through `with ... yield`.
     # Require all visible declarations to be represented in the resolution.
-    private def complete_implicit_dispatch?(e, name, caller_ns, resolution, body, self_type, map, table) : Bool
+    private def known_implicit_dispatch?(e, name, caller_ns, resolution, body, self_type, map, table) : Bool
       program = Semantics::DefMap::PROGRAM
       family = resolution.family
       return false if family.empty? || family.any? { |m| !m.site.item.kind.def? }
-      return false if map.declarations_incomplete?(program) || has_method_missing?(map, program, class_side: false)
+      return false if has_method_missing?(map, program, class_side: false)
+      if map.declarations_incomplete?(program)
+        # External tools could emit arbitrary code. Check visible defs only,
+        # never absence or partial union coverage. A different failure or a
+        # truncated overload search still makes this evidence unusable.
+        return false unless map.unrelated_program_generators?(name)
+        return false unless resolution.kind.name_only? || (resolution.kind.unique? && !resolution.coverage.partial?)
+        return false if family.size > Types::CallResolver::MAX_CANDIDATES
+        unless resolution.uncertainty.none?
+          return false unless resolution.uncertainty.incomplete_declarations? && family.all? { |m| m.owner == program }
+        end
+      elsif !resolution.coverage.partial? || !resolution.uncertainty.none?
+        return false
+      end
       represented = ->(site : Semantics::Site) { family.any? { |m| m.site.item.same?(site.item) } }
       return false unless map.lookup_member(program, name).all? do |site|
                             (site.item.visibility.private? && site.file != @state.id) || represented.call(site)
