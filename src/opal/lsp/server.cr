@@ -1,5 +1,6 @@
 require "log"
 require "./transport"
+require "./inbox"
 require "./json_rpc"
 require "./job"
 require "./progress"
@@ -131,13 +132,21 @@ module Opal::LSP
       @session.indexes_touching(file)
     end
 
+    @inbox : Inbox?
+
     def run : Int32
+      inbox = @inbox = Inbox.new(@transport, ->(path : String) { vfs.canonical_uri(path) })
       while @state != State::Exited
-        body = @transport.read
-        break if body.nil?
-        dispatch(body)
+        entry = inbox.receive || break
+        if entry.is_a?(ResponseError)
+          @transport.write(JsonRpc.error(nil, entry.code, entry.message || ""))
+        else
+          dispatch(entry)
+        end
       end
       @exit_code || 1
+    ensure
+      @inbox = nil
     end
 
     # Pending server-to-client request waiters (e.g. `window/workDoneProgress/create`).
@@ -150,6 +159,10 @@ module Opal::LSP
         @transport.write(JsonRpc.error(nil, ex.code, ex.message || ""))
         return
       end
+      dispatch(msg)
+    end
+
+    private def dispatch(msg : Message) : Nil
       if msg.response?
         if (id = msg.id) && (ch = @pending_requests.delete(id))
           ch.send(msg.error.nil?)
@@ -200,7 +213,13 @@ module Opal::LSP
       phases = meta ? nil : PhaseTimer::Phases.new
       started = Time.instant
       result = if p = phases
-                 PhaseTimer.track(p) { request(method, msg.params) }
+                 PhaseTimer.track(p) do
+                   if (inbox = @inbox) && @state.initialized?
+                     inbox.foreground(msg) { request(method, msg.params) }
+                   else
+                     request(method, msg.params)
+                   end
+                 end
                else
                  request(method, msg.params)
                end
@@ -550,6 +569,8 @@ module Opal::LSP
         job.checkpoint
       elsif Cooperative.relevant?
         Cooperative.checkpoint_now
+      else
+        @inbox.try(&.build_checkpoint)
       end
     end
 
