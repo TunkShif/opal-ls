@@ -70,6 +70,16 @@ describe RequireResolver do
 end
 
 describe Index do
+  it "preserves word hashes through suffixes, non-ASCII and broken input" do
+    inputs = ["", "1abc?=a=Z__9! _x_9 xyz!!", "éfoo?😀𐍈bar1=あ_A", "x\0y", String.new(Bytes[97, 255, 98]),
+              String.new(Bytes.new(256) { |i| i.to_u8 }), File.read(__FILE__)]
+    inputs.each do |text|
+      expected = Set(UInt64).new
+      text.scrub.scan(/[A-Za-z_][A-Za-z0-9_]*[?!=]?/) { |m| expected << StableHash.hash(m[0]) }
+      Index.words(text).should eq expected
+    end
+  end
+
   it "indexes workspace files and their require closure" do
     with_project({
       "shard.yml"                => "name: app",

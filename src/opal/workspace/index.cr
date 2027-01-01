@@ -1427,11 +1427,28 @@ module Opal::Workspace
       true
     end
 
-    WORD = /[A-Za-z_][A-Za-z0-9_]*[?!=]?/
-
+    # Same ASCII candidates as /[A-Za-z_][A-Za-z0-9_]*[?!=]?/.
+    # Non-ASCII and malformed bytes delimit words. Hash slices in place
+    # so each keystroke avoids allocating a match and string per word.
     def self.words(text : String) : Set(UInt64)
       set = Set(UInt64).new
-      text.scrub.scan(WORD) { |m| set << StableHash.hash(m[0]) }
+      bytes = text.to_slice
+      i = 0
+      while i < bytes.size
+        first = bytes[i].unsafe_chr
+        i += 1
+        next unless first.ascii_letter? || first == '_'
+        start = i - 1
+        while i < bytes.size
+          c = bytes[i].unsafe_chr
+          unless c.ascii_alphanumeric? || c == '_'
+            i += 1 if c.in?('?', '!', '=')
+            break
+          end
+          i += 1
+        end
+        set << StableHash.hash(bytes[start, i - start])
+      end
       set
     end
 
