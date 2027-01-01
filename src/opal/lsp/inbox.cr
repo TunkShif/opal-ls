@@ -148,7 +148,9 @@ module Opal::LSP
     end
 
     def foreground(msg : Message, &)
-      return yield unless replaceable?(msg)
+      # A workspace query is an ordering barrier across documents. Only
+      # an explicit cancellation may supersede it, never a later prefix.
+      return yield unless replaceable?(msg) || msg.method == "workspace/symbol"
       @foreground = msg
       begin
         fill
@@ -163,9 +165,9 @@ module Opal::LSP
       end
     end
 
-    # Called only at the builder's throttled statement boundaries. Never
-    # yield from an inference or summary checkpoint.
-    def build_checkpoint : Nil
+    # Called at throttled declaration boundaries or after collecting all
+    # symbol candidates. Never yield from an inference or summary checkpoint.
+    def foreground_checkpoint : Nil
       return unless @owner.same?(Fiber.current)
       if msg = @foreground
         Fiber.yield

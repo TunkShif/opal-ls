@@ -16,6 +16,24 @@ private def change_message(uri, version, text)
 end
 
 describe Inbox do
+  it "honors explicit symbol cancellation without superseding other queries or dispatching edits" do
+    input = framed_input([
+      {id: 1, method: "workspace/symbol", params: {query: "w"}},
+      {id: 2, method: "workspace/symbol", params: {query: "wi"}},
+      {method: "$/cancelRequest", params: {id: 1}},
+      change_message("file:///tmp/example.cr", 2, "class Window; end"),
+    ])
+    inbox = Inbox.new(Transport.new(input, IO::Memory.new))
+    Fiber.yield
+    first = inbox.receive.as(Message)
+    error = expect_raises(ResponseError) { inbox.foreground(first) { fail "cancelled search started" } }
+    error.code.should eq ErrorCode::RequestCancelled
+    second = inbox.receive.as(Message)
+    inbox.foreground(second) { second.params["query"].as_s }.should eq "wi"
+    inbox.receive.as(Message).method.should eq "$/cancelRequest"
+    inbox.receive.as(Message).method.should eq "textDocument/didChange"
+  end
+
   it "combines adjacent versions without crossing requests, files or lifecycle events" do
     path = "file:///tmp/change.cr"
     other = "file:///tmp/other.cr"
@@ -70,7 +88,7 @@ describe Inbox do
         writer.close
         deadline = Time.instant + 2.seconds
         while Time.instant < deadline
-          inbox.build_checkpoint
+          inbox.foreground_checkpoint
         end
       end
     end

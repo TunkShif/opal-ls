@@ -570,7 +570,7 @@ module Opal::LSP
       elsif Cooperative.relevant?
         Cooperative.checkpoint_now
       else
-        @inbox.try(&.build_checkpoint)
+        @inbox.try(&.foreground_checkpoint)
       end
     end
 

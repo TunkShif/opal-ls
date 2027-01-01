@@ -121,7 +121,10 @@ module Opal::LSP
 
     private def workspace_symbol(params : JSON::Any) : Array(WorkspaceSymbol)
       query = params["query"]?.try(&.as_s) || ""
-      @session.workspace_symbols(query).compact_map do |s|
+      symbols = @session.workspace_symbols(query)
+      # Let the reader deliver cancellations before loading line indexes.
+      @inbox.try(&.foreground_checkpoint)
+      symbols.compact_map do |s|
         loc = location_json(s.location) || next
         WorkspaceSymbol.new(s.name, SYMBOL_KINDS[s.kind], s.container, loc)
       end
