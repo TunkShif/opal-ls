@@ -166,7 +166,7 @@ module Opal::IDE
       end
 
       node = @state.tree.node_at(call.range.start, call.range.end, named: true)
-      if node && node.has_error?
+      if node && incomplete_call_syntax?(node)
         audit.record(RuleEvidence::Incomplete, RULE_MACRO_ARITY, "macro_call.syntax_error")
         return
       end

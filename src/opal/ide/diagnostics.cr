@@ -203,6 +203,26 @@ module Opal::IDE
 
     # -- Tier 1A: Syntax errors (`syntax.error`) ------------------------------
 
+    # Recovery can put an unfinished argument beside a clean call, or
+    # beside an enclosing statement ending at that call (x = obj.f :).
+    # Only horizontal whitespace may separate the call from the error.
+    private def incomplete_call_syntax?(node : Syntax::Node) : Bool
+      return true if node.has_error?
+      return false unless @state.tree.has_error?
+      stop = node.end_byte
+      loop do
+        if sibling = node.next_sibling
+          return false unless sibling.error? || sibling.missing?
+          return false if sibling.start_byte < stop
+          return (stop...sibling.start_byte).all? do |i|
+            @state.text.byte_at(i.to_i).in?(32, 9)
+          end
+        end
+        node = node.parent || return false
+        return false unless node.end_byte == stop
+      end
+    end
+
     private def check_syntax(diags : Array(Diagnostic), audit : DiagnosticAudit) : Nil
       tree = @state.tree
       seen_lines = Set(UInt32).new

@@ -146,8 +146,7 @@ module Opal::IDE
           audit.record(RuleEvidence::Incomplete, RULE_CALL_ARITY, "calls.lazy_default")
           next
         end
-        # Skip calls on nodes that have CST syntax errors.
-        if (cst = @state.tree.node_at(e.range.start, e.range.end, named: true)) && cst.has_error?
+        if (cst = @state.tree.node_at(e.range.start, e.range.end, named: true)) && incomplete_call_syntax?(cst)
           audit.record(RuleEvidence::Incomplete, RULE_CALL_UNDEFINED_METHOD, "calls.syntax_error")
           next
         end

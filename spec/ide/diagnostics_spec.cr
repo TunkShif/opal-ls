@@ -1234,3 +1234,37 @@ describe "resuming diagnostic checks" do
     end
   end
 end
+
+describe "unfinished call arguments" do
+  it "abstains on adjacent recovery nodes for methods and macros" do
+    definitions = <<-CR
+      class Env
+        macro add_env(name); end
+        def self.add(name); end
+      end
+      CR
+    ["Env.add_env", "Env.add", "x = Env.add"].each do |call|
+      [":", "(", "@"].each do |token|
+        source = "#{definitions}\n#{call} \t#{token}\n"
+        with_diag_project({"src/app.cr" => source}, PRELUDE_FILES) do |s, root|
+          result = diag_for(s, root, "src/app.cr")
+          result.diagnostics.map(&.code).should eq ["syntax.error"]
+          reason = call == "Env.add_env" ? "macro_call.syntax_error" : "calls.syntax_error"
+          result.audit.incomplete_reasons[reason].should be > 0
+        end
+      end
+    end
+  end
+
+  it "retains arity errors across statement boundaries" do
+    {"macro add_env(name); end" => "macro.arity", "def self.add_env(name); end" => "call.arity"}.each do |decl, code|
+      ["", "\n:", "; :"].each do |suffix|
+        source = "class Env\n  #{decl}\nend\nEnv.add_env#{suffix}\n"
+        with_diag_project({"src/app.cr" => source}, PRELUDE_FILES) do |s, root|
+          result = diag_for(s, root, "src/app.cr")
+          result.diagnostics.map(&.code).should contain(code)
+        end
+      end
+    end
+  end
+end
