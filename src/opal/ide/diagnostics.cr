@@ -94,7 +94,16 @@ module Opal::IDE
       @options : DiagnosticsOptions = DiagnosticsOptions.new,
       @bodies : Types::Bodies? = nil,
       @typing : Typing? = nil,
+      @reads : Set(Types::Summaries::Read)? = nil,
     )
+    end
+
+    getter? complete_reads = true
+
+    private def infer_for_diagnostics(typing : Typing, body : HIR::Body) : Types::InferResult
+      result = typing.infer_body(@state, body, collect_reads: @reads)
+      @complete_reads = false unless result.complete?
+      result
     end
 
     private def resolve_bodies : Types::Bodies

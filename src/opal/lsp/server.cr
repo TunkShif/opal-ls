@@ -743,7 +743,7 @@ module Opal::LSP
         edited(state.id, res.decls_changed, cancel_all_jobs: res.decls_changed || !res.def_changes.nil?,
           reason: res.reason.snake_name, detail: res.detail)
       end
-      schedule_native_diagnostics(state)
+      schedule_updated_diagnostics(res)
       Log.debug { "didOpen #{state.uri} v#{state.version} (#{state.text.bytesize} bytes)" }
     end
 
@@ -766,11 +766,7 @@ module Opal::LSP
         reason: res.reason.snake_name,
         detail: res.detail,
       )
-      if res.decls_changed || !res.def_changes.nil?
-        reschedule_open_native_diagnostics
-      else
-        schedule_native_diagnostics(state)
-      end
+      schedule_updated_diagnostics(res)
       Log.debug do
         ranges = state.tree.changed_ranges.try(&.join(", ")) || "full"
         reason_str = res.detail ? "#{res.reason.snake_name}(#{res.detail})" : res.reason.snake_name
@@ -793,7 +789,7 @@ module Opal::LSP
           reason: res.reason.snake_name,
           detail: res.detail,
         )
-        reschedule_open_native_diagnostics if res.decls_changed || !res.def_changes.nil?
+        schedule_updated_diagnostics(res)
       end
     end
 

@@ -163,6 +163,21 @@ module Opal::LSP
       publish_native(key, vfs.client_uri(file_id), [] of Diagnostic)
     end
 
+    # A body-only change can affect an untouched caller. Scheduling the
+    # caller bumps its generation even when its document version is unchanged.
+    private def schedule_updated_diagnostics(update : IDE::UpdateResult) : Nil
+      if update.decls_changed || update.def_changes
+        reschedule_open_native_diagnostics
+        return
+      end
+      update.state.try { |state| schedule_native_diagnostics(state) }
+      update.affected_diagnostics.each do |file|
+        if (reader = vfs.file_by_id?(file)) && reader.overlay?
+          schedule_native_diagnostics(reader)
+        end
+      end
+    end
+
     # Bumps program generation and re-evaluates all open overlays (or clears
     # all published native diagnostics when `diagnostics.enabled` is false).
     private def reschedule_open_native_diagnostics : Nil

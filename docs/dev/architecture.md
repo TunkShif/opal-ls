@@ -243,6 +243,10 @@ big tables via `truncated_value`.
   path, ivar) → candidate files (word index ∩ program) → exact or
   possible references; `rename_plan` (override family, refusals);
   incoming calls group exact references by enclosing def.
+- Cached calls keep declaration sites so target locations follow edits.
+  They retain summary reads independently of the body result cache.
+  Invalidation drops dependent calls and their file completeness markers.
+  Warm-up can certify a file only when every body has complete cached facts.
 - The main program takes precedence. Spec helpers and optional source
   files join the spec program when its require closure includes them.
   Otherwise, source files with one enclosing secondary entry share its
@@ -252,13 +256,18 @@ big tables via `truncated_value`.
   when they have the same source range. The audit probe counts accepted,
   rejected and incomplete evidence per run.
 - `lsp/diagnostics.cr` checks the document revision and program generation
-  before publishing diagnostics under the client URI.
+  before publishing diagnostics under the client URI. The session tracks
+  summary reads for open overlays, including clean diagnostic passes.
+  Body edits reschedule affected readers at their existing document version.
+  Incomplete inference makes the reader sensitive to any edit in its view.
   `IDE::CodeActions` computes byte-range edits and
   `lsp/code_actions.cr` converts them to client positions.
 - `lsp/job.cr` (Phase 10): references/rename/incoming calls run as
   jobs on fibers; `References` calls a checkpoint per candidate file and
   body (cancel, budget, `Fiber.yield`). Cancelled by `$/cancelRequest`,
-  by edits of files the job read, and by any declaration edit.
+  by edits of files the job read, and by any declaration edit. A suspended
+  rename is also cancelled on indirect edits because its collected changes
+  can depend on summaries outside the set of search candidates.
 
 ### Multi-root
 

@@ -75,7 +75,7 @@ module Opal::IDE
       typing = resolve_typing
       map = typing.def_map
       table = typing.table
-      result = typing.infer_body(@state, body)
+      result = infer_for_diagnostics(typing, body)
       ctx = result.ctx
       receiver = table[ctx.self_type]
       signature_self = receiver.kind.metaclass? ? receiver.args[0] : ctx.self_type

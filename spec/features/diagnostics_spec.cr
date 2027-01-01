@@ -261,3 +261,44 @@ describe "program overload diagnostics" do
     end
   end
 end
+
+describe "cross-file diagnostic dependencies" do
+  it "refreshes untouched callers on overlay open, return changes and disk reversion" do
+    source = "class Circle\n  def area; 123; end\nend\n"
+    corrected = source.sub("123", %("a"))
+    files = {
+      "shard.yml"     => "name: demo\ntargets:\n  demo:\n    main: src/app.cr\n",
+      "src/app.cr"    => "require \"./circle\"\nCircle.new.area.upcase\n",
+      "src/circle.cr" => source,
+    }
+    [0, 20].each do |delay|
+      with_client(files, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: delay}) do |c|
+        app = c.open("src/app.cr")
+        uri = c.uri("src/circle.cr")
+        check = ->(error : Bool) do
+          c.wait_diagnostics
+          published = c.notifications("textDocument/publishDiagnostics").select { |n| n["uri"] == app }
+          published.last["version"].as_i64.should eq 1
+          codes = published.last["diagnostics"].as_a.map(&.["code"].as_s)
+          codes.should eq(error ? ["call.undefined_method"] : [] of String)
+        end
+        check.call(true)
+        c.notify("textDocument/didOpen", {textDocument: {uri: uri, languageId: "crystal", version: 1, text: corrected}})
+        check.call(false)
+        c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 2}, contentChanges: [{text: source}]})
+        check.call(true)
+        c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 3}, contentChanges: [{text: corrected}]})
+        check.call(false)
+        c.notify("textDocument/didClose", {textDocument: {uri: uri}})
+        check.call(true)
+        File.write(File.join(c.root, "src/circle.cr"), corrected)
+        c.notify("workspace/didChangeWatchedFiles", {changes: [{uri: uri, type: 2}]})
+        check.call(false)
+        File.delete(File.join(c.root, "src/circle.cr"))
+        c.notify("workspace/didChangeWatchedFiles", {changes: [{uri: uri, type: 3}]})
+        c.wait_diagnostics
+        c.diagnostics("src/app.cr").not_nil!.map(&.["code"].as_s).should contain("workspace.unresolved_require")
+      end
+    end
+  end
+end

@@ -296,3 +296,30 @@ describe IDE::Session do
     end
   end
 end
+
+describe "diagnostic dependencies" do
+  it "keeps only affected readers after their inference results leave the cache" do
+    model = "class Circle\n  def area; 123; end\nend\n"
+    app = "require \"./model\"\nrequire \"./other\"\nCircle.new.area.upcase\n"
+    other = (0..Types::Engine::MAX_RESULTS).map { |i| "def unrelated_#{i}; 42; end" }.join('\n')
+    with_session_project({
+      "shard.yml"    => "name: demo\ntargets:\n  demo:\n    main: src/app.cr\n",
+      "src/model.cr" => model,
+      "src/app.cr"   => app,
+      "src/other.cr" => other,
+    }, PRELUDE_FILES) do |root, project|
+      session = IDE::Session.new(project)
+      source = VFS.uri_for(File.join(root, "src/model.cr"))
+      session.open(source, model)
+      state = session.open(VFS.uri_for(File.join(root, "src/app.cr")), app).state.not_nil!
+      unrelated = session.open(VFS.uri_for(File.join(root, "src/other.cr")), other).state.not_nil!
+      session.typing(state).infer_body(state, session.bodies(state).file_body)
+      session.diagnostics(state).diagnostics.map(&.code).should eq ["call.undefined_method"]
+      session.diagnostics(unrelated)
+      session.typing(state).memory_stats[:results_total].should eq Types::Engine::MAX_RESULTS
+      update = session.change(source, model.sub("123", %("s")))
+      update.affected_diagnostics.should eq [state.id]
+      session.diagnostics(state).diagnostics.should be_empty
+    end
+  end
+end

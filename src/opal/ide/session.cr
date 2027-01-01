@@ -28,7 +28,8 @@ module Opal::IDE
     detail : String?,
     removed : Bool = false,
     reverted : Bool = false,
-    reused_on_open : Bool = false
+    reused_on_open : Bool = false,
+    affected_diagnostics : Array(FileId) = [] of FileId
 
   # Protocol-free document highlight entry (byte range + read/write flag).
   record HighlightInfo, range : TextRange, write : Bool
@@ -77,6 +78,9 @@ module Opal::IDE
     # Typing state per DefMap (one per program view): a new map
     # (declarations changed) means a fresh type table and caches.
     @typings = {} of UInt64 => {Semantics::DefMap, Typing}
+    # Published answers can outlive the inference LRU. Keep their reads
+    # separately, including clean answers that may acquire a new error.
+    @diagnostic_reads = {} of FileId => {UInt64, Set(Types::Summaries::Read)?}
     @typing_created = 0_i64
     @typing_discarded = 0_i64
     @typing_summaries_discarded = 0_i64
@@ -300,6 +304,7 @@ module Opal::IDE
       closed_text = @vfs.file?(uri).try(&.text)
       @vfs.close(uri, reload: false)
       closed_id = @vfs.id_for(uri)
+      @diagnostic_reads.delete(closed_id)
       @body_cache.evict(closed_id)
       @typing_sources.evict_file(closed_id)
       if @indexes.empty?
@@ -775,16 +780,22 @@ module Opal::IDE
                   Semantics::DefMapBuilder::DefChanges.new(merged_removed, merged_names)
                 end
       prune_dead_typings if decls_changed
+      affected = [] of FileId
       @typings.each_value do |(m, t)|
         next unless @indexes.any?(&.map_contains_file?(m, state.id))
         @typing_selective_invalidations += 1
-        @typing_summaries_invalidated += t.invalidate_summaries(
+        dropped = t.invalidate_summary_reads(
           state.id,
           removed_items: changes.try(&.removed_items),
           changed_names: changes.try(&.changed_names),
         )
+        @typing_summaries_invalidated += dropped.size
+        @diagnostic_reads.each do |reader, (engine, reads)|
+          next if reader == state.id || engine != t.object_id
+          affected << reader if !reads || reads.intersects?(dropped)
+        end
       end
-      UpdateResult.new(state, state.id, decls_changed, changes, reason, detail)
+      UpdateResult.new(state, state.id, decls_changed, changes, reason, detail, affected_diagnostics: affected)
     end
 
     private def navigation(state : FileState, idx : Workspace::Index) : Navigation
@@ -850,7 +861,14 @@ module Opal::IDE
       if options.enabled && options.max_tier >= 4
         # A diagnostic scan visits every method. Keep its HIR transient as
         # in workspace warm-up, while sharing the view's inference results.
-        Diagnostics.new(state, idx, options, typing: typing(state, idx)).run
+        engine = typing(state, idx)
+        reads = state.overlay? ? Set(Types::Summaries::Read).new : nil
+        scan = Diagnostics.new(state, idx, options, typing: engine, reads: reads)
+        result = scan.run
+        if reads
+          @diagnostic_reads[state.id] = {engine.object_id, scan.complete_reads? ? reads : nil}
+        end
+        result
       else
         Diagnostics.new(state, idx, options).run
       end

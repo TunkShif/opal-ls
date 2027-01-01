@@ -308,13 +308,15 @@ module Opal::Types
     # `@results` so query order cannot poison later requests. The summaries it
     # read are kept with it: an edit that drops one of them drops the result
     # (`#invalidate_summaries`), even in a file this one only calls into.
-    def infer_body(state : FileState, body : HIR::Body) : Types::InferResult
+    def infer_body(state : FileState, body : HIR::Body, *, collect_reads : Set(Summaries::Read)? = nil) : Types::InferResult
       key = {state.id, state.revision, {body.range, body.method_body?}}
       if cached = @results.delete(key)
         @results[key] = cached
+        collect_reads.try &.concat(@result_reads[key])
         return cached
       end
       inf, reads, status = @summaries.open_scope { run(state, body) }
+      collect_reads.try &.concat(reads)
       merged_status = inf.completion_status.merge(status)
       inf.completion_status = merged_status
       res = inf.to_result
@@ -804,6 +806,14 @@ module Opal::Types
       removed_items : Enumerable(UInt64)? = nil,
       changed_names : Enumerable(String)? = nil,
     ) : Int32
+      invalidate_summary_reads(file, removed_items, changed_names).size
+    end
+
+    def invalidate_summary_reads(
+      file : FileId,
+      removed_items : Enumerable(UInt64)? = nil,
+      changed_names : Enumerable(String)? = nil,
+    ) : Set(Summaries::Read)
       @fingerprints.delete(file)
       dropped = @summaries.invalidate_file(file, removed_items: removed_items, changed_names: changed_names)
       if !dropped.empty? && !@result_reads.empty?
@@ -817,7 +827,7 @@ module Opal::Types
         @expansions.clear
       end
       invalidate_call_facts(dropped, changed_names) unless dropped.empty? && (changed_names.nil? || changed_names.empty?)
-      dropped.size
+      dropped
     end
 
     private def invalidate_call_facts(dropped : Set(Summaries::Read), changed_names : Enumerable(String)?) : Nil

@@ -155,7 +155,7 @@ module Opal::IDE
       want_priv : Bool,
       want_prot : Bool,
     ) : Nil
-      res = typing.infer_body(@state, body)
+      res = infer_for_diagnostics(typing, body)
       unless res.complete?
         audit.record(RuleEvidence::Incomplete, RULE_CALL_UNDEFINED_METHOD, "calls.incomplete_body")
         return
