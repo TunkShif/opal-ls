@@ -256,7 +256,13 @@ big tables via `truncated_value`.
   when they have the same source range. The audit probe counts accepted,
   rejected and incomplete evidence per run.
 - `lsp/diagnostics.cr` checks the document revision and program generation
-  before publishing diagnostics under the client URI. The session tracks
+  before publishing diagnostics under the client URI. On slice exhaustion,
+  the worker publishes current syntax and require findings, including a
+  clear for obsolete errors. It rotates the document behind other ready
+  overlays and resumes after the last completed rule or method. Solver
+  frames unwind before the worker yields. A stalled check gets a longer
+  slice, up to 1.6 seconds. `opal/perfStats` counts aborted and stalled
+  slices under `diagnostics`. The session tracks
   summary reads for open overlays, including clean diagnostic passes.
   Body edits reschedule affected readers at their existing document version.
   Incomplete inference makes the reader sensitive to any edit in its view.

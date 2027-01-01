@@ -175,12 +175,14 @@ module Opal::LSP
         capturing_names_rebuilds: Types::Infer.capturing_names_rebuilds,
         indexes:                  index_stats,
         warmup:                   warmup_perf_stats,
+        diagnostics:              {aborted_slices: @diagnostic_aborts, stalled_slices: @diagnostic_stalls},
         typing:                   typing_churn_stats,
       }
       if reset
         @perf_timings.clear
         @slow_requests.clear
         indexes.each(&.reset_perf_telemetry)
+        @diagnostic_aborts = @diagnostic_stalls = 0_i64
         reset_warmup_perf_telemetry
         reset_typing_perf_telemetry
       end

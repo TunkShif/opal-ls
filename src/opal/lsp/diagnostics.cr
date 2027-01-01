@@ -3,8 +3,34 @@ require "../compiler"
 
 module Opal::LSP
   class Server
-    NATIVE_DIAG_SLICE      = 50.milliseconds
-    NATIVE_DIAG_MAX_SLICES = 40
+    NATIVE_DIAG_SLICE = 50.milliseconds
+
+    # Retry an indivisible cold map or large body with more time only
+    # when the preceding slice could not commit a single check.
+    private class DiagnosticWork
+      getter deadline : Time::Instant
+      property local_scan : IDE::Diagnostics?
+      property local : IDE::DiagnosticsResult?
+      property scan : IDE::Diagnostics?
+      property stalls = 0
+      property published = false
+
+      getter state : FileState
+      getter generation : UInt64
+      getter program : UInt64
+
+      def initialize(@deadline, @state, @generation, @program)
+      end
+
+      def progress : Int32
+        (@local_scan.try(&.completed_checks) || 0) + (@scan.try(&.completed_checks) || 0)
+      end
+    end
+
+    property diagnostic_slice = NATIVE_DIAG_SLICE
+    property diagnostic_interval = Cooperative::INTERVAL
+    getter diagnostic_aborts = 0_i64
+    getter diagnostic_stalls = 0_i64
 
     # Retain only the last published URI so aliases and closed files clear.
     @published_uris = {} of String => String
@@ -14,7 +40,7 @@ module Opal::LSP
     # A burst of opens or a program edit can enqueue every overlay at once.
     # Keep only the latest deadline per file and let one worker share the
     # cooperative time budget across the entire queue.
-    @pending_diagnostics = {} of FileId => Time::Instant
+    @pending_diagnostics = {} of FileId => DiagnosticWork
     @diagnostic_worker = false
 
     def native_diagnostics_busy? : Bool
@@ -57,20 +83,14 @@ module Opal::LSP
       end
 
       file_id = state.id
-      uri = state.uri
-      doc_rev = state.revision
-      doc_ver = state.version
-      file_gen = (@native_diag_gen[file_id] = (@native_diag_gen[file_id]? || 0_u64) + 1_u64)
-      prog_gen = @program_diag_gen
+      @native_diag_gen[file_id] = @native_diag_gen[file_id] + 1_u64
       debounce = @settings.int("diagnostics.debounceMs").milliseconds
-
-      if debounce <= Time::Span::ZERO
-        run_native_diagnostics_for(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
-        return
-      end
-
+      work = DiagnosticWork.new(Time.instant + debounce, state, @native_diag_gen[file_id], @program_diag_gen)
       @pending_diagnostics.delete(file_id)
-      @pending_diagnostics[file_id] = Time.instant + debounce
+      if debounce <= Time::Span::ZERO
+        return if run_native_diagnostics_for(work)
+      end
+      @pending_diagnostics[file_id] = work
       return if @diagnostic_worker
       @diagnostic_worker = true
       spawn(name: "opal-native-diag") do
@@ -83,9 +103,10 @@ module Opal::LSP
     end
 
     private def drain_diagnostics : Nil
-      while entry = @pending_diagnostics.first?
-        file, deadline = entry
-        remaining = deadline - Time.instant
+      until @pending_diagnostics.empty?
+        now = Time.instant
+        file, work = @pending_diagnostics.find { |_, w| w.deadline <= now } || @pending_diagnostics.min_by { |_, w| w.deadline }
+        remaining = work.deadline - now
         if remaining > Time::Span::ZERO
           sleep Math.min(remaining, NATIVE_DIAG_SLICE)
           next
@@ -97,63 +118,72 @@ module Opal::LSP
           next
         end
         @pending_diagnostics.delete(file)
-        state = vfs.file_by_id?(file) || next
         begin
-          run_native_diagnostics_for(file, state.uri, state.revision, state.version,
-            @native_diag_gen[file], @program_diag_gen)
+          # Reinsert at the tail only after the solver stack has unwound.
+          unless run_native_diagnostics_for(work)
+            @pending_diagnostics[file] = work
+            sleep 1.millisecond if @pending_diagnostics.size == 1
+          end
         rescue ex
-          Log.error(exception: ex) { "native diagnostics failed for #{state.uri}" }
+          Log.error(exception: ex) { "native diagnostics failed for #{work.state.uri}" }
         end
         # Timers and input must get a turn even for many short passes.
         Fiber.yield
       end
     end
 
-    private def native_diag_stale?(file_id : FileId, uri : String, doc_rev : UInt64, doc_ver : Int64?, file_gen : UInt64, prog_gen : UInt64) : Bool
+    private def native_diag_stale?(work : DiagnosticWork) : Bool
       return true unless @state.initialized? && native_diagnostics_enabled?
-      return true if @native_diag_gen[file_id]? != file_gen || @program_diag_gen != prog_gen
-      cur = vfs.file?(uri)
-      return true unless cur && cur.overlay? && cur.revision == doc_rev && cur.version == doc_ver
-      false
+      state = work.state
+      return true if @native_diag_gen[state.id]? != work.generation || @program_diag_gen != work.program
+      cur = vfs.file?(state.uri)
+      !cur || !cur.overlay? || cur.revision != state.revision || cur.version != state.version
     end
 
-    private def run_native_diagnostics_for(
-      file_id : FileId,
-      uri : String,
-      doc_rev : UInt64,
-      doc_ver : Int64?,
-      file_gen : UInt64,
-      prog_gen : UInt64,
-    ) : Nil
-      return if native_diag_stale?(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
-      cur = vfs.file?(uri) || return
+    # True when complete or superseded. Never yield while a solver is active.
+    private def run_native_diagnostics_for(work : DiagnosticWork) : Bool
+      state = work.state
+      stale = -> { native_diag_stale?(work) }
+      return true if stale.call
       options = native_diagnostic_options
-
-      result : IDE::DiagnosticsResult? = nil
-      NATIVE_DIAG_MAX_SLICES.times do
-        return if native_diag_stale?(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
-        Cooperative.arm(NATIVE_DIAG_SLICE) do
-          native_diag_stale?(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
+      before = work.progress
+      result = nil
+      begin
+        unless work.local
+          Cooperative.arm(NATIVE_DIAG_SLICE * (1 << work.stalls), &stale)
+          local_scan = work.local_scan ||= @session.diagnostic_scan(state, options: options.copy_with(max_tier: 1))
+          work.local = local_scan.run
+          work.stalls = 0
         end
-        begin
-          result = @session.diagnostics(cur, options: options)
-          break
-        rescue Cooperative::Abort
-          return if native_diag_stale?(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
-          Fiber.yield
-        ensure
-          Cooperative.disarm
+        Cooperative.arm(@diagnostic_slice * (1 << work.stalls), interval: @diagnostic_interval, &stale)
+        Cooperative.checkpoint
+        scan = work.scan ||= @session.diagnostic_scan(state, options: options, semantic_only: true)
+        result = scan.run
+      rescue Cooperative::Abort
+        @diagnostic_aborts += 1
+        if work.progress == before
+          @diagnostic_stalls += 1
+          work.stalls = Math.min(work.stalls + 1, 5)
+        else
+          work.stalls = 0
         end
+      ensure
+        Cooperative.disarm
       end
-      res = result || return
-      # Final staleness check right before publication.
-      return if native_diag_stale?(file_id, uri, doc_rev, doc_ver, file_gen, prog_gen)
-
-      client_uri = vfs.client_uri(cur.id)
-      key = diag_file_key(cur.uri)
-      diags = res.diagnostics.map { |d| native_diagnostic_json(d, cur) }
-
-      publish_native(key, client_uri, diags, doc_ver)
+      return true if stale.call
+      local = work.local || return false
+      if semantic = result
+        return true if work.published && semantic.diagnostics.empty?
+        findings = local.diagnostics + semantic.diagnostics
+        findings.sort_by! { |d| {d.range.start, d.range.end, d.code, d.message} }
+      else
+        return false if work.published
+        findings = local.diagnostics
+        work.published = true
+      end
+      diags = findings.map { |d| native_diagnostic_json(d, state) }
+      publish_native(diag_file_key(state.uri), vfs.client_uri(state.id), diags, state.version)
+      !result.nil?
     end
 
     private def clear_native_diagnostics_for(file_id : FileId, uri : String) : Nil

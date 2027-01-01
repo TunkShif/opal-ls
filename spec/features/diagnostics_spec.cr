@@ -327,3 +327,78 @@ describe "cross-file diagnostic dependencies" do
     end
   end
 end
+
+describe "interrupted diagnostic publication" do
+  it "replaces obsolete semantic errors with current syntax findings and clears them on repair" do
+    path = "src/app.cr"
+    with_client({path => "1.previous_wrong\n"}, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      uri = c.open(path)
+      c.server.diagnostic_slice = Time::Span.zero
+      c.server.diagnostic_interval = 1
+      c.notify("textDocument/didChange", {textDocument:   {uri: uri, version: 2},
+                                          contentChanges: [{text: "def broken(\n"}]})
+      c.diagnostics(path).not_nil!.map(&.["code"].as_s).should eq ["syntax.error"]
+      c.notify("textDocument/didChange", {textDocument:   {uri: uri, version: 3},
+                                          contentChanges: [{text: "1\n"}]})
+      c.diagnostics(path).should eq [] of JSON::Any
+      c.server.diagnostic_slice = 50.milliseconds
+      c.wait_diagnostics
+      c.notifications("textDocument/publishDiagnostics").map(&.["version"].as_i).should eq [1, 2, 3]
+    end
+  end
+
+  it "rotates cold documents, publishes local errors and resumes semantic work after repeated exhaustion" do
+    files = {"src/app.cr" => "1.previous_wrong\n", "src/shapes.cr" => "1\n"}
+    with_client(files, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 5}) do |c|
+      app = c.open("src/app.cr")
+      c.wait_diagnostics
+      c.diagnostics("src/app.cr").not_nil!.first["message"].as_s.should contain("previous_wrong")
+      c.server.diagnostic_slice = Time::Span.zero
+      c.server.diagnostic_interval = 1
+      shapes = c.open("src/shapes.cr")
+      c.notify("textDocument/didChange", {textDocument:   {uri: app, version: 2},
+                                          contentChanges: [{text: "require \"./absent\"\n1.new_wrong\n"}]})
+      c.notify("textDocument/didChange", {textDocument:   {uri: shapes, version: 2},
+                                          contentChanges: [{text: "require \"./other\"\n1.other_wrong\n"}]})
+      deadline = Time.instant + 3.seconds
+      while c.server.diagnostic_aborts < 45
+        raise "worker stopped retrying" if Time.instant > deadline
+        sleep 1.millisecond
+      end
+      reports = c.notifications("textDocument/publishDiagnostics").select { |r| r["version"]? == 2 }
+      reports.map(&.["uri"].as_s).sort.should eq [app, shapes].sort
+      reports.each { |r| r["diagnostics"].as_a.map(&.["code"].as_s).should eq ["workspace.unresolved_require"] }
+      c.server.diagnostic_stalls.should be > 0
+      c.server.diagnostic_slice = 50.milliseconds
+      c.wait_diagnostics
+      {"src/app.cr" => "new_wrong", "src/shapes.cr" => "other_wrong"}.each do |path, name|
+        diags = c.diagnostics(path).not_nil!
+        diags.map(&.["code"].as_s).should eq ["workspace.unresolved_require", "call.undefined_method"]
+        diags.last["message"].as_s.should contain(name)
+      end
+      c.request("opal/perfStats", {reset: true})["diagnostics"]["aborted_slices"].as_i.should be >= 45
+      c.server.diagnostic_aborts.should eq 0
+    ensure
+      c.server.diagnostic_slice = 50.milliseconds
+    end
+  end
+
+  it "drops interrupted reports after edits and close followed by reopen at the same version" do
+    path = "src/app.cr"
+    with_client({path => "1.obsolete\n"}, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      c.server.diagnostic_slice = Time::Span.zero
+      c.server.diagnostic_interval = 1
+      uri = c.open(path)
+      c.notify("textDocument/didChange", {textDocument:   {uri: uri, version: 2},
+                                          contentChanges: [{text: "1.superseded\n"}]})
+      c.notify("textDocument/didClose", {textDocument: {uri: uri}})
+      c.notify("textDocument/didOpen", {textDocument: {uri: uri, languageId: "crystal", version: 1, text: "1.current_wrong\n"}})
+      c.server.diagnostic_slice = 50.milliseconds
+      c.wait_diagnostics
+      reports = c.notifications("textDocument/publishDiagnostics")
+      reports.size.should eq 1
+      reports.first["version"].should eq 1
+      reports.first["diagnostics"].as_a.first["message"].as_s.should contain("current_wrong")
+    end
+  end
+end
