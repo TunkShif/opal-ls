@@ -256,6 +256,8 @@ module Opal::Semantics
     end
 
     getter visited = Set(FileId).new
+    @conditional_files = Set(FileId).new
+    @conditional_namespaces = {} of FileId => Set(String)
     @conditional_alias_files = Set(FileId).new
     getter expansion_count = 0
     # Counters for `#stats`; reset by `#build`.
@@ -487,6 +489,8 @@ module Opal::Semantics
     def build(roots : Array(FileId), extra : Array(FileId) = [] of FileId) : DefMap
       @def_map = DefMap.new(@flags, seed_intrinsics: @seed_intrinsics)
       @visited.clear
+      @conditional_files.clear
+      @conditional_namespaces.clear
       @conditional_alias_files.clear
       @expansion_count = 0
       @stored_expansions = 0
@@ -1246,6 +1250,14 @@ module Opal::Semantics
           raw_ranges: nil,
           item_files: nil,
         )
+        if @conditional_files.delete(file) && !namespace_dependencies?(file, Set(FileId).new)
+          @def_map.mark_type_incomplete(DefMap::PROGRAM)
+        end
+        if names = @conditional_namespaces.delete(file)
+          names.each do |name|
+            @def_map.mark_type_incomplete(@def_map.lookup_path_raw(name) || DefMap::PROGRAM)
+          end
+        end
         if @conditional_alias_files.delete(file) && !isolate_alias_dependencies(file, tree)
           @def_map.mark_type_incomplete(DefMap::PROGRAM)
         end
@@ -2709,12 +2721,41 @@ module Opal::Semantics
       node_in_tree(tree, range)
     end
 
-    # Unknown stdlib inputs can select between static backend aliases. The
-    # fallback walk visits both branches. Defer attribution only for a file
-    # consisting solely of that choice, and verify its closure after the walk.
+    # The fallback walk declares static items after a failed expansion.
+    # Defer marking their owners until they exist. Unknown generators must
+    # still invalidate Program, including failures replayed from the cache.
     private def inline_failure_scope(im, file, ns, depth) : TypeId?
-      return ns unless depth == 0 && ns == DefMap::PROGRAM && im.kind.cond_if? && @stdlib_file.call(file)
+      return ns unless depth == 0 && ns == DefMap::PROGRAM && @stdlib_file.call(file)
       tree = @file_tree.call(file) || return ns
+      if im.kind.begin? || im.kind.statement?
+        return ns unless tree.mixins.empty? && tree.macro_calls.empty?
+        node = parse_node_at(file, im.range) || return ns
+        if im.kind.begin?
+          body = node.field(Syntax::Field::Body) || return ns
+          # Only accept static library wrappers. Raw identifier splices or
+          # external generators could escape the declaration.
+          return ns unless static_library_wrapper?(body)
+          items = tree.items.select { |item| im.range.covers?(item.range) }
+          return ns if items.empty? || !items.all?(&.kind.lib?)
+          return ns if tree.requires.any? { |req| im.range.covers?(req.range) }
+        else
+          return ns if tree.recovered || !conditional_skip?(node)
+          # A second generator in the skipped suffix can contribute global
+          # declarations even when the static item list has none.
+          tree.inline_macros.each do |other|
+            next unless other.range.start > im.range.start
+            sibling = parse_node_at(file, other.range) || return ns
+            return ns unless other.kind.statement? && conditional_skip?(sibling)
+          end
+          items = tree.items.select { |item| item.range.start > im.range.start }
+          return ns unless items.all?(&.kind.namespace?)
+          @conditional_files << file
+        end
+        names = @conditional_namespaces[file] ||= Set(String).new
+        items.each { |item| names << item.name }
+        return nil
+      end
+      return ns unless im.kind.cond_if?
       return ns unless tree.inline_macros.size == 1 && !tree.items.empty?
       name = tree.items.first.name
       return ns unless name.includes?("::") && tree.items.all? { |item| item.kind.alias? && item.name == name }
@@ -2733,6 +2774,39 @@ module Opal::Semantics
       return ns unless branches == tree.items.size && requires == tree.requires.size
       @conditional_alias_files << file
       nil
+    end
+
+    private def conditional_skip?(node : Syntax::Node) : Bool
+      return false if node.has_error? || node.named_child_count != 1
+      statements = node.named_child(0) || return false
+      return false unless statements.named_child_count == 1
+      expr = statements.named_child(0) || return false
+      (expr.kind.modifier_if? || expr.kind.modifier_unless?) && expr.field_text(Syntax::Field::Then) == "skip_file"
+    end
+
+    private def static_library_wrapper?(body : Syntax::Node) : Bool
+      Syntax::Parser.with_tree(body.text) do |parsed|
+        return false if parsed.has_error?
+        nodes = parsed.root.named_children.reject(&.kind.comment?)
+        return false unless nodes.all?(&.kind.lib_def?)
+      end
+      safe_library_splices?(body)
+    end
+
+    private def safe_library_splices?(node : Syntax::Node) : Bool
+      # A macro variable may itself contain raw generated code. Reject
+      # generators even when their result is assigned before interpolation.
+      node.walk do |child|
+        next false if child.kind.string_node?
+        if child.kind.call?
+          return false if child.field_text(Syntax::Field::Method).in?("id", "run", "system", "verbatim")
+        elsif child.kind.macro_expression?
+          expr = child.named_child(0) || return false
+          return false unless expr.kind.identifier? || (expr.kind.call? && expr.field_text(Syntax::Field::Method) == "gsub")
+        end
+        true
+      end
+      true
     end
 
     private def static_alias_requires(body : Syntax::Node?) : Int32?
@@ -2785,6 +2859,7 @@ module Opal::Semantics
       files << file
       path = @file_path.call(file) || return false
       tree.requires.all? do |req|
+        next true if Items::Cond.all(req.conditions, @flags) == false
         targets = @resolve_require.call(req.path, path)
         !targets.empty? && targets.all? { |dep| namespace_dependencies?(dep, files) }
       end

@@ -271,6 +271,41 @@ describe "diagnostic scheduling" do
 end
 
 describe "program overload diagnostics" do
+  # Real stdlib exercises command-dependent lib wrappers and skip_file guards.
+  it "keeps independent diagnostics through OpenSSL and HTTP imports", tags: "slow" do
+    path = "src/demo.cr"
+    source = <<-CR
+      require "openssl"
+      def convert(x : Int32) : Int32
+        (x + 1).to_s
+      end
+      convert(1)
+      convert("bad")
+      x : Int32 = "bad"
+      class Example
+        def helper(n : Int32); end
+        def run
+          helper("wrong")
+          self.helper("wrong")
+        end
+      end
+      CR
+    files = {"shard.yml" => "name: demo\n", path => source}
+    with_client(files, real_stdlib: true, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      uri = c.open(path)
+      ["openssl", "http/client", "openssl"].each_with_index do |dependency, i|
+        if i > 0
+          text = source.sub("openssl", dependency)
+          c.notify("textDocument/didChange", {textDocument: {uri: uri, version: i + 1}, contentChanges: [{text: text}]})
+        end
+        c.wait_diagnostics
+        c.diagnostics(path).not_nil!.map(&.["code"].as_s).sort.should eq [
+          "call.no_overload", "call.no_overload", "call.no_overload", "type.assign_mismatch", "type.return_mismatch",
+        ]
+      end
+    end
+  end
+
   it "reports an unsaved top-level argument mismatch with the real prelude and clears it on edit", tags: "slow" do
     files = {"shard.yml" => "name: demo\n", "src/demo.cr" => "def double(n : Int32); n * 2; end\n"}
     with_client(files, real_stdlib: true, diagnostics: {enabled: true, debounceMs: 0}) do |c|

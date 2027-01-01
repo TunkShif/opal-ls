@@ -80,13 +80,21 @@ module Opal::IDE
       ctx = result.ctx
       receiver = table[ctx.self_type]
       signature_self = receiver.kind.metaclass? ? receiver.args[0] : ctx.self_type
-      unless result.complete? && !map.declarations_incomplete?(ctx.ns)
+      unless result.complete?
         audit.record(RuleEvidence::Incomplete, RULE_RETURN_MISMATCH, "type.incomplete_body") if return_node
         audit.record(RuleEvidence::Incomplete, RULE_ASSIGN_MISMATCH, "type.incomplete_body") if assigns
         return
       end
 
-      if return_node && !body.expr(body.root).children.empty?
+      # An opaque declaration may add overloads or change field types.
+      # A lexical restriction on an independent value remains checkable.
+      uncertain = map.declarations_incomplete?(ctx.ns) && body.exprs.any? do |e|
+        e.kind.instance_var? || e.kind.class_var? || e.kind.self? ||
+          (e.kind.call? && (!e.receiver || result.resolutions[e.id]?.try(&.uncertainty.incomplete_declarations?)))
+      end
+      if return_node && uncertain
+        audit.record(RuleEvidence::Incomplete, RULE_RETURN_MISMATCH, "type.incomplete_body")
+      elsif return_node && !body.expr(body.root).children.empty?
         expected = Types::TypeExprParser.parse(return_node.text, table, ctx.ns, ctx.scope(table), signature_self, file: @state.id)
         # Nil and Void methods discard the body value. Numeric assignment
         # conversions do not apply to the method's inferred return type.
@@ -110,6 +118,10 @@ module Opal::IDE
                         map[ns].members[name]?.try(&.find { |s| s.item.kind.instance_var? && !s.item.initializer? && !s.item.origin.assigned_or_param? }).try(&.item.detail)
                       end
         next unless restriction
+        if (uncertain && !value.kind.literal?) || (!target.binding && map.declarations_incomplete?(ns))
+          audit.record(RuleEvidence::Incomplete, RULE_ASSIGN_MISMATCH, "type.incomplete_body")
+          next
+        end
         expected = Types::TypeExprParser.parse(restriction, table, ns, ctx.scope(table), signature_self, file: @state.id)
         check_compatibility(result.type_of(value_id), expected, value.range, value.kind.literal? ? value.syntax : nil, RULE_ASSIGN_MISMATCH, diags, audit)
       end

@@ -983,6 +983,72 @@ describe "incomplete structural types" do
 end
 
 describe "top-level overload evidence" do
+  it "isolates only conditional files without possible program overloads" do
+    source = "require \"adapter\"\ndef accept(n : Int32); end\naccept(\"bad\")"
+    guard = "{% skip_file if Missing::VERSION > 0 %}\n"
+    [
+      {"module Adapter; end", true},
+      {"def accept(n : String); end", false},
+      {"require \"./overloads\"\nmodule Adapter; end", false},
+      {"{{ run \"generator\" }}\nmodule Adapter; end", false},
+    ].each do |suffix, isolated|
+      stdlib = PRELUDE_FILES.merge({"adapter.cr" => guard + suffix, "overloads.cr" => "def another; end"})
+      with_diag_project({"src/app.cr" => source}, stdlib) do |s, root|
+        result = diag_for(s, root, "src/app.cr")
+        state = s.document(VFS.uri_for(File.join(root, "src/app.cr"))).not_nil!
+        map = s.index.def_map_for(state.id)
+        map.declarations_incomplete?(Semantics::DefMap::PROGRAM).should eq(!isolated)
+        if isolated
+          map.declarations_incomplete?(map.lookup_path_raw("Adapter").not_nil!).should be_true
+          result.diagnostics.map(&.code).should eq ["call.no_overload"]
+        else
+          result.diagnostics.should be_empty
+        end
+      end
+    end
+  end
+
+  it "keeps independent restrictions while abstaining on opaque dispatch and fields" do
+    src = <<-CR
+      module Generator
+        macro load
+          {{ run "generator" }}
+        end
+      end
+      Generator.load
+      def accept(x : Int32); end
+      accept("bad")
+      def wrong : Int32; "bad"; end
+      local : Int32 = "bad"
+      class Partial
+        Generator.load
+        @field : Int32
+        def initialize; @field = "bad"; end
+        def wrong : Int32; "bad"; end
+        def wrong_local; local : Int32 = "bad"; end
+      end
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      result = diag_for(s, root, "src/app.cr")
+      result.diagnostics.map(&.code).sort.should eq [
+        "type.assign_mismatch", "type.assign_mismatch", "type.return_mismatch", "type.return_mismatch",
+      ]
+      result.audit.incomplete_reasons["calls.implicit_dispatch"].should be > 0
+    end
+  end
+
+  it "allows a public overload to satisfy a failed file-private match" do
+    src = <<-CR
+      require "./shared"
+      private def accept(n : Int32); end
+      accept("ok")
+      CR
+    files = {"src/app.cr" => src, "src/shared.cr" => "def accept(n : String); end"}
+    with_diag_project(files, PRELUDE_FILES) do |s, root|
+      diag_for(s, root, "src/app.cr").diagnostics.should be_empty
+    end
+  end
+
   it "suppresses mismatches when a failed macro could add an overload" do
     src = <<-CR
       def accept(x : Int32); end

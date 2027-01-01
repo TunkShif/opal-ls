@@ -263,6 +263,13 @@ big tables via `truncated_value`.
   view. Inference and call-fact caches distinguish these bodies even
   when they have the same source range. The audit probe counts accepted,
   rejected and incomplete evidence per run.
+- A failed declaration macro normally marks its enclosing namespace
+  incomplete. For static standard-library wrappers and conditional files,
+  the builder can defer attribution until the fallback walk has declared
+  the affected namespaces and verified required files. An opaque top-level
+  generator still makes Program overloads uncertain. Crystal can fall back
+  to a public top-level overload after an instance or file-private mismatch.
+  Independent return and local restrictions remain checkable.
 - `lsp/diagnostics.cr` checks the document revision and program generation
   before publishing diagnostics under the client URI. On slice exhaustion,
   the worker publishes current syntax and require findings, including a
