@@ -113,7 +113,7 @@ vfs = VFS.new
 idx = Workspace::Index.new(proj, vfs)
 idx.set_expansion_budgets(max_expansions, nil)
 failures = [] of Semantics::ExpansionFailure
-idx.on_expansion_failure = ->(f : Semantics::ExpansionFailure) { failures << f }
+idx.on_expansion_failure = ->(f : Semantics::ExpansionFailure) : Nil { failures << f }
 
 load_time = Time.measure { idx.load }
 

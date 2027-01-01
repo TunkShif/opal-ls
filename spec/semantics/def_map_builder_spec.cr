@@ -5681,7 +5681,7 @@ describe "DefMapBuilder failure telemetry callback" do
       ->(id : FileId) { id == fid ? "/proj/main.cr" : nil },
       ->(id : FileId) { id == fid ? src : nil },
       ->(_r : String, _f : String) { [] of FileId },
-      on_failure: ->(f : Semantics::ExpansionFailure) { failures << f },
+      on_failure: ->(f : Semantics::ExpansionFailure) : Nil { failures << f },
     )
     map = builder.build([fid])
     map.stats.failed.should eq failures.size

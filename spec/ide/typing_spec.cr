@@ -32,7 +32,7 @@ describe Opal::IDE::Typing do
 
     typing = Opal::IDE::Typing.new(map, vfs)
     seen = {} of String => Opal::Macros::Result
-    typing.on_def_body_expansion = ->(site : Opal::Semantics::Site, res : Opal::Macros::Result) do
+    typing.on_def_body_expansion = ->(site : Opal::Semantics::Site, res : Opal::Macros::Result) : Nil do
       seen[site.item.name] = res
     end
 

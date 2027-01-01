@@ -145,7 +145,7 @@ files.each do |path|
   out_buf = IO::Memory.new
   failures = [] of FailureRow
   idx.macro_stdout_io = out_buf
-  idx.on_expansion_failure = ->(f : Semantics::ExpansionFailure) do
+  idx.on_expansion_failure = ->(f : Semantics::ExpansionFailure) : Nil do
     if f.call_file == path
       failures << {
         phase:      f.phase,

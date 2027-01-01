@@ -62,6 +62,12 @@ changing it. Grammar quirks are in
 
 ## Crystal language and specs
 
+- Declare `: Nil` on callback literals that store a result, e.g.
+  `->(result : Result) : Nil { seen[key] = result }`. Crystal 1.22.3
+  accepts a value-returning proc for a `Proc(..., Nil)` slot. If the
+  assignment returns a large struct, the caller and callback can disagree
+  about the hidden return pointer. The macro expansion spec crashed on
+  Linux x86-64 and passed on macOS ARM64 with the same source.
 - `abstract`, `out`, `lib`, `fun` are reserved words: they can't be param/var names.
 - `include` in a spec file leaks into every spec file. Shared spec helpers
   must not be `private`, and they live in `spec/support/`.
