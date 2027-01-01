@@ -4,6 +4,29 @@ module Opal::Syntax
   # opaque (`macro_content`), or intentionally bounded
   # (truncated multi-kilobyte constant literals).
   module Scan
+    # Same ASCII candidates as /[A-Za-z_][A-Za-z0-9_]*[?!=]?/.
+    # Include words inside literals and comments. Non-ASCII and malformed
+    # bytes delimit words. Borrow each slice without allocating a string.
+    def self.each_word(text : String, &) : Nil
+      bytes = text.to_slice
+      i = 0
+      while i < bytes.size
+        first = bytes[i].unsafe_chr
+        i += 1
+        next unless first.ascii_letter? || first == '_'
+        start = i - 1
+        while i < bytes.size
+          c = bytes[i].unsafe_chr
+          unless c.ascii_alphanumeric? || c == '_'
+            i += 1 if c.in?('?', '!', '=')
+            break
+          end
+          i += 1
+        end
+        yield bytes[start, i - start]
+      end
+    end
+
     # Skips a double-quoted string (or command `` `...` ``) starting at
     # *quote_byte*, handling escapes and nested `#{...}` interpolations.
     # Returns the byte offset immediately after the closing quote, or `nil`

@@ -3,6 +3,12 @@ require "../spec_helper"
 include Opal
 
 describe Syntax::Scan do
+  it "scans candidate names inside generated code, arguments and comments" do
+    words = [] of String
+    Syntax::Scan.each_word(%(emit("def paint!"); visible? # label=)) { |word| words << String.new(word) }
+    words.should eq %w(emit def paint! visible? label=)
+  end
+
   it "skips strings, char literals, comments, percent literals, and regexes" do
     s = %q("a\"b#{"c"}d")
     Syntax::Scan.skip_double_quoted(s.to_slice, 0).should eq s.bytesize
