@@ -57,6 +57,7 @@ module Opal::IDE
     getter rejected : Int32 = 0
     getter incomplete : Int32 = 0
     getter by_rule = Hash(String, Int32).new(0)
+    getter incomplete_by_rule = Hash(String, Int32).new(0)
     getter incomplete_reasons = Hash(String, Int32).new(0)
 
     def record(evidence : RuleEvidence, code : String, reason : String? = nil) : Nil
@@ -68,6 +69,7 @@ module Opal::IDE
         @by_rule[code] += 1
       in .incomplete?
         @incomplete += 1
+        @incomplete_by_rule[code] += 1
         @incomplete_reasons[reason || code] += 1
       end
     end

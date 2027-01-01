@@ -130,6 +130,7 @@ target_files.sort!
 
 findings = [] of DiagFinding
 by_rule = Hash(String, Int32).new(0)
+incomplete_by_rule = Hash(String, Int32).new(0)
 incomplete_reasons = Hash(String, Int32).new(0)
 accepted_total = 0
 rejected_total = 0
@@ -143,6 +144,7 @@ target_files.each do |path|
     accepted_total += res.audit.accepted
     rejected_total += res.audit.rejected
     incomplete_total += res.audit.incomplete
+    res.audit.incomplete_by_rule.each { |k, v| incomplete_by_rule[k] += v }
     res.audit.incomplete_reasons.each { |k, v| incomplete_reasons[k] += v }
     res.diagnostics.each do |d|
       pos = state.line_index.position(d.range.start, PositionEncoding::UTF8)
@@ -185,6 +187,10 @@ unless by_rule.empty?
 end
 
 unless incomplete_reasons.empty?
+  puts "  incomplete by rule:"
+  incomplete_by_rule.to_a.sort_by { |(k, v)| {-v, k} }.each do |(rule, count)|
+    puts "    #{rule}: #{count}"
+  end
   puts "  incomplete abstentions:"
   incomplete_reasons.to_a.sort_by { |(k, v)| {-v, k} }.each do |(reason, count)|
     puts "    #{reason}: #{count}"
@@ -210,6 +216,7 @@ if out_path = json_out
     rejected:           rejected_total,
     incomplete:         incomplete_total,
     by_rule:            by_rule,
+    incomplete_by_rule: incomplete_by_rule,
     incomplete_reasons: incomplete_reasons,
     findings:           findings,
   }

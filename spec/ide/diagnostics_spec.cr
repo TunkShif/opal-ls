@@ -1097,7 +1097,13 @@ describe "diagnostics with the installed standard library" do
         state = session.change(uri, bad).state.not_nil!
         result = session.diagnostics(state)
         if mode == "isolated"
-          result.audit.incomplete_reasons["type.incomplete_view"].should be > 0
+          result.audit.incomplete_reasons["type.incomplete_view"].should eq 3
+          options = IDE::DiagnosticsOptions.new(disabled_rules: Set{"type.assign_mismatch", "type.generic_arity"})
+          audit = session.diagnostics(state, options: options).audit
+          audit.incomplete_reasons["type.incomplete_view"].should eq 1
+          audit.incomplete_by_rule["type.return_mismatch"].should eq 1
+          audit.incomplete_by_rule["type.assign_mismatch"].should eq 0
+          audit.incomplete_by_rule["type.generic_arity"].should eq 0
           result.diagnostics.map(&.code).should eq ["call.no_overload"]
         else
           result.diagnostics.map(&.code).sort.should eq %w(call.no_overload type.assign_mismatch type.return_mismatch)

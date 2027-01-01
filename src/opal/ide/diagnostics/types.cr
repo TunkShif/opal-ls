@@ -13,7 +13,9 @@ module Opal::IDE
       typing = resolve_typing
       map = typing.def_map
       if map.stats.any_capped? || @index.isolated_project_file?(@state.id)
-        audit.record(RuleEvidence::Incomplete, RULE_ASSIGN_MISMATCH, "type.incomplete_view")
+        audit.record(RuleEvidence::Incomplete, RULE_RETURN_MISMATCH, "type.incomplete_view") if returns
+        audit.record(RuleEvidence::Incomplete, RULE_ASSIGN_MISMATCH, "type.incomplete_view") if assigns
+        audit.record(RuleEvidence::Incomplete, RULE_GENERIC_ARITY, "type.incomplete_view") if generics
         return
       end
       ranges = collect_decl_macro_call_ranges
@@ -78,7 +80,8 @@ module Opal::IDE
       receiver = table[ctx.self_type]
       signature_self = receiver.kind.metaclass? ? receiver.args[0] : ctx.self_type
       unless result.complete? && !map.declarations_incomplete?(ctx.ns)
-        audit.record(RuleEvidence::Incomplete, return_node ? RULE_RETURN_MISMATCH : RULE_ASSIGN_MISMATCH, "type.incomplete_body")
+        audit.record(RuleEvidence::Incomplete, RULE_RETURN_MISMATCH, "type.incomplete_body") if return_node
+        audit.record(RuleEvidence::Incomplete, RULE_ASSIGN_MISMATCH, "type.incomplete_body") if assigns
         return
       end
 
