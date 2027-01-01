@@ -125,3 +125,20 @@ describe "long requests as jobs" do
     end
   end
 end
+
+describe "rename consistency" do
+  it "cancels edits when an indirect dependency changes outside the candidate files" do
+    files = jobs_app
+    files["src/parts/factory.cr"] = "def factory; Task.new; end\n"
+    files["src/app.cr"] += "factory.run\n"
+    with_client(files, PRELUDE_FILES) do |c|
+      uri = c.open("src/app.cr")
+      factory = c.open("src/parts/factory.cr")
+      params = {textDocument: {uri: uri}, position: c.pos("src/app.cr", "def run", 4), newName: "go"}
+      rid = c.send_request("textDocument/rename", params)
+      Fiber.yield
+      c.notify("textDocument/didChange", {textDocument: {uri: factory, version: 2}, contentChanges: [{text: "def factory; 1; end\n"}]})
+      c.response_of(rid)["error"]["code"].should eq ErrorCode::ContentModified.value
+    end
+  end
+end

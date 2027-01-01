@@ -267,7 +267,10 @@ module Opal::LSP
     # Cancels jobs that read *file* (its contents changed under them).
     private def cancel_jobs_reading(file : FileId) : Nil
       @jobs.each_value do |j|
-        j.cancel(ErrorCode::ContentModified, "#{vfs.uri(file).split('/').last} changed during #{j.method.split('/').last}") if j.read?(file)
+        # Rename may already have collected an edit through a cached
+        # summary without reading its dependency as a search candidate.
+        next unless j.read?(file) || j.method == "textDocument/rename"
+        j.cancel(ErrorCode::ContentModified, "#{vfs.uri(file).split('/').last} changed during #{j.method.split('/').last}")
       end
     end
 
@@ -736,6 +739,10 @@ module Opal::LSP
       doc = params["textDocument"]
       res = @session.open(doc["uri"].as_s, doc["text"].as_s, doc["version"].as_i64)
       state = res.state.not_nil!
+      unless res.reused_on_open
+        edited(state.id, res.decls_changed, cancel_all_jobs: res.decls_changed || !res.def_changes.nil?,
+          reason: res.reason.snake_name, detail: res.detail)
+      end
       schedule_native_diagnostics(state)
       Log.debug { "didOpen #{state.uri} v#{state.version} (#{state.text.bytesize} bytes)" }
     end
@@ -798,7 +805,7 @@ module Opal::LSP
         deleted = c["type"]?.try(&.as_i) == 3
         res = @session.disk_changed(uri, deleted: deleted)
         any_disk_change = true
-        next if deleted || res.state.nil?
+        next unless res.removed || res.state
         edited(
           res.file_id,
           res.decls_changed,

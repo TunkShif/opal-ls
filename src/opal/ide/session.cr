@@ -27,7 +27,8 @@ module Opal::IDE
     reason : Workspace::Index::UpdateReason,
     detail : String?,
     removed : Bool = false,
-    reverted : Bool = false
+    reverted : Bool = false,
+    reused_on_open : Bool = false
 
   # Protocol-free document highlight entry (byte range + read/write flag).
   record HighlightInfo, range : TextRange, write : Bool
@@ -272,7 +273,7 @@ module Opal::IDE
       touching = indexes_touching(state.id)
       if !was_open && !touching.empty? && touching.all?(&.unchanged_for_open?(state))
         touching.each(&.record_unchanged_open(state))
-        return UpdateResult.new(state, state.id, false, nil, Workspace::Index::UpdateReason::Unchanged, nil)
+        return UpdateResult.new(state, state.id, false, nil, Workspace::Index::UpdateReason::Unchanged, nil, reused_on_open: true)
       end
       apply_index_update(state)
     end
