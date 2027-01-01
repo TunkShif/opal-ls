@@ -258,8 +258,31 @@ module Opal::Semantics
     end
 
     # Records that declaration expansion inside *id* failed or hit a budget cap.
-    def mark_type_incomplete(id : TypeId) : Nil
+    def mark_type_incomplete(id : TypeId, *, generator_input : String? = nil) : Nil
       @incomplete_types << id
+      return unless id == PROGRAM
+      if generator_input
+        words = @program_generator_words ||= Set(UInt64).new
+        Syntax::Scan.each_word(generator_input) { |word| words << StableHash.hash(word) }
+      else
+        @other_program_failure = true
+      end
+    end
+
+    @program_generator_words : Set(UInt64)?
+    @other_program_failure = false
+
+    # An external process has no declaration surface we can inspect. Keep
+    # Program incomplete for inference and negative lookups, but distinguish
+    # this case from a failed conditional, a partial include or a budget cut.
+    # Even here a mention in the template, command or arguments is enough
+    # to withhold diagnostics for that name. Never run the command to decide.
+    def unrelated_program_generators?(name : String) : Bool
+      words = @program_generator_words || return false
+      return false if @other_program_failure || @stats.any_capped?
+      return false unless name.ascii_only? && (name[0]?.try(&.ascii_letter?) || name.starts_with?('_'))
+      return false if words.includes?(StableHash.hash(name)) || words.includes?(StableHash.hash("method_missing"))
+      ancestors(PROGRAM).none? { |id| id != PROGRAM && @incomplete_types.includes?(id) }
     end
 
     def add_macro_diagnostic(diag : MacroDiagnostic) : Nil

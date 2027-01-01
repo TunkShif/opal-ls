@@ -442,6 +442,15 @@ module Opal::Semantics
       end
     end
 
+    private def generator_input(file : FileId, range : TextRange, site : Site?) : String?
+      text = read_file_text(file) || return nil
+      return nil if range.empty? || range.end > text.bytesize
+      call = text.byte_slice(range.start, range.size)
+      return call unless site
+      template = load_macro_def(site) || return nil
+      "#{template.text}\n#{call}"
+    end
+
     private def record_failure(
       phase : String,
       reason : String?,
@@ -454,10 +463,19 @@ module Opal::Semantics
       *,
       output_capped : Bool = false,
       scope : TypeId? = nil,
+      failure : Macros::Failure? = nil,
+      macro_site : Site? = nil,
     ) : Nil
       @failed_expansions += 1
       @output_capped_expansions += 1 if output_capped
-      @def_map.mark_type_incomplete(scope) if scope
+      if scope
+        # A nested expansion maps back to its outer call, which may omit
+        # generated arguments. Only use exact source for the exception.
+        input = if scope == DefMap::PROGRAM && depth == 0 && failure.try(&.kind.external_generator?)
+                  generator_input(call_file, call_range, macro_site)
+                end
+        @def_map.mark_type_incomplete(scope, generator_input: input)
+      end
       cb = @on_failure || return
       call_path = @file_path.call(call_file)
       macro_path = macro_file.try { |f| @file_path.call(f) }
@@ -2160,7 +2178,7 @@ module Opal::Semantics
               if hit.failed
                 record_method_reflection_reads(hit.reads)
                 record_confirmed_macro_diagnostic(hit.failure, hit.reads, ns, eval_scope, real_call_file, real_call_range, parent_span_map, macro_site: macro_site, macro_name: call.name)
-                record_failure("call_cached_failure", "cached failure", call.name, macro_site.file, real_call_file, real_call_range, depth, output_capped: hit.output_capped, scope: ns)
+                record_failure("call_cached_failure", "cached failure", call.name, macro_site.file, real_call_file, real_call_range, depth, macro_site: macro_site, failure: hit.failure, output_capped: hit.output_capped, scope: ns)
                 return false
               end
               text = hit.text
@@ -2213,7 +2231,7 @@ module Opal::Semantics
             out_cap = !!(res.failure.try(&.output_limit?))
             record_method_reflection_reads(all_reads)
             record_confirmed_macro_diagnostic(res.failure, all_reads, ns, eval_scope, real_call_file, real_call_range, parent_span_map, macro_site: macro_site, macro_name: call.name)
-            record_failure("call_eval", res.failure.try(&.message), call.name, macro_site.file, real_call_file, real_call_range, depth, output_capped: out_cap, scope: ns)
+            record_failure("call_eval", res.failure.try(&.message), call.name, macro_site.file, real_call_file, real_call_range, depth, macro_site: macro_site, failure: res.failure, output_capped: out_cap, scope: ns)
             if depth == 0 && cache_key && (cache = @cache)
               cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, all_reads, failed: true, output_capped: out_cap, failure: res.failure))
             end
@@ -2915,7 +2933,7 @@ module Opal::Semantics
             if hit.failed
               record_method_reflection_reads(hit.reads)
               record_confirmed_macro_diagnostic(hit.failure, hit.reads, ns, ns, real_file, real_range, parent_span_map)
-              record_failure("inline_cached_failure", "cached failure", inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: hit.output_capped, scope: inline_failure_scope(im, file, ns, depth))
+              record_failure("inline_cached_failure", "cached failure", inline_label(im.kind), real_file, real_file, real_range, depth, failure: hit.failure, output_capped: hit.output_capped, scope: inline_failure_scope(im, file, ns, depth))
               return false
             end
             text = hit.text
@@ -2956,7 +2974,7 @@ module Opal::Semantics
             deduped = DeclHost.dedupe_reads(decl_host.reads)
             record_method_reflection_reads(deduped)
             record_confirmed_macro_diagnostic(res.failure, deduped, ns, ns, real_file, real_range, parent_span_map)
-            record_failure("inline_eval", res.failure.try(&.message), inline_label(im.kind), real_file, real_file, real_range, depth, output_capped: out_cap, scope: inline_failure_scope(im, file, ns, depth))
+            record_failure("inline_eval", res.failure.try(&.message), inline_label(im.kind), real_file, real_file, real_range, depth, failure: res.failure, output_capped: out_cap, scope: inline_failure_scope(im, file, ns, depth))
             if depth == 0 && cache_key && (cache = @cache)
               cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true, output_capped: out_cap, failure: res.failure))
             end
@@ -3105,7 +3123,7 @@ module Opal::Semantics
               if hit.failed
                 record_method_reflection_reads(hit.reads)
                 record_confirmed_macro_diagnostic(hit.failure, hit.reads, ns, ns, real_trigger_file, real_trigger_range, parent_span_map, macro_site: hook_site, macro_name: hook_name)
-                record_failure("hook_cached_failure", "cached failure", hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, output_capped: hit.output_capped, scope: ns)
+                record_failure("hook_cached_failure", "cached failure", hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, macro_site: hook_site, failure: hit.failure, output_capped: hit.output_capped, scope: ns)
                 return
               end
               text = hit.text
@@ -3141,7 +3159,7 @@ module Opal::Semantics
             deduped = DeclHost.dedupe_reads(decl_host.reads)
             record_method_reflection_reads(deduped)
             record_confirmed_macro_diagnostic(res.failure, deduped, ns, ns, real_trigger_file, real_trigger_range, parent_span_map, macro_site: hook_site, macro_name: hook_name)
-            record_failure("hook_eval", res.failure.try(&.message), hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, output_capped: out_cap, scope: ns)
+            record_failure("hook_eval", res.failure.try(&.message), hook_name, hook_site.file, real_trigger_file, real_trigger_range, depth, macro_site: hook_site, failure: res.failure, output_capped: out_cap, scope: ns)
             if depth == 0 && cache_key && (cache = @cache)
               cache.store(cache_key, ExpansionCache::Entry.new(nil, nil, 0_u64, deduped, failed: true, output_capped: out_cap, failure: res.failure))
             end

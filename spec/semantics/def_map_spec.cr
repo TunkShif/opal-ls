@@ -17,6 +17,19 @@ private def name_of(map, id : TypeId?) : String?
 end
 
 describe DefMap do
+  it "keeps generator gaps incomplete and never discounts build caps or method_missing" do
+    map = DefMap.new
+    map.mark_type_incomplete(DefMap::PROGRAM, generator_input: %({{ run "generate", "paint" }}))
+    map.declarations_incomplete?(DefMap::PROGRAM).should be_true
+    map.unrelated_program_generators?("paint").should be_false
+    map.unrelated_program_generators?("accept").should be_true
+    map.stats = BuildStats.new(capped: true)
+    map.unrelated_program_generators?("accept").should be_false
+    map.stats = BuildStats::ZERO
+    map.mark_type_incomplete(DefMap::PROGRAM, generator_input: "macro method_missing(call)")
+    map.unrelated_program_generators?("accept").should be_false
+  end
+
   it "declares qualified aliases in the target namespace and resolves their relative targets" do
     map = build({"main.cr" => <<-CR})
       class Pattern; end

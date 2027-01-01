@@ -16,6 +16,7 @@ module Opal::Macros
     UnknownNamedArg
     MissingArg
     DuplicateArg
+    ExternalGenerator # run, system, or a command literal. Never executed by Opal.
   end
 
   # Internal failure; caught by `Expander#expand`.

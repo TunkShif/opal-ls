@@ -1527,6 +1527,8 @@ module Opal::Macros
       when .splat?, .double_splat?
         operand = node.named_children.first?
         interpret(operand ? eval(operand) : NilV.new, node.kind.splat? ? "splat" : "double_splat", [] of Value, nil, nil, node)
+      when .command?
+        fail!("can't execute Command in a macro", node, kind: FailureKind::ExternalGenerator)
       else
         desc = convert(node).class_desc
         fail!("can't execute #{desc} in a macro", node)
@@ -2001,7 +2003,8 @@ module Opal::Macros
         end
       else
         if UNSUPPORTED_TOP_LEVEL.includes?(name)
-          fail!("unsupported top-level macro method #{name}", node)
+          kind = name.in?("run", "system", "`") ? FailureKind::ExternalGenerator : FailureKind::Other
+          fail!("unsupported top-level macro method #{name}", node, kind: kind)
         end
         fail!("undefined macro variable or method '#{name}'", node)
       end
