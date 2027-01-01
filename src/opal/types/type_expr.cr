@@ -15,9 +15,9 @@ module Opal::Types
     # (body `typeof` expressions, which are value expressions, not types).
     def self.parse(text : String, table : TypeTable, ns : Semantics::TypeId,
                    type_params : Hash(String, TyId) | Enumerable(String) = EMPTY_PARAM_SCOPE, self_type : TyId? = nil,
-                   typeofs : Hash(String, TyId)? = nil, *, file : FileId? = nil) : TyId
+                   typeofs : Hash(String, TyId)? = nil, *, file : FileId? = nil, structural_patterns : Bool = false) : TyId
       scope = type_params.is_a?(Hash(String, TyId)) ? type_params : to_param_scope(table, ns, type_params)
-      new(text, table, ns, scope, self_type, typeofs, file).run
+      new(text, table, ns, scope, self_type, typeofs, file, structural_patterns).run
     end
 
     # Parses a type expression at the start of *text*, returning the parsed
@@ -45,7 +45,7 @@ module Opal::Types
 
     def initialize(@text : String, @table : TypeTable, @ns : Semantics::TypeId,
                    @type_params : Hash(String, TyId), @self_type : TyId?,
-                   @typeofs : Hash(String, TyId)? = nil, @file : FileId? = nil)
+                   @typeofs : Hash(String, TyId)? = nil, @file : FileId? = nil, @structural_patterns : Bool = false)
     end
 
     def run : TyId
@@ -315,22 +315,24 @@ module Opal::Types
         return tp
       end
       # `Tuple(A, B)` is the structural tuple `{A, B}` (args may be splats
-      # or type params, which stay nominal). `Tuple()` is the empty tuple;
+      # or type params). During overload matching, fixed-width structural
+      # patterns retain their elements and named keys even with free vars.
+      # Splatted shapes remain nominal. `Tuple()` is the empty tuple;
       # bare `Tuple` is the generic class.
       if path.lchop("::") == "Tuple" && parens && !splatted &&
-         args.none? { |a| @table[a].kind.type_param? }
+         (@structural_patterns || args.none? { |a| @table[a].kind.type_param? })
         return @table.tuple(args.map { |a| @table.virtualize(a) })
       end
       # `NamedTuple(a: A)` is the structural named tuple `{a: A}`, with
       # the same guards.
       if path.lchop("::") == "NamedTuple" && parens && !names.empty? && !splatted &&
-         args.none? { |a| @table[a].kind.type_param? }
+         (@structural_patterns || args.none? { |a| @table[a].kind.type_param? })
         return @table.named_tuple(names, args.map { |a| @table.virtualize(a) })
       end
       # `Proc(A, R)` is the structural proc `A -> R` (`Proc(*T, R)` and
       # params stay nominal).
       if path.lchop("::") == "Proc" && !args.empty? && !splatted &&
-         args.none? { |a| @table[a].kind.type_param? }
+         (@structural_patterns || args.none? { |a| @table[a].kind.type_param? })
         return @table.proc(args[0...-1], args.last)
       end
       # `Union(A, B)` is the union `A | B`; `Union(*T)` collapses to `T` so
@@ -771,25 +773,24 @@ module Opal::Types
     def self.apply(table : TypeTable, id : TyId, bindings : Hash(TyId, TyId)) : TyId
       return id if bindings.empty?
       t = table[id]
+      return bindings[id]? || id if t.kind.type_param?
+      return id if t.args.empty?
+      rebuild(table, id, t.args.map { |a| apply(table, a, bindings) })
+    end
+
+    # Reconstruct a restriction after substituting its children. Matching
+    # may substitute different occurrences of one variable differently.
+    def self.rebuild(table : TypeTable, id : TyId, args : Array(TyId)) : TyId
+      t = table[id]
+      return id if args == t.args
       case t.kind
-      when .type_param?
-        bindings[id]? || id
-      when .named?
-        return id if t.args.empty?
-        table.named(t.def_id.not_nil!, t.args.map { |a| apply(table, a, bindings) }, virtual: t.virtual)
-      when .union?
-        table.union(t.args.map { |a| apply(table, a, bindings) })
-      when .tuple?
-        table.tuple(t.args.map { |a| apply(table, a, bindings) })
-      when .named_tuple?
-        table.named_tuple(t.names, t.args.map { |a| apply(table, a, bindings) })
-      when .proc?
-        args = t.args.map { |a| apply(table, a, bindings) }
-        table.proc(args[0...-1], args.last)
-      when .metaclass?
-        table.metaclass(apply(table, t.args[0], bindings))
-      else
-        id
+      when .named?       then table.named(t.def_id.not_nil!, args, virtual: t.virtual)
+      when .metaclass?   then table.metaclass(args.first)
+      when .tuple?       then table.tuple(args)
+      when .named_tuple? then table.named_tuple(t.names, args)
+      when .proc?        then table.proc(args[0...-1], args.last)
+      when .union?       then table.union(args)
+      else                    id
       end
     end
 

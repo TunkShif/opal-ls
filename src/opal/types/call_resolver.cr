@@ -82,6 +82,9 @@ module Opal::Types
     property compat = Compatibility::Incompatible
     # Parsed restrictions by parameter index (nil: unrestricted).
     getter restrictions = {} of Int32 => TyId?
+    # Later occurrences of a free variable use the first binding. Index
+    # by argument because several arguments can map to one splat parameter.
+    property bound_restrictions : Hash(Int32, TyId)?
     # Original call argument types (positional, then named).
     property arg_types = [] of TyId
     # Per-argument restricted/cast types routed to this candidate (same order
@@ -331,6 +334,7 @@ module Opal::Types
       c.arg_types = at
       c.matched_arg_types = at
       c.named_names = named_names || site_named_names(site)
+      bind_restrictions(c) unless at.empty? || c.structural.unknown?
       c
     end
 
@@ -444,6 +448,113 @@ module Opal::Types
       cand
     end
 
+    private def argument_restriction(c : MatchedCall, pi : Int32, index : Int32) : TyId?
+      if bound = c.bound_restrictions.try(&.[index]?)
+        return bound
+      end
+      restriction(c, pi)
+    end
+
+    # Bind from the original call (semantic/method_lookup.cr)
+    # before enumerating runtime combinations. Keep the declared restrictions
+    # intact for specificity comparisons between overloads.
+    private def bind_restrictions(c : MatchedCall) : Nil
+      sig = c.signature || return
+      return if sig.free_vars.empty? && !free_owner_params(c, sig) && !sig.params.any?(&.kind.double_splat?)
+      bindings = {} of TyId => TyId
+      params = c.arg_params + c.named_params
+      # Ordinary named arguments expand back into positional order.
+      # After a splat, named-only arguments retain their supplied order.
+      indices = 0...params.size
+      order = if c.named_params.size > 1 && !sig.params.any? { |p| p.kind.splat? || p.kind.double_splat? }
+                indices.to_a.sort_by! { |i| params[i] || sig.params.size }
+              else
+                indices
+              end
+      order.each do |index|
+        pi = params[index] || next
+        param = sig.params[pi]
+        pattern = restriction(c, pi) || next
+        if param.kind.double_splat? && param.restriction.try(&.lstrip.starts_with?("**"))
+          next unless params.index(pi) == index
+          positions = indices.select { |i| params[i] == pi }
+          names = positions.map { |i| c.named_names[i - c.arg_params.size] }
+          tuple = @table.named_tuple(names, positions.map { |i| c.arg_types[i] })
+          bound = @table[bind_pattern(pattern, tuple, bindings, c)]
+          overrides = c.bound_restrictions ||= {} of Int32 => TyId
+          positions.each_with_index do |pos, j|
+            key = bound.names.index(names[j])
+            overrides[pos] = key ? bound.args[key] : @table.unknown
+          end
+          next
+        end
+        next unless Subst.open?(@table, pattern)
+        actual = c.arg_types[index]
+        packed = param.kind.splat? && param.restriction.try(&.lstrip.starts_with?('*'))
+        if packed
+          next if index > 0 && params[index - 1] == pi
+          actual = @table.tuple(c.arg_types[index, params.count(pi)])
+        end
+        bound = bind_pattern(pattern, actual, bindings, c)
+        next if bound == pattern
+        overrides = c.bound_restrictions ||= {} of Int32 => TyId
+        overrides[index] = bound
+        if packed
+          (1...params.count(pi)).each { |j| overrides[index + j] = bound }
+        end
+      end
+    end
+
+    # Unlike inference unification, a repeated variable restricts the next
+    # value. Walk nested patterns left to right, including repeats inside
+    # one tuple. Unresolved projections cannot establish a contradiction.
+    private def bind_pattern(pattern : TyId, actual : TyId, bindings : Hash(TyId, TyId), c : MatchedCall) : TyId
+      p = @table[pattern]
+      if p.kind.type_param?
+        return pattern unless p.def_scope == c.item.object_id || p.def_id == c.match.owner
+        if earlier = bindings[pattern]?
+          return earlier
+        end
+        a = @table[actual]
+        bindings[pattern] = a.virtual || a.kind.pending? || a.kind.no_return? || Subst.open?(@table, actual) ? @table.unknown : actual
+        return pattern
+      end
+      return pattern if p.args.empty?
+      a = @table[actual]
+      parts = a.args
+      if p.kind.named? && a.kind.named? && a.def_id != p.def_id
+        owner = p.def_id.not_nil!
+        inherited = @table.generic_bindings_for(a.def_id.not_nil!, a.args, owner)
+        parts = map[owner].type_params.map { |name| inherited[@table.type_param(name, owner)]? || @table.unknown }
+      elsif p.kind.union?
+        # For a union value, Crystal removes the concrete alternatives
+        # before binding a bare variable (semantic/restrictions.cr).
+        # A single value, including Nil, restricts each arm directly.
+        parts = p.args.map do |arm|
+          if !@table[arm].kind.type_param?
+            @table.unknown
+          elsif !a.kind.union?
+            actual
+          else
+            remaining = a.args.reject do |member|
+              p.args.any? do |other|
+                other != arm && !Subst.open?(@table, other) && matches_exactly(member, other).compatible?
+              end
+            end
+            @table.union(remaining)
+          end
+        end
+      elsif p.kind != a.kind
+        parts = EMPTY_ARGS
+      end
+      args = p.args.map_with_index do |part, i|
+        j = p.kind.named_tuple? ? a.names.index(p.names[i]) : i
+        value = j ? parts[j]? : nil
+        bind_pattern(part, value || @table.unknown, bindings, c)
+      end
+      Subst.rebuild(@table, pattern, args)
+    end
+
     # -- ranking --------------------------------------------------------------------
 
     # Winners over all dispatch-relevant argument type combinations, whether
@@ -523,24 +634,23 @@ module Opal::Types
 
     # Dispatch-relevant argument positions: indices where at least one bound
     # candidate has a non-TypeParam restriction (mirroring Crystal's
-    # `Cover#compute_fast_cover`). Unrestricted and bare `forall T` positions
-    # never split combinations.
+    # `Cover#compute_fast_cover`). A first bare `T` binds the full union.
+    # A later `T` is constrained and can require splitting.
     private def relevant_arg_positions(cands : Array(MatchedCall), site : OriginalCall, total : Int32) : Array(Bool)
       rel = Array(Bool).new(total, false)
       return rel if total == 0
       cands.each do |c|
-        sig = c.signature || next
+        next unless c.signature
         c.arg_params.each_with_index do |pi, i|
           next unless pi && !rel[i]
-          if rt = restriction(c, pi)
+          if rt = argument_restriction(c, pi, i)
             rel[i] = true unless @table[rt].kind.type_param?
           end
         end
         c.named_params.each_with_index do |pi, j|
           idx = site.args.size + j
           next unless pi && !rel[idx]
-          next if sig.params[pi].kind.double_splat?
-          if rt = restriction(c, pi)
+          if rt = argument_restriction(c, pi, idx)
             rel[idx] = true unless @table[rt].kind.type_param?
           end
         end
@@ -565,7 +675,7 @@ module Opal::Types
         next unless pi
         p = sig.params[pi]
         if p.kind.splat? && p.restriction.try(&.lstrip.starts_with?('*'))
-          rt = restriction(c, pi) || next
+          rt = argument_restriction(c, pi, i) || next
           rty = @table[rt]
           if rty.kind.tuple?
             splat_tuples ||= begin
@@ -585,7 +695,7 @@ module Opal::Types
           end
           next
         end
-        rt = restriction(c, pi) || next
+        rt = argument_restriction(c, pi, i) || next
         restricted, was_cast = restrict_arg(arg_types[i], rt, site.args[i].literal, allow_cast: allow_cast)
         if restricted != arg_types[i]
           matched ||= arg_types.dup
@@ -596,9 +706,8 @@ module Opal::Types
 
       c.named_params.each_with_index do |pi, j|
         next unless pi
-        next if sig.params[pi].kind.double_splat?
-        rt = restriction(c, pi) || next
         idx = site.args.size + j
+        rt = argument_restriction(c, pi, idx) || next
         restricted, was_cast = restrict_arg(arg_types[idx], rt, site.named[j][1].literal, allow_cast: allow_cast)
         if restricted != arg_types[idx]
           matched ||= arg_types.dup
@@ -766,7 +875,7 @@ module Opal::Types
         if c.signature.try { |s| p = s.params[pi]; p.kind.splat? && p.restriction.try(&.lstrip.starts_with?('*')) }
           next if splat_checked
           splat_checked = true
-          r = restriction(c, pi) || next
+          r = argument_restriction(c, pi, i) || next
           rt = @table[r]
           if rt.kind.tuple?
             splat_indices = [] of Int32
@@ -781,14 +890,13 @@ module Opal::Types
           end
           next
         end
-        r = restriction(c, pi) || next
+        r = argument_restriction(c, pi, i) || next
         result = result.worst(matches(types[i], r, site.args[i].literal))
         return result if result.incompatible?
       end
       c.named_params.each_with_index do |pi, i|
         next unless pi
-        next if c.signature.try { |s| s.params[pi].kind.double_splat? }
-        r = restriction(c, pi) || next
+        r = argument_restriction(c, pi, site.args.size + i) || next
         result = result.worst(matches(types[site.args.size + i], r, site.named[i][1].literal))
         return result if result.incompatible?
       end
@@ -832,7 +940,7 @@ module Opal::Types
           text = sig.params[pi].restriction
           if text
             tparams = CallResolver.signature_tparams(map, @table, c.match.owner, sig, c.match.bindings, c.match.site.item.object_id)
-            t = TypeExprParser.parse(text, @table, c.match.owner, tparams, c.self_type, file: c.match.site.file)
+            t = TypeExprParser.parse(text, @table, c.match.owner, tparams, c.self_type, file: c.match.site.file, structural_patterns: true)
             bindings = free_owner_params(c, sig) || c.match.bindings
             Subst.apply(@table, t, bindings)
           end

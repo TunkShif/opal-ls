@@ -1166,3 +1166,131 @@ describe "CPA inference baseline and solver observability" do
     end
   end
 end
+
+describe "shared generic restrictions" do
+  it "checks earlier bindings before ranking positional, named, nested and variadic overloads" do
+    src = <<-CR
+      def same(x : T, y : T) forall T; 1; end
+      def same(x, y); "fallback"; end
+      def nested(x : Array(T), y : T) forall T; 1; end
+      def nested(x, y); "fallback"; end
+      def within(x : Tuple(T, T)) forall T; 1; end
+      def within(x); "fallback"; end
+      def many(*xs : T) forall T; 1; end
+      def many(*xs); "fallback"; end
+      def pair(*xs : *Tuple(T, T)) forall T; 1; end
+      def pair(*xs); "fallback"; end
+      def options(**xs : T) forall T; 1; end
+      def options(**xs); "fallback"; end
+      def fields(**xs : **NamedTuple(x: T, y: T)) forall T; 1; end
+      def fields(**xs); "fallback"; end
+      def yielding(x : T, y : T, & : -> Int32) forall T; 1; end
+      def yielding(x, y, &); "fallback"; end
+      class Holder(T)
+        def self.pick(x : T, y : T); 1; end
+        def self.pick(x, y); "fallback"; end
+      end
+      def entry
+        conflict = same(1, "s")
+        equal = same(1, 2)
+        named = same(y: "s", x: 1)
+        array = nested([1], "s")
+        good_array = nested([1], 2)
+        tuple = within({1, "s"})
+        splat = many(1, "s")
+        packed = pair(1, "s")
+        options_call = options(x: 1, y: "s")
+        fields_call = fields(x: 1, y: "s")
+        good_fields = fields(x: 1, y: 2)
+        block_call = yielding(1, "s") { 1 }
+        owner = Holder.pick(1, "s")
+        bound = Holder(Int32).pick(1, "s")
+      end
+      CR
+    typing, state, _ = cpa_setup(src)
+    locals = cpa_def_locals(typing, state, "conflict =")
+    locals.should eq({"conflict" => "String", "equal" => "Int32", "named" => "String",
+                      "array" => "String", "good_array" => "Int32", "tuple" => "String", "splat" => "String",
+                      "options_call" => "String", "fields_call" => "String", "good_fields" => "Int32",
+                      "packed" => "String", "block_call" => "String", "owner" => "String", "bound" => "String"})
+    dispatch = cpa_call_resolution(typing, state, "conflict =", "same")
+    dispatch.complete?.should be_true
+    dispatch.matches.size.should eq 1
+    dispatch.matches.first.site.item.name_range.start.should eq src.byte_index("same(x, y)").not_nil!
+  end
+
+  it "binds a leading union as a whole and narrows later occurrences per overload" do
+    src = <<-CR
+      def same(x : T, y : T) forall T; y; end
+      def same(x, y); false; end
+      def only(x : T, y : T) forall T; 1; end
+      def entry(u : Int32 | String)
+        first = same(u, 1)
+        second = same(1, u)
+        both = same(u, u)
+        bad = only(1, "s")
+      end
+      CR
+    typing, state, _ = cpa_setup(src)
+    locals = cpa_def_locals(typing, state, "first =")
+    locals["first"].should eq "Int32"
+    locals["second"].should eq "Int32 | Bool"
+    locals["both"].should eq "Int32 | String"
+    dispatch = cpa_call_resolution(typing, state, "first =", "only")
+    dispatch.kind.name_only?.should be_true
+    dispatch.partial?.should be_true
+  end
+  it "respects positional expansion, named-only order and nullable restrictions" do
+    src = <<-CR
+      def ordinary(z : T, a : T) forall T; 1; end
+      def ordinary(z, a); false; end
+      def keyword(*, z : T, a : T) forall T; 1; end
+      def keyword(*, z, a); false; end
+      def nullable(x : T?, y : T) forall T; 1; end
+      def nullable(x, y); false; end
+      def only(x : T, y : T) forall T; 1; end
+      def entry(u : Int32 | String, v : Int32?)
+        ordered = ordinary(a: u, z: 1)
+        supplied = keyword(a: u, z: 1)
+        conflict = nullable(1, "s")
+        matched = nullable(v, 1)
+        rejected = nullable(v, nil)
+        uncovered = only(1, u)
+      end
+      CR
+    typing, state, _ = cpa_setup(src)
+    locals = cpa_def_locals(typing, state, "ordered =")
+    locals["ordered"].should eq "Int32 | Bool"
+    locals["supplied"].should eq "Int32"
+    locals["conflict"].should eq "Bool"
+    locals["matched"].should eq "Int32"
+    locals["rejected"].should eq "Bool"
+    dispatch = cpa_call_resolution(typing, state, "ordered =", "only")
+    dispatch.matches.size.should eq 1
+    dispatch.partial?.should be_true
+  end
+
+  it "isolates competing bindings and preserves uncertainty for an unknown first argument" do
+    src = <<-CR
+      def pick(x : T, y : T, z) forall T; 1; end
+      def pick(x, y : T, z : T) forall T; true; end
+      def pick(x, y, z); "fallback"; end
+      def same(x : T, y : T) forall T; 1; end
+      def same(x, y); false; end
+      def entry(missing)
+        right = pick(1, "s", "s")
+        left = pick(1, 1, "s")
+        neither = pick(1, "s", 1)
+        uncertain = same(missing, "s")
+      end
+      CR
+    typing, state, _ = cpa_setup(src)
+    locals = cpa_def_locals(typing, state, "right =")
+    locals["right"].should eq "Bool"
+    locals["left"].should eq "Int32"
+    locals["neither"].should eq "String"
+    dispatch = cpa_call_resolution(typing, state, "right =", "same")
+    dispatch.complete?.should be_false
+    dispatch.matches.size.should eq 2
+  end
+end

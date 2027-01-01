@@ -3,6 +3,31 @@ require "../support/prelude"
 require "../support/fixtures"
 
 describe "native diagnostics" do
+  it "selects the fallback definition and return type for incompatible shared generic restrictions" do
+    src = <<-CR
+      class V
+        def decide(x : T, y : T) forall T; 1; end
+        def decide(x, y); "fallback"; end
+        def nested(x : Array(T), y : T) forall T; 1; end
+        def nested(x, y); "fallback"; end
+        def run : String
+          decide(1, "s")
+        end
+        def other : String
+          nested([1], "s")
+        end
+      end
+      CR
+    with_client({"src/app.cr" => src}, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      c.open("src/app.cr")
+      (c.diagnostics("src/app.cr") || [] of JSON::Any).should be_empty
+      {"decide(1," => 3, "nested([1]" => 5}.each do |needle, line|
+        c.locations("textDocument/definition", "src/app.cr", needle).map(&.line).should eq [line]
+        c.hover!("src/app.cr", needle).should contain("String")
+      end
+    end
+  end
+
   it "publishes live syntax and unresolved require diagnostics on unsaved edits and clears on fix or close" do
     with_client({
       "src/app.cr"    => "require \"./helper\"\nputs 1\n",
