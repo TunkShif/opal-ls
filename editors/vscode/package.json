@@ -243,6 +243,12 @@
           "minimum": 0,
           "description": "Most candidate files one search reads; over it the search fails with a message."
         },
+        "opal.budgets.maxNonProjectViews": {
+          "type": "integer",
+          "default": 12,
+          "minimum": 0,
+          "description": "Maximum cached non-project semantic views per workspace. Active requests can temporarily exceed this limit. Open text is preserved on eviction (0 disables eviction)."
+        },
         "opal.budgets.maxExpansions": {
           "type": "integer",
           "default": 50000,

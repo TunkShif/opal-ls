@@ -115,9 +115,17 @@ IDE::Session → diagnostics and code actions → LSP
 - **Typing state** (`IDE::Typing`: TypeTable + caches) is owned by `IDE::Session`
   and recreated when a view's DefMap object changes (`Session#typing`). `Typing#@results` stores compacted
   `Infer` results in a bounded LRU (evicting stale revisions), `Typing::SourceCache`
-  bounds shared def-range parses and closed-file texts across views, idle
-  non-project views LRU-evict, and transient `Syntax::Tree` / `Syntax::Parser`
-  instances dispose deterministically (`#dispose`).
+  bounds shared def-range parses and closed-file texts across views.
+  Transient `Syntax::Tree` and `Syntax::Parser` instances dispose deterministically (`#dispose`).
+- **Semantic view residency** is independent of open text. Each index keeps
+  the project map and up to `budgets.maxNonProjectViews` other maps (default
+  12, zero disables eviction). Active requests lease maps across cooperative
+  suspension and release them on exit or cancellation. Background scans enter
+  at the cold end of the LRU. Eviction drops the map and its typing together.
+  Open diagnostic readers fall back to the visited file set until the next
+  analysis establishes precise summary dependencies. A suspended scan owns
+  its original engine through completion. `opal/memoryStats` exposes per-index
+  `view_stats`, `view_evictions` and `rebuilds` to compare retention and churn.
 - **Diagnostics use native evidence.** Open overlays are checked against their
   current program view. A failed or incomplete expansion can suppress a finding
   without removing reliable declarations from the rest of the view.

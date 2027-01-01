@@ -157,3 +157,30 @@ describe "spec program views" do
     end
   end
 end
+
+describe "semantic view budget" do
+  it "applies live limits while a common dependency and independent scripts are open" do
+    files = {"shard.yml" => "name: app\n", "src/app.cr" => "class App; end\n"}
+    4.times { |i| files["script#{i}.cr"] = "require \"./src/app\"\nApp.new\n" }
+    with_client(files, budgets: {maxNonProjectViews: 2}) do |c|
+      app = c.open("src/app.cr")
+      4.times do |i|
+        path = "script#{i}.cr"
+        c.open(path)
+        c.locations("textDocument/definition", path, "App.new").map(&.uri).should eq [app]
+      end
+      index = c.server.index
+      index.view_stats["file"].should eq 2
+      index.view_evictions.should eq 2
+      c.notify("workspace/didChangeConfiguration", {settings: {opal: {budgets: {maxNonProjectViews: 0}}}})
+      4.times do |i|
+        c.locations("textDocument/definition", "script#{i}.cr", "App.new").map(&.uri).should eq [app]
+      end
+      index.view_stats["file"].should eq 4
+      c.notify("workspace/didChangeConfiguration", {settings: {opal: {budgets: {maxNonProjectViews: 1}}}})
+      index.view_stats["file"].should eq 1
+      c.locations("textDocument/definition", "script0.cr", "App.new").map(&.uri).should eq [app]
+      index.view_stats["file"].should eq 1
+    end
+  end
+end

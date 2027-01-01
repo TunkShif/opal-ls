@@ -41,6 +41,7 @@ module Opal::LSP
       k("budgets.rename", Float, 5.0, "Same for rename."),
       k("budgets.incomingCalls", Float, 5.0, "Same for incoming calls."),
       k("budgets.maxCandidates", Int, 2000_i64, "Most candidate files one search reads; over it the search fails with a message."),
+      k("budgets.maxNonProjectViews", Int, 12_i64, "Maximum cached non-project semantic views per workspace. Active requests can temporarily exceed this limit. Open text is preserved on eviction (0 disables eviction)."),
       k("budgets.maxExpansions", Int, 50_000_i64, "Most declaration macro expansions per program view before later ones are skipped (0: no limit). Finished hooks keep their own reserved budget."),
       k("budgets.macroExpansion", Float, 30.0, "Seconds declaration macro expansion may run per program view build before stopping (0: no limit)."),
       k("cache.enabled", Bool, true, "Persistent index cache (global stdlib/shard packs, project `.opal/cache/`). `--no-cache` turns it off.", restart: true),

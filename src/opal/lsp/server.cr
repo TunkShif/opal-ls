@@ -529,6 +529,7 @@ module Opal::LSP
           on_file: on_file,
           before_def_map: before_def_map,
           configure: ->(i : Workspace::Index) {
+            i.max_non_project_views = view_budget
             apply_expansion_budgets(i)
             i.on_def_map_capped = ->(stats : Semantics::BuildStats) { warn_def_map_capped(root, stats) }
             i.on_build_yield = -> { build_yield_checkpoint }
@@ -641,6 +642,9 @@ module Opal::LSP
       if changed.includes?("warmup.enabled")
         @settings.bool("warmup.enabled") ? warmup_restart(WarmupRestartTrigger::Settings, detail: "warmup.enabled") : (@warmup_generation += 1)
       end
+      if changed.includes?("budgets.maxNonProjectViews")
+        indexes.each { |idx| idx.max_non_project_views = view_budget }
+      end
       if changed.includes?("budgets.maxExpansions") || changed.includes?("budgets.macroExpansion")
         @warned_capped_roots.clear
         indexes.each { |idx| apply_expansion_budgets(idx) }
@@ -649,6 +653,10 @@ module Opal::LSP
       elsif changed.any?(&.starts_with?("diagnostics."))
         reschedule_open_native_diagnostics
       end
+    end
+
+    private def view_budget : Int32
+      @settings.int("budgets.maxNonProjectViews").clamp(0_i64, Int32::MAX.to_i64).to_i32
     end
 
     private def apply_expansion_budgets(idx : Workspace::Index) : Nil

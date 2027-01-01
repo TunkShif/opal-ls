@@ -36,6 +36,7 @@ and wrong types are logged and ignored. Settings marked *restart* are read once,
 | `budgets.rename` | float | `5.0` | Same for rename. |
 | `budgets.incomingCalls` | float | `5.0` | Same for incoming calls. |
 | `budgets.maxCandidates` | int | `2000` | Most candidate files one search reads; over it the search fails with a message. |
+| `budgets.maxNonProjectViews` | int | `12` | Maximum cached non-project semantic views per workspace. Active requests can temporarily exceed this limit. Open text is preserved on eviction (0 disables eviction). |
 | `budgets.maxExpansions` | int | `50000` | Most declaration macro expansions per program view before later ones are skipped (0: no limit). Finished hooks keep their own reserved budget. |
 | `budgets.macroExpansion` | float | `30.0` | Seconds declaration macro expansion may run per program view build before stopping (0: no limit). |
 
