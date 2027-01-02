@@ -87,24 +87,59 @@ abort budget, cold views, two queued files, cancellation, rapid edits and
 close/reopen. Require current cheap errors on both files without another
 request. Never revive an obsolete semantic error or erase a current cheap one.
 
-### P1 — Measure diagnostic misses and decide error policy
+### Diagnostic reachability and recall
 
-Extend #93 with paired valid and invalid programs and per-site expected
-outcomes. The valid-corpus zero-finding gate cannot detect missed errors.
-Record detected, missed, incomplete with reason, and skipped sites by rule.
+The editor checks declarations and method bodies even when no caller is
+visible. An explicit return annotation contradicted by a known body type
+remains an error. Crystal 1.22.3 accepts the uncalled method because it
+has yet to instantiate it. Count this editor check separately.
 
-- Crystal rejects `class V; def f; yield; end; end; V.new.f`. Opal only
-  reported the explicit `&` form. Share yield evidence between overload
-  resolution and structural diagnostics. Include forwarding and macro cases.
-- Crystal rejects `def g(x); x.no_such_method; end; g(1)`. Opal cleared the
-  prior error and reported nothing. Pilot bounded checks of observed matched
-  specializations alongside #91. Preserve unknown and unreachable cases.
-- Crystal accepts an uncalled `def f : Int32; "oops"; end` inside a class.
-  Opal flags the contradiction. Decide whether to keep this editor policy
-  or distinguish it from an instantiated error before changing severity.
+An untyped parameter alone cannot prove that a receiver lacks a method.
+For `call.undefined_method`, Opal can use a unique, complete dispatch from
+a direct file statement to a source method in that file. It maps supplied
+positional and named arguments to parameters and checks direct calls on
+unrestricted, unreassigned parameters. Each scan checks up to 16 distinct
+method and concrete argument combinations. Each combination can be retried
+independently. Its summary dependencies belong to the document, while its
+inference result stays out of the generic body cache. Repeated failures
+at a single method token produce one finding.
 
-Keep the 28-project precision gate at both audit levels. Retest unsaved
-overlays with real and synthetic preludes. Keep #105 grammar work separate.
+Calls inside other methods, blocks or branches do not establish reachability
+for this check. Neither do omitted arguments, ambiguous dispatch, union
+arguments or macro-generated methods. Incomplete receiver evidence remains
+an abstention. Reaching the limit records `calls.specialization_budget`.
+
+An explicit block parameter or a parsed `yield` in a method makes a block
+mandatory, including conditional and nested yields. Crystal records block
+arity in `syntax/parser.cr` and compares it during overload redefinition
+in `semantic/restrictions.cr`. Opal persists this property in the signature
+so body edits can invalidate callers. Macro text alone is insufficient.
+
+#### Reproduction
+
+Run `make bin/probes/diag_audit` and `python3 tools/probes/diagnostic_recall.py`.
+Each example has a marked source position and its own compiler invocation.
+The Crystal 1.22.3 replay detected 11 of 13 compiler-rejected sites. All
+seven clean controls stayed clean. One additional compiler-accepted case
+exercised the editor policy. These counts describe only the focused
+regression set.
+
+| Rule | Detected | Clean | Incomplete | Unsupported | Editor only | Rejected events |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `call.undefined_method` | 5 | 3 | 1 | 0 | 0 | 6 |
+| `call.arity` | 5 | 3 | 0 | 1 | 0 | 5 |
+| `type.return_mismatch` | 1 | 1 | 0 | 0 | 1 | 2 |
+
+The transitive call `h → g(1)` leaves `calls.unknown_receiver` at the
+receiver in `g`. A `yield` inside `{% if false %}` still requires a block
+in Crystal and is unsupported by the direct syntax check. The replay
+fails on a changed result for either case so improvements require updating
+the baseline. Keep the separate 28-project precision gate at both audit levels.
+
+In the audit JSON, `distinct_by_rule` counts distinct file and byte ranges
+per rule, `by_rule` counts published findings, and `rejected_by_rule` counts
+rejected evaluations. Incomplete counts also describe evaluations. A generic
+body can abstain before a concrete call proves the violation at the same site.
 
 ## Performance work and decision points
 

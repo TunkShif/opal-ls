@@ -54,6 +54,7 @@ Python diff helpers in `tools/probes/`:
 
 | Script | Use |
 |---|---|
+| `diagnostic_recall.py` | Runs isolated positive and negative examples against Crystal and the real prelude. Build `bin/probes/diag_audit` first. Checks exact diagnostic sites, event counts, known gaps and the uncalled return policy. |
 | `types_diff.py BEFORE AFTER [N]` | regressions/improvements between two `types_dump` outputs |
 | `book_diff.py [FILE...]` | compiler `typeof` vs opal for the `__t` markers in `tools/fixtures/book/` (examples from the Crystal 1.22 syntax & semantics book) |
 

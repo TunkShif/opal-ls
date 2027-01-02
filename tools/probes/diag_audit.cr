@@ -130,6 +130,8 @@ target_files.sort!
 
 findings = [] of DiagFinding
 by_rule = Hash(String, Int32).new(0)
+rejected_by_rule = Hash(String, Int32).new(0)
+distinct_by_rule = Hash(String, Int32).new(0)
 incomplete_by_rule = Hash(String, Int32).new(0)
 incomplete_reasons = Hash(String, Int32).new(0)
 accepted_total = 0
@@ -144,6 +146,10 @@ target_files.each do |path|
     accepted_total += res.audit.accepted
     rejected_total += res.audit.rejected
     incomplete_total += res.audit.incomplete
+    res.audit.by_rule.each { |k, v| rejected_by_rule[k] += v }
+    # Count a source range once per rule even if multiple instantiations
+    # reject it. Evaluation events can also exceed published diagnostics.
+    res.diagnostics.uniq { |d| {d.code, d.range} }.each { |d| distinct_by_rule[d.code] += 1 }
     res.audit.incomplete_by_rule.each { |k, v| incomplete_by_rule[k] += v }
     res.audit.incomplete_reasons.each { |k, v| incomplete_reasons[k] += v }
     res.diagnostics.each do |d|
@@ -180,9 +186,9 @@ puts "  diag pass:    #{(t_done - t_load).total_milliseconds.round(1)} ms"
 puts "  diagnostics:  #{findings.size} (accepted=#{accepted_total}, rejected=#{rejected_total}, incomplete=#{incomplete_total})"
 
 unless by_rule.empty?
-  puts "  by rule:"
+  puts "  by rule (diagnostics, distinct sites, rejected events):"
   by_rule.to_a.sort_by { |(k, v)| {-v, k} }.each do |(code, count)|
-    puts "    #{code}: #{count}"
+    puts "    #{code}: #{count}, #{distinct_by_rule[code]}, #{rejected_by_rule[code]}"
   end
 end
 
@@ -216,6 +222,8 @@ if out_path = json_out
     rejected:           rejected_total,
     incomplete:         incomplete_total,
     by_rule:            by_rule,
+    distinct_by_rule:   distinct_by_rule,
+    rejected_by_rule:   rejected_by_rule,
     incomplete_by_rule: incomplete_by_rule,
     incomplete_reasons: incomplete_reasons,
     findings:           findings,
