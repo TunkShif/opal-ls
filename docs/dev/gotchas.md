@@ -45,8 +45,10 @@ changing it. Grammar quirks are in
   `rescue`/`ensure`/`when` are reserved words.
 - Grammar `reserved.global` reserves `end`, `else`, `elsif`, `in`, `then`,
   `rescue`, `ensure`, and `when`, with `reserved('none', $.identifier)`
-  only at genuine name sites; `param.extern_name` stays reserved so
-  unclosed `def foo(` cannot swallow `end`, `block_body_param` /
+  only at genuine name sites; `param.extern_name` keeps `reserved.global` on
+  `$.identifier` and accepts reserved/`?`/`!`-keyword external names only via
+  the same-line scanner lookahead `_keyword_extern_param_name` so unclosed
+  `def foo(` cannot swallow `end`, `block_body_param` /
   `block_body_splat_param` use a `block_param` set (all reserved words
   except `when`) plus a narrow `WHEN_DOT_RECEIVER` token (`when.<ident>`,
   no whitespace) so stdlib `type_guess_visitor.cr` (`|when|` /

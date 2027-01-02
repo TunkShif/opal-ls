@@ -824,20 +824,6 @@ module Opal::Macros
 
     private def write_body(body : Syntax::Node) : Nil
       children = body.raw_named_children
-      # Precompute escapes: a macro node right after macro_content whose
-      # text ends with `\` is escaped (grammar gap C3).
-      strip_backslash = Set(Int32).new
-      escaped = Set(Int32).new
-      children.each_with_index do |c, i|
-        next if i == 0
-        if MACRO_NODES.includes?(c.kind)
-          prev = children[i - 1]
-          if prev.kind.macro_content? && content_tail(prev).ends_with?('\\')
-            strip_backslash << i - 1
-            escaped << i
-          end
-        end
-      end
 
       i = 0
       while i < children.size
@@ -859,43 +845,23 @@ module Opal::Macros
             step!(nxt)
           end
           if run_end == i
-            emit_content(c, strip_backslash: strip_backslash.includes?(i))
+            emit_content(c)
           else
-            emit_content_run(children[i..run_end], strip_backslash: strip_backslash.includes?(run_end))
+            emit_content_run(children[i..run_end])
           end
           i = run_end + 1
           next
         when .macro_expression?
-          if escaped.includes?(i)
-            write_escaped_node(c)
-          else
-            emit_expression(c)
-          end
+          emit_expression(c)
         when .macro_statement?
-          if escaped.includes?(i)
-            write_escaped_node(c)
-          else
-            c.named_children.each { |s| exec_stmt(s) }
-          end
+          c.named_children.each { |s| exec_stmt(s) }
         when .macro_if?, .macro_unless?
-          if escaped.includes?(i)
-            write_escaped_node(c)
-          else
-            emit_if(c)
-          end
+          emit_if(c)
         when .macro_for?
-          if escaped.includes?(i)
-            write_escaped_node(c)
-          else
-            emit_for(c)
-          end
+          emit_for(c)
         when .macro_begin?
-          if escaped.includes?(i)
-            write_escaped_node(c)
-          else
-            inner = c.field(Syntax::Field::Body)
-            inner.try { |b| write_body(b) }
-          end
+          inner = c.field(Syntax::Field::Body)
+          inner.try { |b| write_body(b) }
         when .macro_verbatim?
           if inner = c.field(Syntax::Field::Body)
             write(inner.text, SpanKind::MacroDef, @macro_file, inner.range)
@@ -911,150 +877,26 @@ module Opal::Macros
             write("\n", SpanKind::MacroDef, @macro_file, c.range)
           end
         else
-          if MACRO_NODES.includes?(c.kind)
-            write_escaped_node(c) if escaped.includes?(i)
-          else
-            fail!("unsupported macro body node #{c.type}", c)
-          end
+          fail!("unsupported macro body node #{c.type}", c) unless MACRO_NODES.includes?(c.kind)
         end
         i += 1
       end
     end
 
-    private def content_tail(node : Syntax::Node) : String
-      children = node.named_children
-      last = children.last?
-      if last && last.kind.literal_content?
-        last.text
-      elsif children.empty?
-        node.text
-      else
-        ""
-      end
+    private def emit_content(node : Syntax::Node) : Nil
+      emit_spliced(node, node.text)
     end
 
-    # Emits an escaped macro node (`\{% ... %}` / `\{{ ... }}`): keeps the
-    # outer escaped directive literal (stripping `\` before escaped `{{`/`{%`)
-    # while evaluating any unescaped nested `{{ ... }}` / `%var` inside it.
-    private def write_escaped_node(node : Syntax::Node) : Nil
-      tree_text = node.tree.text
-      splices = [] of Syntax::Node
-      node.walk do |c|
-        next true if c == node
-        if c.kind.macro_expression? || c.kind.macro_var?
-          sb = c.start_byte.to_i
-          preceded_by_bs = sb > 0 && tree_text.byte_at(sb - 1) == '\\'.ord
-          unless preceded_by_bs
-            splices << c
-            next false
-          end
-        end
-        true
-      end
-
-      eval_embedded = !node.kind.macro_expression?
-      if splices.empty?
-        write_verbatim_escaped(node.text, node.range, eval_embedded: eval_embedded)
-        return
-      end
-
-      text = node.text
-      base = node.start_byte.to_i
-      limit = text.bytesize
-      pos = 0
-      splices.each do |s|
-        s_start = clamp_byte(s.start_byte.to_i - base, limit)
-        s_end = clamp_byte(s.end_byte.to_i - base, limit)
-        next if s_start < pos
-        if s_start > pos
-          write_verbatim_escaped(text.byte_slice(pos, s_start - pos), node.range, eval_embedded: eval_embedded)
-        end
-        if s.kind.macro_expression?
-          emit_expression(s)
-        elsif s.kind.macro_var?
-          write(fresh_name(s), SpanKind::CallSite, @call_file, @call.range)
-        end
-        pos = s_end
-      end
-      if pos < limit
-        write_verbatim_escaped(text.byte_slice(pos, limit - pos), node.range, eval_embedded: eval_embedded)
-      end
-    end
-
-    # Emits escaped macro node source: keeps text verbatim (removing `\`
-    # immediately before `{{`/`{%`), and when *eval_embedded* is true (inside
-    # escaped `\{% ... %}`), evaluates any unescaped `{{ ... }}` embedded inside
-    # string/literal content (Tree-sitter keeps `{{ ... }}` inside a string
-    # literal as `literal_content` rather than a `macro_expression`, whereas
-    # Crystal's outer macro lexer still expands it).
-    private def write_verbatim_escaped(text : String, range : TextRange? = nil, *, eval_embedded : Bool = false) : Nil
-      unless eval_embedded && text.includes?("{{")
-        write(text.gsub(/\\(?=\{\{|\{%)/, ""), SpanKind::MacroDef, @macro_file, range)
-        return
-      end
-
-      bytes = text.bytesize
-      i = 0
-      seg_start = 0
-      while i < bytes
-        if text.byte_at(i) == '\\'.ord && i + 2 < bytes &&
-           text.byte_at(i + 1) == '{'.ord &&
-           (text.byte_at(i + 2) == '{'.ord || text.byte_at(i + 2) == '%'.ord)
-          if i > seg_start
-            write(text.byte_slice(seg_start, i - seg_start), SpanKind::MacroDef, @macro_file, range)
-          end
-          seg_start = i + 1
-          i += 3
-        elsif i + 1 < bytes && text.byte_at(i) == '{'.ord && text.byte_at(i + 1) == '{'.ord
-          if close = find_escaped_macro_expr_end(text, i + 2)
-            if i > seg_start
-              write(text.byte_slice(seg_start, i - seg_start), SpanKind::MacroDef, @macro_file, range)
-            end
-            inner_src = text.byte_slice(i + 2, close - (i + 2))
-            inner_tree = Syntax::Parser.parse(inner_src)
-            if !inner_tree.root.has_error? && (expr = inner_tree.root.named_children.find { |c| !c.kind.comment? })
-              emit_value(eval(expr))
-            else
-              write(text.byte_slice(i, close + 2 - i), SpanKind::MacroDef, @macro_file, range)
-            end
-            i = close + 2
-            seg_start = i
-          else
-            i += 2
-          end
-        else
-          i += 1
-        end
-      end
-      if seg_start < bytes
-        write(text.byte_slice(seg_start, bytes - seg_start), SpanKind::MacroDef, @macro_file, range)
-      end
-    end
-
-    # Finds the byte offset of the closing `}}` for an embedded `{{ ... }}`
-    # starting at *start* (right after `{{`), skipping quoted strings and
-    # nested `{ ... }` pairs.
-    private def find_escaped_macro_expr_end(text : String, start : Int32) : Int32?
-      Syntax::Scan.find_macro_tag_close(text.to_slice, start, expr: true).try(&.[0])
-    end
-
-    private def emit_content(node : Syntax::Node, strip_backslash : Bool = false) : Nil
-      text = node.text
-      text = text.byte_slice(0, text.bytesize - 1) if strip_backslash && text.ends_with?('\\')
-      emit_spliced(node, text)
-    end
-
-    private def emit_content_run(nodes : Array(Syntax::Node), strip_backslash : Bool = false) : Nil
+    private def emit_content_run(nodes : Array(Syntax::Node)) : Nil
       first = nodes.first
       last = nodes.last
       range = TextRange.new(first.start_byte, last.end_byte)
       text = first.tree.text.byte_slice(range.start, range.size)
-      text = text.byte_slice(0, text.bytesize - 1) if strip_backslash && text.ends_with?('\\')
       splices = [] of Syntax::Node
       nodes.each do |node|
         node.walk do |c|
           next true if c == node
-          if c.kind.interpolation? || MACRO_NODES.includes?(c.kind)
+          if c.kind.interpolation? || MACRO_NODES.includes?(c.kind) || (c.kind.escape_sequence? && c.text == "\\\\")
             splices << c
             false
           else
@@ -1071,13 +913,13 @@ module Opal::Macros
     # nodes inside them still expand (compiler behaviour, verified).
     # Byte offsets: `text[]` is character indexing, so a multibyte comment
     # or string before a splice (`# 日本語`, emoji) would corrupt the slice
-    # or raise `IndexError`. `strip_backslash` may drop one trailing byte.
+    # or raise `IndexError`.
     private def emit_spliced(node : Syntax::Node, text : String? = nil) : Nil
       text ||= node.text
       splices = [] of Syntax::Node
       node.walk do |c|
         next true if c == node
-        if c.kind.interpolation? || MACRO_NODES.includes?(c.kind)
+        if c.kind.interpolation? || MACRO_NODES.includes?(c.kind) || (c.kind.escape_sequence? && c.text == "\\\\")
           splices << c
           false
         else
@@ -1102,9 +944,11 @@ module Opal::Macros
         while splice_idx < splices.size && clamp_byte((splices[splice_idx].start_byte - base).to_i, limit) < i
           splice_idx += 1
         end
+        next_splice_start = -1
         if splice_idx < splices.size
           s = splices[splice_idx]
           s_start = clamp_byte((s.start_byte - base).to_i, limit)
+          next_splice_start = s_start
           if i == s_start
             write(text.byte_slice(start, i - start), SpanKind::MacroDef, @macro_file, range) if i > start
             emit_splice(s)
@@ -1116,12 +960,20 @@ module Opal::Macros
         end
 
         b = bytes[i]
-        if b == '\\'.ord && i + 2 < limit && bytes[i + 1] == '{'.ord && (bytes[i + 2] == '{'.ord || bytes[i + 2] == '%'.ord)
-          write(text.byte_slice(start, i - start), SpanKind::MacroDef, @macro_file, range) if i > start
-          write(text.byte_slice(i + 1, 2), SpanKind::MacroDef, @macro_file, range)
-          i += 3
-          start = i
-          next
+        if b == '\\'.ord && next_splice_start != i + 1
+          if i + 2 < limit && bytes[i + 1] == '{'.ord && (bytes[i + 2] == '{'.ord || bytes[i + 2] == '%'.ord)
+            write(text.byte_slice(start, i - start), SpanKind::MacroDef, @macro_file, range) if i > start
+            write(text.byte_slice(i + 1, 2), SpanKind::MacroDef, @macro_file, range)
+            i += 3
+            start = i
+            next
+          elsif i + 1 < limit && bytes[i + 1] == '%'.ord
+            write(text.byte_slice(start, i - start), SpanKind::MacroDef, @macro_file, range) if i > start
+            write("%", SpanKind::MacroDef, @macro_file, range)
+            i += 2
+            start = i
+            next
+          end
         end
         if b == '{'.ord && i + 1 < limit && (bytes[i + 1] == '{'.ord || bytes[i + 1] == '%'.ord)
           expr = bytes[i + 1] == '{'.ord
@@ -1161,7 +1013,9 @@ module Opal::Macros
           if v.is_a?(StrV)
             write(v.value, SpanKind::CallSite, @call_file, @call.range)
           else
-            write(format_value(v, @max_output.to_i64 - @io.size), SpanKind::CallSite, @call_file, @call.range)
+            write("\#{", SpanKind::MacroDef, @macro_file, c.range)
+            emit_value(v)
+            write("}", SpanKind::MacroDef, @macro_file, c.range)
           end
         else
           write("\#{", SpanKind::MacroDef, @macro_file, c.range)
@@ -1190,6 +1044,8 @@ module Opal::Macros
         end
       when .macro_var?
         write(fresh_name(c), SpanKind::CallSite, @call_file, @call.range)
+      when .escape_sequence?
+        write(c.text, SpanKind::MacroDef, @macro_file, c.range)
       else
         write(c.text, SpanKind::MacroDef, @macro_file, c.range)
       end

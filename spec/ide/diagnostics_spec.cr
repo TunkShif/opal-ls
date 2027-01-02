@@ -1471,4 +1471,79 @@ describe "diagnostics for observed argument types" do
       result.audit.incomplete_reasons["calls.specialization_budget"].should eq 1
     end
   end
+
+  # Regression coverage for #105: keyword/string external params, escaped macro
+  # tags with nested interpolation, and non-incomplete keyword-field records.
+  it "accepts keyword/string external params and escaped macro tags and checks real errors on keyword-field records" do
+    valid = <<-'CR'
+      def f(end _end = 1, when _when = 2, nil? _n = false, "foo bar" _s = "a")
+        {_end, _when, _n, _s}
+      end
+
+      struct BigDemo
+        {% for n in [8, 16] %}
+          def to_i{{ n }} : Int{{ n }}
+            \{% if Int{{ n }} == Int8 %}
+              0_i8
+            \{% else %}
+              0_i16
+            \{% end %}
+          end
+        {% end %}
+      end
+      CR
+    with_diag_project({"src/valid.cr" => valid}, PRELUDE_FILES) do |s, root|
+      res = diag_for(s, root, "src/valid.cr")
+      res.diagnostics.should be_empty
+      res.audit.incomplete_reasons["syntax.known_grammar_gap"]?.should be_nil
+    end
+
+    dup = <<-CR
+      def g("foo" a = 1, foo b = 2)
+        {a, b}
+      end
+      CR
+    with_diag_project({"src/dup.cr" => dup}, PRELUDE_FILES) do |s, root|
+      res = diag_for(s, root, "src/dup.cr")
+      res.diagnostics.map(&.code).should eq ["decl.duplicate_param"]
+    end
+
+    rec = <<-'CR'
+      macro record(name, *properties)
+        struct {{ name.id }}
+          {% for property in properties %}
+            {% if property.is_a?(TypeDeclaration) %}
+              getter {{ property.var.id }} : {{ property.type }}
+            {% else %}
+              getter :{{ property.id }}
+            {% end %}
+          {% end %}
+          def initialize({{ properties.map { |f| "@#{f.id}".id }.splat }})
+          end
+          {{ yield }}
+          def copy_with({{ properties.map { |p| p.is_a?(TypeDeclaration) ? "#{p.var.id} _#{p.var.id} = @#{p.var.id}".id : "#{p.id} _#{p.id} = @#{p.id}".id }.splat }})
+            self
+          end
+        end
+      end
+
+      module Box
+        record Span, start : Int32, end : Int32 do
+          def len : Int32
+            self.end - start
+          end
+        end
+
+        def self.use(s : Span)
+          s.copy_with(end: 2)
+          s.missing_method
+        end
+      end
+      CR
+    with_diag_project({"src/rec.cr" => rec}, PRELUDE_FILES) do |s, root|
+      res = diag_for(s, root, "src/rec.cr")
+      res.diagnostics.map(&.code).should eq ["call.undefined_method"]
+      res.diagnostics.first.message.should contain("missing_method")
+    end
+  end
 end

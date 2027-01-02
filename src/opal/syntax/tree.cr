@@ -109,11 +109,44 @@ module Opal::Syntax
       @branch_lock.synchronize do
         branches = @branches ||= {} of UInt32 => Tree
         branches[body.start_byte] ||= begin
-          t = Parser.parse_ranges(@text, parts.map(&.range), @line_index)
+          ranges = Tree.unescaped_macro_ranges(@text, parts.map(&.range))
+          t = Parser.parse_ranges(@text, ranges, @line_index)
           t.host = body
           t
         end
       end
+    end
+
+    # Drops the single escape backslash before `\{%` / `\{{` in *ranges* when
+    # statically reparsing macro branch content as regular Crystal code, while
+    # preserving original byte offsets. Returns *ranges* unchanged when no
+    # escaped macro tags appear.
+    def self.unescaped_macro_ranges(text : String, ranges : Array(TextRange)) : Array(TextRange)
+      bytes = text.to_slice
+      out : Array(TextRange)? = nil
+      ranges.each_with_index do |r, idx|
+        s = r.start.to_i
+        e = Math.min(r.end.to_i, bytes.size)
+        seg = s
+        i = s
+        while i + 2 < bytes.size && i < e
+          if bytes[i] == '\\'.ord && bytes[i + 1] == '{'.ord && (bytes[i + 2] == '%'.ord || bytes[i + 2] == '{'.ord)
+            unless out
+              out = Array(TextRange).new(ranges.size + 2)
+              (0...idx).each { |k| out << ranges[k] }
+            end
+            out << TextRange.new(seg.to_u32, i.to_u32) if i > seg
+            seg = i + 1
+            i += 3
+          else
+            i += 1
+          end
+        end
+        if out
+          out << TextRange.new(seg.to_u32, e.to_u32) if e > seg
+        end
+      end
+      out || ranges
     end
 
     # For a `#macro_branch` tree: the branch body in the outer tree (nil

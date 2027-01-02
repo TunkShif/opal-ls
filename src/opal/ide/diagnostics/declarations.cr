@@ -387,7 +387,11 @@ module Opal::IDE
           next if internal.empty? || internal == "_"
 
           ext_node = child.kind.param? ? child.field(Syntax::Field::ExternName) : nil
-          external = ext_node ? ext_node.text : internal
+          external = if ext_node
+                       ext_node.kind.string_node? ? ext_node.named_children.select(&.kind.literal_content?).join(&.text) : ext_node.text
+                     else
+                       internal
+                     end
 
           if prev = seen_internal[internal]?
             diags << Diagnostic.new(

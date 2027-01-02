@@ -6561,4 +6561,106 @@ describe DefMapBuilder do
       map.declarations_incomplete?(DefMap::PROGRAM).should be_true
     end
   end
+
+  # Regression coverage for #105: keyword-field `record` expansion (`copy_with`)
+  # and escaped macro tags with nested interpolation (`big_int.cr` C3).
+  it "expands keyword-field records and escaped macro-for tags without incomplete namespaces" do
+    src = <<-'CR'
+      macro record(name, *properties)
+        struct {{ name.id }}
+          {% for property in properties %}
+            {% if property.is_a?(TypeDeclaration) %}
+              getter {{ property.var.id }} : {{ property.type }}
+            {% else %}
+              getter :{{ property.id }}
+            {% end %}
+          {% end %}
+
+          def initialize({{ properties.map { |f| "@#{f.id}".id }.splat }})
+          end
+
+          {{ yield }}
+
+          def copy_with({{
+            properties.map do |p|
+              if p.is_a?(TypeDeclaration)
+                "#{p.var.id} _#{p.var.id} = @#{p.var.id}".id
+              else
+                "#{p.id} _#{p.id} = @#{p.id}".id
+              end
+            end.splat
+          }})
+            self.class.new({{
+              properties.map do |p|
+                if p.is_a?(TypeDeclaration)
+                  "_#{p.var.id}".id
+                else
+                  "_#{p.id}".id
+                end
+              end.splat
+            }})
+          end
+
+          def clone
+            self
+          end
+        end
+      end
+
+      module Demo
+        record TextRange, start : UInt32, end : UInt32 do
+          def size : UInt32
+            self.end - start
+          end
+        end
+
+        record ZoneTransition, when : Int64, in : UInt8, else : Bool, then : Bool
+      end
+
+      struct BigDemo
+        {% for n in [8, 16, 32, 64, 128] %}
+          def to_i{{ n }} : Int{{ n }}
+            \{% if Int{{ n }} == Int64 %}
+              0_i64
+            \{% else %}
+              0_i{{ n }}
+            \{% end %}
+          end
+
+          def to_u{{ n }} : UInt{{ n }}
+            \{% if UInt{{ n }} == UInt64 %}
+              0_u64
+            \{% else %}
+              0_u{{ n }}
+            \{% end %}
+          end
+        {% end %}
+      end
+      CR
+
+    map, _, _, _ = build_in_memory({"/proj/main.cr" => src}, ["/proj/main.cr"])
+    map.stats.failed.should eq 0
+
+    demo_id = map.lookup_path("Demo").not_nil!
+    tr_id = map.lookup_path("Demo::TextRange").not_nil!
+    zt_id = map.lookup_path("Demo::ZoneTransition").not_nil!
+    big_id = map.lookup_path("BigDemo").not_nil!
+
+    map.declarations_incomplete?(DefMap::PROGRAM).should be_false
+    map.declarations_incomplete?(demo_id).should be_false
+    map.declarations_incomplete?(tr_id).should be_false
+    map.declarations_incomplete?(zt_id).should be_false
+    map.declarations_incomplete?(big_id).should be_false
+
+    %w(initialize start end size copy_with clone).each do |m|
+      mem(map, "Demo::TextRange", m).size.should eq 1
+    end
+    %w(initialize when in else then copy_with clone).each do |m|
+      mem(map, "Demo::ZoneTransition", m).size.should eq 1
+    end
+    [8, 16, 32, 64, 128].each do |n|
+      mem(map, "BigDemo", "to_i#{n}").size.should eq 1
+      mem(map, "BigDemo", "to_u#{n}").size.should eq 1
+    end
+  end
 end

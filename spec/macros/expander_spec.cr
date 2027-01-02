@@ -1940,7 +1940,7 @@ describe "Macro type hierarchy and AST node dispatch parity" do
       end
       CR
     MacroSpec.normalize(MacroSpec.expand!(esc_macro, "gen(ok, 42)")).should eq(
-      %({% if 42 > 0 %} {% puts "\#{ "ok" }=\#{ 42 }:{{ keep }}" %} {% end %})
+      %({% if 42 > 0 %} {% puts "ok=\#{42}:{{ keep }}" %} {% end %})
     )
 
     # Nested brace collections emit `{ ... }` spaces so `{{` is not re-parsed as a macro tag.
@@ -2038,5 +2038,43 @@ describe "Macro type hierarchy and AST node dispatch parity" do
     cap_res = Macros::Expander.new(step_limit: 20).expand_def_body(find_def(loop_src, "big"), "cap.cr")
     cap_res.ok?.should be_false
     cap_res.failure.not_nil!.message.should contain "steps"
+  end
+
+  # Regression coverage for #105: keyword external macro params and escaped
+  # macro tags with nested interpolation, escaped macro vars, and string escapes.
+  it "expands keyword external macro parameters and escaped macro tags cleanly" do
+    kw_macro = <<-CR
+      macro kw(end _end = 1, when _when = 2, nil? _n = 3)
+        {{ _end }} + {{ _when }} + {{ _n }}
+      end
+      CR
+    MacroSpec.normalize(MacroSpec.expand!(kw_macro, "kw(end: 10, when: 20, nil?: 30)")).should eq "10 + 20 + 30"
+
+    esc_macro = <<-'CR'
+      macro gen(v)
+        a = "\%s"
+        b = "\\{{ v }}"
+        c = "\{{ v }}"
+        d = "#{ {{ v }} }"
+        {% for n in [8, 16] %}
+          def to_i{{ n }}
+            \{% if Int{{ n }} == Int8 %}
+              1
+            \{% else %}
+              2
+            \{% end %}
+          end
+        {% end %}
+      end
+      CR
+    expanded = MacroSpec.expand!(esc_macro, "gen(foo)")
+    expanded.should contain %(a = "%s")
+    expanded.should contain %(b = "\\\\foo")
+    expanded.should contain %(c = "{{ v }}")
+    expanded.should contain %(d = "\#{foo}")
+    expanded.should contain "def to_i8"
+    expanded.should contain "{% if Int8 == Int8 %}"
+    expanded.should contain "def to_i16"
+    expanded.should contain "{% if Int16 == Int8 %}"
   end
 end

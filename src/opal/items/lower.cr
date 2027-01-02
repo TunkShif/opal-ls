@@ -672,7 +672,9 @@ module Opal::Items
       if kind.positional? && !p.kind.param? && !p.kind.fun_param?
         return Param.new(kind, nil, nil, p.text, nil, p.range)
       end
-      Param.new(kind, p.field_text(Syntax::Field::Name), p.field_text(Syntax::Field::ExternName),
+      ext_node = p.field(Syntax::Field::ExternName)
+      ext_name = ext_node.try { |n| n.kind.string_node? ? string_value(n) : n.text }
+      Param.new(kind, p.field_text(Syntax::Field::Name), ext_name,
         p.field_text(Syntax::Field::Type), p.field_text(Syntax::Field::Default), p.range)
     end
 
@@ -1094,7 +1096,7 @@ module Opal::Items
         has_err = false
         begin
           pieces.each do |p|
-            tree = Syntax::Parser.parse_ranges(@tree.text, p, @tree.line_index)
+            tree = Syntax::Parser.parse_ranges(@tree.text, Syntax::Tree.unescaped_macro_ranges(@tree.text, p), @tree.line_index)
             parsed_pieces << tree
             if tree.has_error?
               has_err = true
@@ -1104,7 +1106,7 @@ module Opal::Items
           if has_err
             # A declaration can enclose the splits themselves. Reparse the
             # intact wrapper so nested directives retain their lexical owner.
-            wrapped = Syntax::Parser.with_ranges(@tree.text, [body.range], @tree.line_index) do |whole|
+            wrapped = Syntax::Parser.with_ranges(@tree.text, Syntax::Tree.unescaped_macro_ranges(@tree.text, [body.range]), @tree.line_index) do |whole|
               nodes = whole.root.named_children.reject(&.kind.comment?)
               next false if whole.has_error? || nodes.empty?
               next false unless nodes.all? { |n| n.kind.lib_def? || n.kind.module_def? || n.kind.class_def? || n.kind.struct_def? || n.kind.enum_def? }
@@ -1112,7 +1114,7 @@ module Opal::Items
               true
             end
             return if wrapped
-            joined_ok = Syntax::Parser.with_ranges(@tree.text, pieces.flatten, @tree.line_index) do |joined|
+            joined_ok = Syntax::Parser.with_ranges(@tree.text, Syntax::Tree.unescaped_macro_ranges(@tree.text, pieces.flatten), @tree.line_index) do |joined|
               if joined.has_error?
                 false
               else
@@ -1143,28 +1145,13 @@ module Opal::Items
         node.kind.macro_unless? || node.kind.macro_begin?
     end
 
-    # True when *node* is preceded by an odd number of backslashes (`\{% ... %}`),
-    # meaning it is literal escaped macro text for a nested def/macro body rather
-    # than a declaration-level inline macro in this branch.
-    private def escaped_macro_tag?(node : Syntax::Node) : Bool
-      pos = node.start_byte.to_i
-      slashes = 0
-      bytes = @tree.text.to_slice
-      while pos > 0 && bytes[pos - 1] == '\\'.ord
-        slashes += 1
-        pos -= 1
-      end
-      slashes.odd?
-    end
-
     # Gapped parse: the joined statement is already lowered. Splits (the
-    # gap) are lowered after it, skipping escaped tags (`\{% ... %}`) and
-    # splits sitting inside a lowered `def` / `macro` body (e.g. `va_list.cr`),
-    # while still keeping header/param splits (`def f(a, {% if ... %} b)`).
+    # gap) are lowered after it, skipping splits sitting inside a lowered
+    # `def` / `macro` body (e.g. `va_list.cr`), while still keeping
+    # header/param splits (`def f(a, {% if ... %} b)`).
     private def lower_macro_splits(body : Syntax::Node, dest : Array(Item), owner : Item?, vis : Visibility, body_ranges : Array(TextRange)) : Nil
       body.named_children.each do |child|
         next unless macro_body_split?(child)
-        next if escaped_macro_tag?(child)
         next if body_ranges.any?(&.covers?(child.range))
         lower_stmt(child, dest, owner, vis)
       end
@@ -1211,7 +1198,6 @@ module Opal::Items
             piece_idx += 1
             pending_ranges.clear
           end
-          next if escaped_macro_tag?(child)
           pending_ann = lower_macro_split(child, dest, owner, pending_ann, vis)
         end
       end
@@ -1238,7 +1224,7 @@ module Opal::Items
     private def flush_macro_ranges(ranges : Array(TextRange), dest : Array(Item), owner : Item?,
                                    pending_ann : Array(String), vis : Visibility) : Array(String)
       return pending_ann if ranges.empty?
-      Syntax::Parser.with_ranges(@tree.text, ranges, @tree.line_index) do |tree|
+      Syntax::Parser.with_ranges(@tree.text, Syntax::Tree.unescaped_macro_ranges(@tree.text, ranges), @tree.line_index) do |tree|
         lower_body(tree.root, dest, owner, pending_ann, vis: vis)
       end
     end

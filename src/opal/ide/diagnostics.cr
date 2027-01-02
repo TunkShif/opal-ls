@@ -284,30 +284,21 @@ module Opal::IDE
       added
     end
 
-    # Known `tree-sitter-crystal` grammar limitations on valid Crystal code
-    # (never report as user syntax errors; abstain as `Incomplete`):
-    # 1. `x || return { ... }` / `next { ... }` / `break { ... }`: expression-
-    #    position jump parses as a `call` whose following tuple/hash literal is
-    #    misread as a `{ ... }` block.
-    # 2. Escaped macro tags `\{% ... %}` containing nested `{{ ... }}` (#105).
+    # Known `tree-sitter-crystal` grammar limitation on valid Crystal code
+    # (never report as a user syntax error; abstain as `Incomplete`):
+    # `x || return { ... }` / `next { ... }` / `break { ... }`: expression-
+    # position jump parses as a `call` whose following tuple/hash literal is
+    # misread as a `{ ... }` block.
     private def known_grammar_gap_error?(node : Syntax::Node) : Bool
       if node.error? && node.text.matches?(/(?:\|\||&&)\s*(?:return|next|break)\s*\{/)
         return true
       end
       cur = node.parent
       while cur
-        case cur.kind
-        when .block?
-          if cur.text.starts_with?('{') && (call = cur.parent) && call.kind.call?
-            if call.field(Syntax::Field::Receiver).nil? &&
-               (m = call.field(Syntax::Field::Method)) &&
-               m.text.in?("return", "next", "break")
-              return true
-            end
-          end
-        when .macro_if?, .macro_unless?, .macro_elsif?, .macro_else?, .macro_for?, .macro_begin?
-          sb = cur.start_byte
-          if sb > 0 && @state.text.byte_at?(sb.to_i - 1) == '\\'.ord
+        if cur.kind.block? && cur.text.starts_with?('{') && (call = cur.parent) && call.kind.call?
+          if call.field(Syntax::Field::Receiver).nil? &&
+             (m = call.field(Syntax::Field::Method)) &&
+             m.text.in?("return", "next", "break")
             return true
           end
         end

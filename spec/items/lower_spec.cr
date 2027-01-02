@@ -1711,4 +1711,58 @@ describe Items do
     # escaped `\{% raise %}` nor the `{% if %}` inside `def body_if` leaks.
     va.inline_macros.map(&.kind).should eq [InlineKind::For]
   end
+
+  # Regression coverage for #105: keyword and string external parameter names.
+  it "lowers keyword, predicate, and string external parameter names without syntax errors" do
+    src = <<-CR
+      def copy_with(
+        start _start = @start,
+        end _end : UInt32 = @end,
+        when _when : Int64 = @when,
+        in type : Int32 = 1,
+        else _else = 2,
+        elsif _elsif = 3,
+        ensure _ensure = 4,
+        rescue _rescue = 5,
+        then _then = 6,
+        as? _as = 7,
+        is_a? _is_a = 8,
+        nil? _nil = 9,
+        responds_to? _resp = 10,
+        foo? _foo = 11,
+        bar! _bar = 12,
+        "foo bar" _str = 13,
+      )
+      end
+
+      abstract def abs_kw(end _end : Int32, nil? _n : Bool)
+      macro m_kw(end _end = 1, when _when = 2, nil? _n = 3)
+      end
+      CR
+    Syntax::Parser.with_tree(src) do |cst|
+      cst.has_error?.should be_false
+      t = Items::Lower.lower(cst)
+      params = find(t, "copy_with").signature.not_nil!.params
+      params.map { |p| {p.external_name, p.name} }.should eq [
+        {"start", "_start"},
+        {"end", "_end"},
+        {"when", "_when"},
+        {"in", "type"},
+        {"else", "_else"},
+        {"elsif", "_elsif"},
+        {"ensure", "_ensure"},
+        {"rescue", "_rescue"},
+        {"then", "_then"},
+        {"as?", "_as"},
+        {"is_a?", "_is_a"},
+        {"nil?", "_nil"},
+        {"responds_to?", "_resp"},
+        {"foo?", "_foo"},
+        {"bar!", "_bar"},
+        {"foo bar", "_str"},
+      ]
+      find(t, "abs_kw").signature.not_nil!.params.map(&.external_name).should eq ["end", "nil?"]
+      find(t, "m_kw").signature.not_nil!.params.map(&.external_name).should eq ["end", "when", "nil?"]
+    end
+  end
 end

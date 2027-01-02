@@ -15,7 +15,10 @@ with `@[Annotation]` call arguments and `rescue`/`ensure`/`when`
 reservation, and updated to `ae4743f` with scanner fast paths and LR
 state-table reductions: 24,313 states / 5,358 large states / 60.0 MB
 `parser.c` / 8.54 MB `crystal-parser.o`, down from 29,994 / 6,834 /
-73.8 MB / 10.74 MB).
+73.8 MB / 10.74 MB, and updated to `ed5900e` with lookahead keyword and
+string external parameter names (`#105`) and Crystal-faithful escaped
+macro tags (`\{%`, `\{{`, `\%`), bringing stdlib parse coverage to
+100% at 24,315 states / 5,358 large states).
 
 ## Changing the grammar
 
@@ -47,8 +50,8 @@ neither: `src/parser.c` is committed in the grammar repository).
 
 ## Coverage
 
-Crystal 1.22.2 standard library (`share/crystal/src`, 1646 files, ~9 MB):
-1645 error-free files (99.94%) at about 3.8 MB/s on one thread. External
+Crystal 1.22.3 standard library (`share/crystal/src`, 1646 files, ~9 MB):
+1646 error-free files (100.00%) at about 3.8 MB/s on one thread. External
 set (`make grammar-check-ext`: `lib/`, Marten, Athena with specs): 2068 of
 2068. Before Phase 19 (upstream `50ca9e6`): 1635 and 2040.
 `make grammar-check` / `grammar-check-ext` re-run these and list failures;
@@ -62,8 +65,7 @@ What fails today (the deferred list C of Phase 19 in
 
 | Construct | Example | Why deferred |
 |---|---|---|
-| Escaped macro tag with a nested macro expression (C3) | `\{% if Int{{n}} == LibGMP::SI %}` (`big/big_int.cr`, the one stdlib failure) | `\{%` is literal text to Crystal's macro lexer, but the grammar reads `{%` as a macro statement; a scanner try (consume `\{%` as content) broke the corpus's "escaped macro expression" tree and still left the `{% end %}` pairs unbalanced. Needs a model of escaped tags in the macro grammar |
-| Keywords as names — remaining minor edge cases (C5) | Scanner lookahead now handles keyword named arguments (`if:`, `unless:`, `with:`, …), keyword `type_declaration` names (`when : T`, `end : T`), and keyword method/property names | Remaining edge cases (if any) are minor; no failing file in the stdlib or external set |
+| Keywords as names — remaining minor edge cases (C5) | Scanner lookahead now handles keyword named arguments (`if:`, `unless:`, `with:`, …), keyword `type_declaration` names (`when : T`, `end : T`), keyword/string external parameter names (`def copy_with(end _end = @end)`), and keyword method/property names | Remaining edge cases (if any) are minor; no failing file in the stdlib or external set |
 | Error recovery for half-typed code — deferred items (C6) | `@[JSON::` (swallows following `def`) | `end`/`else`/`elsif`/`in`/`then`/`rescue`/`ensure`/`when` reservation (`#28`, `#38`), unclosed `def foo(` before `end`, empty/half-typed `{}`/`[]`/`of` (`#23`), unclosed `e = {` without `}`, and bare `@[` inside a class (local `ERROR`, sibling `def` survives) are fixed |
 
 Not grammar bugs (the compiler rejects them too): mixed hash/named-tuple
