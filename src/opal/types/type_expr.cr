@@ -166,23 +166,8 @@ module Opal::Types
         @pos += 1
         return @table.unknown
       end
-      if peek_str("typeof(")
-        start = @pos
-        @pos += 7
-        # To the balanced `)` (`typeof(foo(1))` nests), then look the
-        # whole `typeof(...)` slice up in the map of body `typeof`s.
-        depth = 1
-        while c = peek
-          @pos += 1
-          case c
-          when '(', '[', '{'
-            depth += 1
-          when ')', ']', '}'
-            depth -= 1
-            break if depth == 0
-          end
-        end
-        return (@typeofs.try { |m| m[@text[start...@pos]]? }) || @table.unknown
+      if peek_typeof?
+        return parse_typeof
       end
       if peek_str("self") && !ident_char?(@text[@pos + 4]?)
         @pos += 4
@@ -193,6 +178,70 @@ module Opal::Types
         return parse_postfix
       end
       parse_path
+    end
+
+    # True when `typeof` followed by optional whitespace and `(` starts at `@pos`.
+    private def peek_typeof? : Bool
+      return false unless peek_str("typeof")
+      i = @pos + 6
+      return false if ident_char?(@text[i]?)
+      while (c = @text[i]?) && c.whitespace?
+        i += 1
+      end
+      @text[i]? == '('
+    end
+
+    # Resolves a `typeof(...)` type expression. Exact CST slice lookup runs
+    # first so arbitrary Crystal literals, regexes, comments, or heredocs inside
+    # `typeof(...)` do not need re-lexing; the balanced scan is a fallback for
+    # standalone `TypeExprParser.parse` calls without a `typeofs` map.
+    private def parse_typeof : TyId
+      if m = @typeofs
+        m.each do |slice, ty|
+          if peek_str(slice)
+            @pos += slice.size
+            return ty
+          end
+        end
+      end
+      start = @pos
+      @pos += 6
+      skip_ws
+      raise IndexError.new unless accept_raw('(')
+      depth = 1
+      while c = peek
+        @pos += 1
+        case c
+        when '"'
+          while ch = peek
+            @pos += 1
+            if ch == '\\'
+              @pos += 1 if peek
+            elsif ch == '"'
+              break
+            end
+          end
+        when '\''
+          while ch = peek
+            @pos += 1
+            if ch == '\\'
+              @pos += 1 if peek
+            elsif ch == '\''
+              break
+            end
+          end
+        when '#'
+          while (ch = peek) && ch != '\n'
+            @pos += 1
+          end
+        when '(', '[', '{'
+          depth += 1
+        when ')', ']', '}'
+          depth -= 1
+          break if depth == 0
+        end
+      end
+      (@typeofs.try { |m| m[@text[start...@pos]]? }) || @table.unknown
     end
 
     private def parse_tuple : TyId

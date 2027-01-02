@@ -99,8 +99,15 @@ describe Types::TypeExprParser do
     i32 = t.named!("Int32")
     parse = ->(s : String, m : Hash(String, Types::TyId)?) { t.to_s(Types::TypeExprParser.parse(s, t, Semantics::DefMap::PROGRAM, typeofs: m)) }
     parse.call("Array(typeof(foo(1)))", {"typeof(foo(1))" => i32}).should eq "Array(Int32)"
-    # Without a map `typeof` is unknown, but the balanced close is found.
+    parse.call("Array(typeof (foo(1)))", {"typeof (foo(1))" => i32}).should eq "Array(Int32)"
+    parse.call("Array(typeof(\")\"))", {"typeof(\")\")" => t.named!("String")}).should eq "Array(String)"
+    # Without a map `typeof` is unknown, but the balanced close is found even
+    # across whitespace, string/char literals, and `#` comments.
     parse.call("Hash(typeof(a(1)), Int32)", nil).should eq "Hash(?, Int32)"
+    parse.call("Hash(typeof (a(1)), Int32)", nil).should eq "Hash(?, Int32)"
+    parse.call("Hash(typeof(\")\"), Int32)", nil).should eq "Hash(?, Int32)"
+    parse.call("Hash(typeof(')'), Int32)", nil).should eq "Hash(?, Int32)"
+    parse.call("Hash(typeof(1 # )\n), Int32)", nil).should eq "Hash(?, Int32)"
   end
 
   it "parses a type prefix and returns the trailing offset" do
@@ -3793,6 +3800,110 @@ describe "Types::Infer generics, unions, structural receivers, and collection li
     type_of_local(r, "nested").should eq "Array(Array(String))"
     type_of_local(r, "u1").should eq "Array(Int32)"
     type_of_local(r, "u2").should eq "Array(String)"
+  end
+
+  it "isolates typeof flow/scope and resolves typeof across whitespace, literals, constants, procs, and case narrowing" do
+    r = infer(<<-CR, 1)
+      class Base
+      end
+
+      class Sub < Base
+      end
+
+      SEED = [1]
+      CONST_ARR = Array(typeof(SEED.first)).new
+      CONST_EMPTY = [] of typeof(SEED.first)
+      CONST_HASH = {} of String => typeof(SEED.first)
+
+      def helper(a : Int32, b : String) : Bool
+        true
+      end
+
+      def f(u : Int32 | String | Bool)
+        x = 1
+        s = "hi"
+
+        # Whitespace before `(` and parens inside string/char/regex/comment literals.
+        spaced = Array(typeof (x)).new
+        str_rparen = Array(typeof(")")).new
+        chr_rparen = Array(typeof(')')).new
+        cmt_rparen = Array(typeof(x # )
+        )).new
+
+        # Flow and scope isolation: assignments and jumps inside typeof do not escape.
+        mut_arr = Array(typeof(x = "nope")).new
+        after_mut = x
+        sib_hash = Hash(typeof(x = "nope"), typeof(x)).new
+        jump_arr = Array(typeof(return "never")).new
+        inner_scope = typeof((z = 42; z))
+
+        # Constants initialized with typeof inside type expressions.
+        c_arr = CONST_ARR
+        c_empty = CONST_EMPTY
+        c_hash = CONST_HASH
+
+        # Declared local with whitespace typeof and virtualized subclass assignment.
+        base = Base.new
+        virt : typeof (base) = Sub.new
+
+        # Method procs and proc literals with typeof param/return annotations.
+        mproc = ->helper(typeof(x), typeof(s))
+        lproc = ->(a : typeof(x)) : typeof(s) { a.to_s }
+        shadow_proc = ->(x : typeof(x)) { x + 1 }
+
+        # Case narrowing on `when typeof(...)` and `when typeof(...) | T`.
+        case_hit = nil
+        case_miss = nil
+        case u
+        when typeof(x)
+          case_hit = u
+        else
+          case_miss = u
+        end
+
+        union_hit = nil
+        union_miss = nil
+        case u
+        when typeof(x) | String
+          union_hit = u
+        else
+          union_miss = u
+        end
+
+        {
+          spaced, str_rparen, chr_rparen, cmt_rparen,
+          mut_arr, after_mut, sib_hash, jump_arr, inner_scope,
+          c_arr, c_empty, c_hash, virt,
+          mproc, lproc, shadow_proc,
+          case_hit, case_miss, union_hit, union_miss,
+        }
+        x
+      end
+      CR
+    type_of_local(r, "spaced").should eq "Array(Int32)"
+    type_of_local(r, "str_rparen").should eq "Array(String)"
+    type_of_local(r, "chr_rparen").should eq "Array(Char)"
+    type_of_local(r, "cmt_rparen").should eq "Array(Int32)"
+    type_of_local(r, "mut_arr").should eq "Array(String)"
+    type_of_local(r, "after_mut").should eq "Int32"
+    outer_x = r[1].bindings.find! { |b| b.name == "x" && b.kind.local? }
+    r[3].to_s(r[0].binding_type(outer_x.id)).should eq "Int32"
+    type_of_local(r, "x").should eq "Int32"
+    type_of_local(r, "sib_hash").should eq "Hash(String, Int32)"
+    type_of_local(r, "jump_arr").should eq "Array(NoReturn)"
+    type_of_local(r, "inner_scope").should eq "Int32.class"
+    type_of_local(r, "c_arr").should eq "Array(Int32)"
+    type_of_local(r, "c_empty").should eq "Array(Int32)"
+    type_of_local(r, "c_hash").should eq "Hash(String, Int32)"
+    type_of_local(r, "virt").should eq "Sub"
+    type_of_local(r, "mproc").should eq "Proc(Int32, String, Bool)"
+    type_of_local(r, "lproc").should eq "Proc(Int32, String)"
+    type_of_local(r, "shadow_proc").should eq "Proc(Int32, Int32)"
+    type_of_local(r, "case_hit").should eq "Int32?"
+    type_of_local(r, "case_miss").should eq "String | Bool | Nil"
+    type_of_local(r, "union_hit").should eq "Int32 | String | Nil"
+    type_of_local(r, "union_miss").should eq "Bool?"
+    r[3].to_s(r[0].return_type).should eq "Int32"
   end
 
   it "propagates scoped TypeParams across multi-level generic inheritance, chained modules, super overrides, and shadowed forall" do

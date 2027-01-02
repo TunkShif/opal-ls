@@ -154,6 +154,36 @@ describe HIR::LowerBody do
     body.expr(cexpr.type_ofs[0]).kind.should eq HIR::ExprKind::TypeOf
   end
 
+  it "isolates typeof local scopes and lowers typeof in sizeof and procs" do
+    body, src = body_of(<<-CR)
+      def m
+        x = 1
+        s = "a"
+        a = typeof((z = 1; z))
+        b = z
+        sz = sizeof(typeof(x))
+        mp = ->foo(typeof(x), typeof(s))
+        pl = ->(x : typeof(x)) : typeof(s) { x }
+      end
+      CR
+    # `z` inside typeof stays in a TypeOf scope and does not bind the outer `z`.
+    z = body.bindings.find!(&.name.== "z")
+    body.scope(z.scope).kind.should eq HIR::ScopeKind::TypeOf
+    refs(z, src).should eq ["d4", "r4"]
+
+    # Outer `x` is read by sizeof, method_proc, and proc literal's param type
+    # (not shadowed by the proc param `x`).
+    xs = body.bindings.select(&.name.== "x")
+    xs.size.should eq 2
+    outer_x = xs.find!(&.kind.local?)
+    proc_x = xs.find!(&.kind.block_arg?)
+    refs(outer_x, src).should eq ["d2", "r6", "r7", "r8"]
+    refs(proc_x, src).should eq ["d8", "r8"]
+
+    s = body.bindings.find!(&.name.== "s")
+    refs(s, src).should eq ["d3", "r7", "r8"]
+  end
+
   it "lowers calls with receivers, named args, and blocks" do
     body, _ = body_of("def m(x)\n  a.b(x, key: 1) { |i| i }\nend")
     call = body.exprs.find! { |e| e.kind.call? && e.name == "b" }

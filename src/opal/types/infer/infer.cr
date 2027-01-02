@@ -291,7 +291,7 @@ module Opal::Types
     # a `while`/`until` loop (matching Crystal's `meta_var.mutably_closured?`).
     private def mutably_closured?(b : HIR::BindingId) : Bool
       binding = @body.binding(b)
-      return true if binding.references.any?(&.kind.write?)
+      return true if binding.references.any? { |r| r.kind.write? && !in_typeof_range?(r.range) }
       decl_expr = @body.first_assign_expr(b) || @body.type_decl_expr(b)
       if expr = decl_expr
         cur = @parent[expr.id]?
@@ -302,6 +302,20 @@ module Opal::Types
         end
       end
       false
+    end
+
+    private def in_typeof_range?(range : TextRange) : Bool
+      @body.scopes.any? { |s| s.kind.type_of? && s.range.covers?(range) }
+    end
+
+    private def enclosing_typeof_scope(scope : HIR::ScopeId) : HIR::ScopeId?
+      sid = scope.as(HIR::ScopeId?)
+      while id = sid
+        s = @body.scope(id)
+        return id if s.kind.type_of?
+        sid = s.parent
+      end
+      nil
     end
 
     # A call whose block parameter is captured (`def f(&block)` without
@@ -536,6 +550,7 @@ module Opal::Types
       @responds = entry_resp.empty? ? {} of HIR::BindingId => Set(String) : entry_resp.dup
       blk.ops.each do |op|
         break if yield op
+        @eval_scope = @body.expr(op.expr).scope
         case op.kind
         in .enter?        then enter(op.expr)
         in .bind_default? then bind_default(op.expr)
@@ -647,7 +662,17 @@ module Opal::Types
 
     # -- environment ------------------------------------------------------------
 
+    @eval_scope = HIR::ScopeId.new(0)
+
     private def assign(b : HIR::BindingId, ty : TyId) : Nil
+      # Inside `typeof(...)`, assignments to outer bindings update only the
+      # isolated `typeof` flow environment and never mutate the outer
+      # binding's recorded runtime type.
+      if (ts = enclosing_typeof_scope(@eval_scope)) && !k_in_scope?(b, ts)
+        @env[b] = ty
+        @responds.delete(b)
+        return
+      end
       if @captured.includes?(b) && (all = @captured_types[b]?)
         # Captured (second pass): the join of every assignment in the body.
         ty = join(all, ty)
@@ -760,6 +785,7 @@ module Opal::Types
       @responds = resp.empty? ? {} of HIR::BindingId => Set(String) : resp.dup
       alive = true
       b.ops.each do |op|
+        @eval_scope = @body.expr(op.expr).scope
         case op.kind
         in .enter?
           @enter_block[op.expr] = b.id.value
@@ -908,9 +934,14 @@ module Opal::Types
         t = @env[b]? || return result
       end
       target = case c.kind
-               when .const?
+               when .const?, .type_of?
                  ct = @table[operand(cond)]
                  ct.kind.metaclass? ? ct.args[0] : nil
+               when .other?
+                 if c.syntax.nilable_constant?
+                   ct = @table[operand(cond)]
+                   ct.kind.metaclass? ? ct.args[0] : nil
+                 end
                when .literal?
                  lt = operand(cond)
                  if c.syntax.nil_node?
@@ -931,6 +962,9 @@ module Opal::Types
                      end
                      return result
                    end
+                 elsif c.name == "|"
+                   ct = @table[operand(cond)]
+                   ct.kind.metaclass? ? ct.args[0] : nil
                  elsif c.bare_call? && c.name == "_"
                    nil
                  end

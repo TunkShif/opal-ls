@@ -7,6 +7,7 @@ module Opal::Types
     private def eval_expr(id : HIR::ExprId) : TyId
       e = @body.expr(id)
       @eval_at = e.range.start
+      @eval_scope = e.scope
       ty = case e.kind
            when .literal?      then literal(e)
            when .nop?          then @table.named!("Nil")
@@ -84,7 +85,7 @@ module Opal::Types
     # those param types select.
     private def method_proc_type(e : HIR::Expr) : TyId
       name = e.name || return @table.unknown
-      params = (e.type_text || "").split('\u0000', remove_empty: true).map { |t| @table.virtualize(parse_type(t)) }
+      params = (e.type_text || "").split('\u0000', remove_empty: true).map { |t| @table.virtualize(parse_type(t, e)) }
       return @table.unknown if params.any? { |p| @table.unknown?(p) }
       recv = e.receiver.try { |r| operand(r) } || implicit_self(e)
       groups = method_groups(recv, name)
@@ -606,9 +607,6 @@ module Opal::Types
                              *, source_loader : SourceLoader? = nil, file : FileId? = nil) : TyId
       v = value.strip
       return table.unknown if v.empty?
-      if v.starts_with?("uninitialized ")
-        return table.virtualize(TypeExprParser.parse(v.lchop("uninitialized "), table, ns, type_params, file: file))
-      end
       case v
       when /\A-?\d[\d_]*(_?[iu]\d+)?\z/       then return table.named!(v =~ /([iu]\d+)\z/ ? ($1.starts_with?('i') ? "Int#{$1[1..]}" : "UInt#{$1[1..]}") : unsuffixed_int_type(v))
       when /\A-?\d[\d_]*\.\d[\d_]*(_?f32)?\z/ then return table.named!(v.ends_with?("f32") ? "Float32" : "Float64")
@@ -621,6 +619,14 @@ module Opal::Types
       return table.named!("Symbol") if single_quoted_symbol?(v)
       return table.named!("Char") if single_char_literal?(v)
       return table.named!("Regex") if single_regex_literal?(v)
+
+      # Fast-path type expressions cannot resolve `typeof(...)` without lowering
+      # the expression body; fall back to full HIR inference (`const_expr_type`).
+      return table.unknown if v.includes?("typeof")
+
+      if v.starts_with?("uninitialized ")
+        return table.virtualize(TypeExprParser.parse(v.lchop("uninitialized "), table, ns, type_params, file: file))
+      end
 
       if v.starts_with?("[] of ")
         rest = v[6..]
@@ -915,11 +921,11 @@ module Opal::Types
       bd = @body.binding(b)
       return nil unless bd.kind.type_decl?
       r = bd.restriction || return nil
-      if r.includes?("typeof(")
+      if (decl = @body.type_decl_expr(b)) && !decl.type_ofs.empty?
         # Its `type_declaration` expr carries the `typeof`s of the type text,
         # which may converge across worklist iterations.
-        t = parse_type(r, @body.type_decl_expr(b))
-        return @table.unknown?(t) ? nil : t
+        t = parse_type(r, decl)
+        return @table.unknown?(t) ? nil : @table.virtualize(t)
       end
       @declared_local_cache.fetch(b) do
         t = parse_type(r)
@@ -1308,8 +1314,8 @@ module Opal::Types
     private def eval_proc(e : HIR::Expr) : TyId
       blk = e.children[0]?.try { |c| @body.expr(c) } || return @table.unknown
       # A declared return (`-> : Int32 | String { 1 }`) is the proc's type.
-      ret = e.type_text.try { |t| parse_type(t) } || @types[blk.id]? || @table.unknown
-      params = block_args(blk).map { |b| @body.binding(b).restriction.try { |r| parse_type(r) } || @table.unknown }
+      ret = e.type_text.try { |t| parse_type(t, e) } || @types[blk.id]? || @table.unknown
+      params = block_args(blk).map { |b| @body.binding(b).restriction.try { |r| @table.virtualize(parse_type(r, e)) } || @table.unknown }
       @table.proc(params, ret)
     end
 
@@ -1346,7 +1352,7 @@ module Opal::Types
           binding = @body.binding(b)
           r = binding.restriction
           assign(b, if r
-            @table.virtualize(parse_type(r))
+            @table.virtualize(parse_type(r, owner))
           elsif path = binding.unpack_path
             base = if single_tuple_unpack
                      unpack_tuple_elem(param_types[0], path[0])
@@ -1369,7 +1375,7 @@ module Opal::Types
         binding = @body.binding(b)
         r = binding.restriction
         assign(b, if r
-          @table.virtualize(parse_type(r))
+          @table.virtualize(parse_type(r, owner))
         elsif binding.splat?
           # `|*args|` collects the arguments up to the bindings after it
           # (`|*a, b|`: `a` stops before `b`, which takes the last one).

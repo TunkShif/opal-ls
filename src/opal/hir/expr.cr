@@ -76,7 +76,8 @@ module Opal::HIR
 
   enum ScopeKind
     Def
-    Block # `do |x| ... end`, `{ |x| ... }`, proc literal
+    Block  # `do |x| ... end`, `{ |x| ... }`, proc literal
+    TypeOf # `typeof(...)`: compile-time only, locals don't leak out
   end
 
   # Lexical scope. Blocks see their parent's bindings; new assignments

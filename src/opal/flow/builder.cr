@@ -50,6 +50,7 @@ module Opal::Flow
     @returns = [] of Source
     @default_bindings = {} of HIR::ExprId => HIR::BindingId
     @default_bind_block = {} of HIR::ExprId => BlockId
+    @in_typeof = 0
     @cur = CFG::ENTRY
 
     def initialize(@body : HIR::Body, @flags : Set(String)? = nil)
@@ -159,6 +160,7 @@ module Opal::Flow
       when .return?, .break?, .next?
         lower_jump(e)
       when .proc_literal?
+        e.type_ofs.each { |t| lower(t) }
         if blk = e.children[0]?
           lower_closure(blk, e)
         end
@@ -176,6 +178,8 @@ module Opal::Flow
         value.try { |v| lower(v) }
         lower(target) if target && !@body.expr(target).kind.local_ref?
         eval(id)
+      when .type_of?
+        lower_typeof(e)
       else
         lower_generic(e)
       end
@@ -414,6 +418,8 @@ module Opal::Flow
           # `return` in a proc literal returns from the proc.
           p.value_owner.try { |o| add_source(o, Source.new(@cur, value)) }
           goto(p.next_to)
+        elsif @in_typeof > 0
+          finish(Terminator::Unreachable, [] of BlockId)
         else
           # `return` without a value returns nil (Source with no expr).
           @returns << Source.new(@cur, value)
@@ -421,17 +427,55 @@ module Opal::Flow
         end
       when .break?
         # The value joins the loop's (or the block's call's) value.
-        ctx.try(&.break_owner).try { |o| add_source(o, Source.new(@cur, value)) }
-        goto(ctx ? ctx.break_to : CFG::EXIT)
+        if ctx
+          ctx.break_owner.try { |o| add_source(o, Source.new(@cur, value)) }
+          goto(ctx.break_to)
+        elsif @in_typeof > 0
+          finish(Terminator::Unreachable, [] of BlockId)
+        else
+          goto(CFG::EXIT)
+        end
       else # next
         if ctx
           ctx.value_owner.try { |o| add_source(o, Source.new(@cur, value)) }
           goto(ctx.next_to)
+        elsif @in_typeof > 0
+          finish(Terminator::Unreachable, [] of BlockId)
         else
           goto(CFG::EXIT)
         end
       end
       start_dead
+    end
+
+    # `typeof(a, b)` evaluates its children in the current flow state without
+    # mutating the enclosing environment, narrowing, rescue handlers, or returns:
+    #
+    #   pre ──► after (Eval typeof)
+    #     └──► eval_b (children..., Unreachable)
+    #
+    # Placing `after` first in `pre.succs` and allocating `eval_b` before
+    # `after` guarantees `eval_b` (and its internal blocks) run before `after`
+    # in both reachable reverse postorder and unreachable `solve_dead` order.
+    private def lower_typeof(e : HIR::Expr) : Nil
+      pre = @cur
+      saved_loops = @loops
+      saved_handlers = @handlers
+      @loops = [] of LoopCtx
+      @handlers = [] of BlockId
+      @in_typeof += 1
+      eval_b = new_block
+      @cur = eval_b
+      e.children.each { |c| lower(c) }
+      finish(Terminator::Unreachable, [] of BlockId)
+      @in_typeof -= 1
+      @loops = saved_loops
+      @handlers = saved_handlers
+      after = new_block
+      @cur = pre
+      goto(after, eval_b)
+      @cur = after
+      eval(e.id)
     end
 
     # Body of a call's block or a proc literal. Runs 0..n times:

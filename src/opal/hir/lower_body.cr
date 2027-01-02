@@ -140,14 +140,18 @@ module Opal::HIR
       when .array_node?, .hash_node?, .tuple_node?, .named_tuple?, .range_node?, .array_like?, .hash_like?
         lower_collection(node)
       when .typeof?
-        lower_children(node, ExprKind::TypeOf)
+        with_scope(node.range, ScopeKind::TypeOf) { lower_children(node, ExprKind::TypeOf) }
       when .pointerof?
         # `pointerof(x)`: the operand is evaluated for its type (and reads
         # the local); the value is `Pointer(T)`.
         kids = node.named_children.map { |c| lower(c) }
         add(ExprKind::Other, node.range, syntax: node.kind, children: kids)
-      when .sizeof?, .instance_sizeof?, .alignof?, .instance_alignof?, .offsetof?
-        # Type operands are not expressions; the value is an Int32.
+      when .sizeof?, .instance_sizeof?, .alignof?, .instance_alignof?
+        # Type operands are not expressions (except nested `typeof(...)`);
+        # the value is an Int32.
+        add(ExprKind::Other, node.range, syntax: node.kind, type_ofs: lower_type_ofs(node))
+      when .offsetof?
+        # Crystal forbids `typeof` inside `offsetof`; the value is an Int32.
         add(ExprKind::Other, node.range, syntax: node.kind)
       when .uninitialized_var?
         type = node.named_child(0)
@@ -649,10 +653,14 @@ module Opal::HIR
       end
     end
 
-    # `->(x : T) { ... }`: params live in the block's scope.
+    # `->(x : T) { ... }`: params live in the block's scope; any `typeof(...)`
+    # inside param/return type annotations evaluates in the enclosing scope.
     private def lower_proc(node : Syntax::Node) : ExprId
       params = node.field(Syntax::Field::Params)
       block = node.field(Syntax::Field::Block)
+      ret_type = node.field(Syntax::Field::Type)
+      ofs = lower_type_ofs(params)
+      ofs.concat(lower_type_ofs(ret_type))
       inner = if block
                 lower_block(block, params)
               else
@@ -662,18 +670,19 @@ module Opal::HIR
                 end
               end
       # `->(x) : R { }`: the declared return type.
-      add(ExprKind::ProcLiteral, node.range, children: [inner], type_text: node.field_text(Syntax::Field::Type))
+      add(ExprKind::ProcLiteral, node.range, children: [inner], type_text: ret_type.try(&.text), type_ofs: ofs)
     end
 
     # `->foo`, `->foo(T, U)`, `->recv.foo(T)`: a proc of a method. The
     # receiver is lowered (it is evaluated); the param types go in
-    # `type_text` (comma-separated).
+    # `type_text` (NUL-separated).
     private def lower_method_proc(node : Syntax::Node) : ExprId
       recv = node.field(Syntax::Field::Receiver).try { |r| lower(r) }
       method = node.field(Syntax::Field::Method)
-      types = node.field(Syntax::Field::Params).try(&.named_children.map(&.text)) || [] of String
+      params = node.field(Syntax::Field::Params)
+      types = params.try(&.named_children.map(&.text)) || [] of String
       add(ExprKind::Other, node.range, syntax: node.kind, name: method.try(&.text), name_range: method.try(&.range),
-        receiver: recv, type_text: types.join('\u0000'))
+        receiver: recv, type_text: types.join('\u0000'), type_ofs: lower_type_ofs(params))
     end
 
     # -- control flow -----------------------------------------------------------
