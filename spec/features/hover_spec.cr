@@ -1404,6 +1404,64 @@ describe "hover on inline def-body macros" do
     end
   end
 
+  # Follow-up coverage for #26: typeof isolation, sizeof, procs, constants, and case narrowing.
+  it "supports hover and references for typeof in sizeof, procs, constants, and case narrowing" do
+    files = {
+      "shard.yml"  => "name: demo\ntargets:\n  demo:\n    main: src/app.cr\n",
+      "src/app.cr" => <<-CR,
+        class BoxItem
+          def pick : Int32
+            42
+          end
+        end
+
+        SEED_ITEMS = [BoxItem.new]
+        BOX_LIST = Array(typeof(SEED_ITEMS.first)).new
+
+        def handle(item : BoxItem) : Int32
+          item.pick
+        end
+
+        def demo(val : BoxItem | String | Bool)
+          holder = BoxItem.new
+          sz = sizeof(typeof(holder))
+          mproc = ->handle(typeof(holder))
+          lproc = ->(item : typeof(holder)) : typeof(holder.pick) { item.pick }
+          mut = Array(typeof(holder = "nope")).new
+          kept = holder
+          const_ref = BOX_LIST
+          case val
+          when typeof(holder)
+            narrowed_box = val
+          else
+            narrowed_rest = val
+          end
+          {sz, mproc, lproc, mut, kept, const_ref}
+        end
+        CR
+    }
+    with_client(files, PRELUDE_FILES) do |c|
+      u = c.open("src/app.cr")
+      c.hover!("src/app.cr", "sz = sizeof").should contain("sz : Int32\n")
+      c.hover!("src/app.cr", "mproc = ->handle").should contain("mproc : Proc(BoxItem, Int32)\n")
+      c.hover!("src/app.cr", "lproc = ->(").should contain("lproc : Proc(BoxItem, Int32)\n")
+      c.hover!("src/app.cr", "item.pick }").should contain("item : BoxItem\n")
+      c.hover!("src/app.cr", "mut = Array").should contain("mut : Array(String)\n")
+      c.hover!("src/app.cr", "kept = holder").should contain("kept : BoxItem\n")
+      c.hover!("src/app.cr", "const_ref = BOX_LIST").should contain("const_ref : Array(BoxItem)\n")
+      c.hover!("src/app.cr", "narrowed_box = val").should contain("narrowed_box : BoxItem\n")
+      c.hover!("src/app.cr", "narrowed_rest = val").should contain("narrowed_rest : String | Bool\n")
+
+      # References on `holder` cover sizeof, method proc, proc literal, typeof assign, and case when.
+      refs = c.request("textDocument/references", {
+        textDocument: {uri: u},
+        position:     c.pos("src/app.cr", "holder = BoxItem", 0),
+        context:      {includeDeclaration: true},
+      }).as_a.map { |loc| loc["range"]["start"]["line"].as_i + 1 }.sort
+      refs.should eq [15, 16, 17, 18, 18, 19, 20, 23]
+    end
+  end
+
   # Audit coverage for #17 & #80 (Refs #93): LCA merging and alias/generic collection literals.
   it "hovers LCA-merged expressions and hash-like / array-like alias literals" do
     files = {

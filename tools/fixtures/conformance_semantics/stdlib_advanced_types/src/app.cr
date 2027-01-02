@@ -327,3 +327,56 @@ def exercise_def_clone_matrix : Nil
 end
 
 exercise_def_clone_matrix
+
+# typeof(...) across type expressions, constants, procs, sizeof, isolation, and case narrowing (#26).
+TYPEOF_SEED = [1]
+TYPEOF_LIST = Array(typeof(TYPEOF_SEED.first)).new
+
+def typeof_proc_helper(n : Int32, s : String) : Bool
+  s.size == n
+end
+
+def exercise_typeof_matrix(val : Int32 | String | Bool) : Int32
+  num = 1
+  str = "ok"
+  spaced = Array(typeof (num)).new
+  # ^ hover:"Array(Int32)"
+  str_rparen = Array(typeof(")")).new
+  # ^ hover:"Array(String)"
+  mut_arr = Array(typeof(num = "mut")).new
+  # ^ hover:"Array(String)"
+  kept_num = num
+  # ^ hover:Int32
+  const_list = TYPEOF_LIST
+  # ^ hover:"Array(Int32)"
+  sz = sizeof(typeof(num))
+  # ^ hover:Int32
+  mproc = ->typeof_proc_helper(typeof(num), typeof(str))
+  # ^ hover:"Proc(Int32, String, Bool)"
+  lproc = ->(a : typeof(num)) : typeof(str) { a.to_s }
+  # ^ hover:"Proc(Int32, String)"
+  case val
+  when typeof(num)
+    hit_num = val
+    # ^ hover:Int32
+    _ = hit_num
+  else
+    miss_num = val
+    # ^ hover:"String | Bool"
+    _ = miss_num
+  end
+  case val
+  when typeof(num) | String
+    hit_union = val
+    # ^ hover:"Int32 | String"
+    _ = hit_union
+  else
+    miss_union = val
+    # ^ hover:Bool
+    _ = miss_union
+  end
+  _ = {spaced, str_rparen, mut_arr, kept_num, const_list, sz, mproc, lproc}
+  num
+end
+
+exercise_typeof_matrix(1)
