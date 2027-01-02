@@ -111,8 +111,13 @@ module Opal::Items
     free_vars : Array(String), # `forall T, U`
     receiver : String?,        # `self` / `Foo` in `def self.foo` / `def Foo.foo`
     is_abstract : Bool,
-    variadic : Bool,       # `fun f(...)`
-    real_name : String? do # `fun foo = c_foo`
+    variadic : Bool,     # `fun f(...)`
+    real_name : String?, # `fun foo = c_foo`
+    implicit_yield : Bool = false do
+    def requires_block? : Bool
+      implicit_yield || params.any?(&.kind.block?)
+    end
+
     def to_s(io : IO) : Nil
       io << '('
       params.join(io, ", ") { |p, o| p.to_s(o) }
@@ -409,6 +414,7 @@ module Opal::Items
       signature.to_s(io)
       if s = signature
         io << s.receiver << s.is_abstract << s.real_name
+        io << '\0' << "yield" if s.implicit_yield
       end
       io << '\0' << detail << '\0' << initializer? << '\0'
       @mixins.each do |m|
@@ -447,6 +453,7 @@ module Opal::Items
       signature.to_s(io)
       if s = signature
         io << s.receiver << s.is_abstract << s.real_name
+        io << '\0' << "yield" if s.implicit_yield
       end
       io << '\0' << detail << '\0' << initializer? << '\0'
       @mixins.each do |m|

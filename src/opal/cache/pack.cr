@@ -10,7 +10,7 @@ module Opal::Cache
 
   # Bumped when the pack layout or any payload encoding changes (bump the
   # patch version too: an old pack must never be read by a new binary).
-  SCHEMA = 10_u32
+  SCHEMA = 11_u32
 
   MAGIC = "OPAL".to_slice
 
@@ -331,7 +331,7 @@ module Opal::Cache
           str(p.restriction); str(p.default); range(p.range)
         end
         str(s.return_type); strs(s.free_vars); str(s.receiver)
-        bool(s.is_abstract); bool(s.variadic); str(s.real_name)
+        bool(s.is_abstract); bool(s.variadic); str(s.real_name); bool(s.implicit_yield)
       else
         u8(0)
       end
@@ -667,7 +667,7 @@ module Opal::Cache
                     params = Array(Items::Param).new(u32) do
                       Items::Param.new(Items::ParamKind.from_value(u8), str, str, str, str, self.range)
                     end
-                    Items::Signature.new(params, str, strs, str, bool, bool, str)
+                    Items::Signature.new(params, str, strs, str, bool, bool, str, bool)
                   end
       detail = str
       initializer = bool

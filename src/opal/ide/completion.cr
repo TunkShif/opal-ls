@@ -576,7 +576,7 @@ module Opal::IDE
         by_name.select! { |name, _| members.all? { |m| member_has?(m, name, include_private: include_private, include_private_macros: include_private_macros, scope: scope) } }
       end
       items = by_name.map do |name, (sites, depth)|
-        blocks, plains = sites.partition { |s| s.item.signature.try(&.params.any?(&.kind.block?)) || false }
+        blocks, plains = sites.partition { |s| s.item.signature.try(&.requires_block?) || false }
         block_only = plains.empty?
         # A mixed method's plain item lists the non-block signature first.
         # Its default `detail` counts every overload; `with_block` narrows
@@ -627,7 +627,7 @@ module Opal::IDE
       first = ctors.first
       detail = first.call_signature
       detail += "  (+#{ctors.size - 1} overloads)" if ctors.size > 1
-      blocks = ctors.all? { |c| c.params.any?(&.kind.block?) }
+      blocks = ctors.all? { |c| c.site.try(&.item.signature.try(&.requires_block?)) }
       CompletionItem.new("new", CompletionKind::Method, detail: detail,
         documentation: first.site.try { |s| Docs.for(@typing.def_map, s) },
         sort_text: "#{member_tier("new", ctors.compact_map(&.site))}00new", overloads: ctors.size,

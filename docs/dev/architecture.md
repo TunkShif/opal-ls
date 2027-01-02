@@ -32,7 +32,7 @@ Dependencies point downward (a layer only uses the ones above it in this table):
 | workspace (core) | `workspace/vfs.cr`, `project.cr`, `require_resolver.cr`, `cache_adapter.cr`, `index.cr` | `VFS` / `FileState` / `Snapshot` (`FileId` interning, overlays, bounded disk-state & line-index LRUs); subprocess-free injectable `Project`; `CrystalPath`-compatible requires; parallel indexing via `Platform::Parallel`; session `ExpansionCache`; incremental early cutoff; one DefMap per program view (`Index::View`); optional `on_def_map_built` and `CacheAdapter` extension hooks |
 | types | `types/ty.cr`, `type_expr.cr`, `infer/`, `prepared_body.cr`, `call_resolver.cr`, `summaries.cr`, `constructors.cr`, `bodies.cr`, `macro_host.cr`, `engine.cr` | interned `Ty`, restriction parser, capture-free `Subst`, dataflow `Infer`, overload resolution, per-call-shape return summaries, `Bodies` / `BodyCache`, `MacroHost` / `MacroTypeRef`, and core solver driver `Types::Engine` (aliased as `IDE::Typing`) |
 | ide | `ide/session.cr`, `ide/syntax_features.cr`, `ide/*.cr` | protocol-free `Opal::IDE::Session` (multi-root/single-root lifecycle, `VFS`/`BodyCache`/`Typing` ownership, unified byte-offset/TextRange query chains), DefMap-free `SyntaxFeatures`, analysis, locals, completion, type info, range-pruned tokens, signature help, navigation, references/rename |
-| cache (native) | `cache.cr`, `cache/pack.cr`, `store.cr`, `local.cr`, `index_adapter.cr` | binary packs (`SCHEMA = 10`: string table, checksum, atomic write); global stdlib/shard item packs, `PackKind::Expansions` sibling packs, project-local packs, and `Cache::IndexAdapter` attaching `Index#store` / `#local` |
+| cache (native) | `cache.cr`, `cache/pack.cr`, `store.cr`, `local.cr`, `index_adapter.cr` | binary packs (`SCHEMA = 11`: string table, checksum, atomic write); global stdlib/shard item packs, `PackKind::Expansions` sibling packs, project-local packs, and `Cache::IndexAdapter` attaching `Index#store` / `#local` |
 | Toolchain (native) | `compiler.cr`, `compiler/job.cr`, `toolchain.cr`, `project_detect.cr` | project discovery and explicit formatting |
 | lsp (native) | `lsp.cr`, `lsp/transport.cr`, `json_rpc.cr`, `server.cr`, `features.cr`, `settings.cr`, `diagnostics.cr`, `formatting.cr`, `expand.cr`, `code_actions.cr`, `job.cr`, `warmup.cr`, `memory_stats.cr`, `perf_stats.cr` | thin JSON-RPC / LSP protocol shell over `Opal::IDE::Session` (transport, UTF-8/16/32 encoding, `Job` fibers/cancellation, progress, settings, warmup, native cache/compiler/formatting commands, LSP serialization) |
 
@@ -389,7 +389,7 @@ big tables via `truncated_value`.
   (`Local#children`: `dirs.pack`, names by directory mtime). The indexing fiber adds entries, queues new requires and
   hands misses to their layer; `flush_cache` writes packs after `load`
   and at shutdown.
-- `Cache::Pack` (`SCHEMA = 10`) layout, `PackKind::Expansions` sibling packs
+- `Cache::Pack` (`SCHEMA = 11`) layout, `PackKind::Expansions` sibling packs
   (`<pack>.expansions.pack` in `Cache::Store` for stdlib and shard depth-0
   expansions, hydrated lazily into `Index#expansion_cache` on miss and logged
   in `index ready`), and `Cache::BUILD_ID` (`src-<digest of src/>+ts-<grammar>`
@@ -560,7 +560,7 @@ big tables via `truncated_value`.
   replay mutations cleanly in program order while read-only consumers stay
   cached and validate against `Macros.value_digest`.
   `Cache::Store` persists eligible stdlib and shard depth-0 expansions
-  (empty or `FlagRead`/`VersionRead`-only `HostRead`s) in `SCHEMA = 10`
+  (empty or `FlagRead`/`VersionRead`-only `HostRead`s) in `SCHEMA = 11`
   `PackKind::Expansions` sibling packs (`<pack>.expansions.pack`), hydrated
   lazily on miss.
 - **Value-position macro calls (`Infer#expansion_call_type`):** a call

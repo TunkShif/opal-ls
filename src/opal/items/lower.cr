@@ -619,6 +619,23 @@ module Opal::Items
         k.const_assign? || k.alias_node? || k.type_def? || k.include? || k.extend?
     end
 
+    # Like Parser#parse_yield, block presence is part of overload identity,
+    # even for conditional yields. A macro fragment alone is not proof.
+    private def implicit_yield?(node : Syntax::Node) : Bool
+      return false if node.has_error? || !node.text.includes?("yield")
+      node.walk do |n|
+        next false if n != node && spill_trigger?(n)
+        case n.kind
+        when .yield?
+          return true
+        when .macro_if?, .macro_unless?, .macro_for?, .macro_expression?, .macro_statement?, .macro_verbatim?, .macro_begin?, .macro_content?
+          next false
+        end
+        true
+      end
+      false
+    end
+
     private def lower_def(node : Syntax::Node, kind : ItemKind, vis : Visibility, *, is_abstract : Bool) : Item
       name_node = node.field(Syntax::Field::Name)
       receiver = node.fields(Syntax::Field::ClassNode).find(&.named?).try(&.text)
@@ -633,7 +650,8 @@ module Opal::Items
       end
       free_vars = node.field(Syntax::Field::Forall).try(&.named_children.map(&.text)) || [] of String
       sig = Signature.new(params, node.field_text(Syntax::Field::Type), free_vars, receiver,
-        is_abstract, variadic, node.field_text(Syntax::Field::RealName))
+        is_abstract, variadic, node.field_text(Syntax::Field::RealName),
+        kind.def? && !is_abstract && params.none?(&.kind.block?) && implicit_yield?(node))
       body_hash = 0_u64
       if kind.macro?
         body_hash = StableHash.hash(node.field(Syntax::Field::Body).try(&.text) || "")

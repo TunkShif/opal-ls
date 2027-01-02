@@ -1384,3 +1384,39 @@ describe "unfinished call arguments" do
     end
   end
 end
+
+describe "block requirements" do
+  it "checks implicit yield across control flow and keeps plain and yielding overloads distinct" do
+    src = <<-'CR'
+      class Visitor
+        def visit; yield; end
+        def conditional; yield if false; end
+        def nested; visit { yield }; end
+        def scoped; with self yield; end
+        def interpolated; "#{yield}"; end
+        def plain; "yield"; end
+        def overloaded; 1; end
+        def overloaded; yield; end
+        def reverse; yield; end
+        def reverse; 2; end
+      end
+      v = Visitor.new
+      v.visit
+      v.conditional
+      v.nested
+      v.scoped
+      v.interpolated
+      v.visit { 1 }
+      v.plain
+      v.overloaded
+      v.overloaded { 2 }
+      v.reverse
+      v.reverse { 2 }
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      ds = diag_for(s, root, "src/app.cr").diagnostics
+      ds.map(&.message).should eq %w(visit conditional nested scoped interpolated).map { |name| "'#{name}' is expected to be invoked with a block, but no block was given" }
+      ds.all?(&.code.==("call.arity")).should be_true
+    end
+  end
+end

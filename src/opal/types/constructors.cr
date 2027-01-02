@@ -71,11 +71,11 @@ module Opal::Types
       result = [] of Constructor
       customs.each do |(ctor, depth)|
         # A nearer generated `new` with the same params replaces it.
-        next if depth > init_depth && generated.any? { |g| same_params?(g.params, ctor.params) }
+        next if depth > init_depth && generated.any? { |g| same_overload?(g.site, ctor.site) }
         result << ctor
       end
       generated.each do |g|
-        next if customs.any? { |(ctor, depth)| depth <= init_depth && same_params?(ctor.params, g.params) }
+        next if customs.any? { |(ctor, depth)| depth <= init_depth && same_overload?(ctor.site, g.site) }
         result << g
       end
       result
@@ -99,7 +99,7 @@ module Opal::Types
     # params redefines (reopened classes).
     private def self.defs(map : Semantics::DefMap, id : Semantics::TypeId, key : String) : Array(Semantics::Site)
       sites = (map[id].members[key]? || return [] of Semantics::Site).select(&.item.kind.def?)
-      sites.reject { |s| sites.any? { |o| o != s && same_params?(o.item.signature.try(&.params), s.item.signature.try(&.params)) && Infer.declared_after?(o, s) } }
+      sites.reject { |s| sites.any? { |o| o != s && Infer.redefines?(o, s) } }
     end
 
     # Whether any superclass of *id* is a generic class (`new.cr:76`).
@@ -121,19 +121,13 @@ module Opal::Types
       sig.copy_with(params: sig.params.map { |p| p.copy_with(name: p.name.try(&.lchop("@@").lchop('@'))) })
     end
 
-    # Same overload for the compiler: param kinds, restrictions, which
-    # ones have defaults, and the names of named-only params.
-    def self.same_params?(a : Array(Items::Param)?, b : Array(Items::Param)?) : Bool
-      return true if a.nil? && b.nil?
-      return a ? a.empty? : b.not_nil!.empty? if a.nil? || b.nil?
-      return false unless a.size == b.size
-      splat = a.index(&.kind.splat?)
-      a.size.times do |i|
-        x, y = a[i], b[i]
-        return false unless x.kind == y.kind && x.restriction == y.restriction && x.default.nil? == y.default.nil? &&
-                            (splat.nil? || i <= splat || x.call_name == y.call_name)
-      end
-      true
+    private def self.same_overload?(a : Semantics::Site?, b : Semantics::Site?) : Bool
+      left = a.try(&.item.signature)
+      right = b.try(&.item.signature)
+      return Infer.redefines_signature?(left, right) if left && right
+      # The implicit constructor takes no arguments or block.
+      sig = left || right
+      !sig || (sig.params.empty? && !sig.requires_block?)
     end
   end
 end

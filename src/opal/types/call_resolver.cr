@@ -355,11 +355,11 @@ module Opal::Types
       # and always accepted (a macro may use `&block`, `{{ yield }}`, or
       # ignore a passed block).
       unless m.site.item.kind.macro?
-        block_p = params.index(&.kind.block?)
+        requires_block = sig.requires_block?
         if site.block
-          return nil unless block_p || source_yields?(m.site)
+          return nil unless requires_block || source_yields?(m.site)
         else
-          return nil if block_p
+          return nil if requires_block
         end
       end
 

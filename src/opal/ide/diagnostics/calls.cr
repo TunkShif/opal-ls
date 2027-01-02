@@ -809,12 +809,12 @@ module Opal::IDE
       map : Semantics::DefMap,
     ) : {String, String}?
       params = sig.params
-      block_p = params.index(&.kind.block?)
-      if has_block && !block_p
+      requires_block = sig.requires_block?
+      if has_block && !requires_block
         # A def without `&block` may still accept a block if its body yields;
         # abstain unless we know the call failed for a non-block reason too.
         return {"incomplete", "calls.block_yield_unknown"}
-      elsif !has_block && block_p
+      elsif !has_block && requires_block
         return {RULE_CALL_ARITY, "'#{name}' is expected to be invoked with a block, but no block was given"}
       end
 

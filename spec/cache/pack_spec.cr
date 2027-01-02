@@ -63,6 +63,7 @@ SAMPLE = <<-CR
       record Point, a : Int32, b = 2
       @w = 1..2
 
+      def visit; yield; end
       def initialize(@z : Int32 = 3)
         @lazy ||= 1
         @m1, @m2 = 1, "a"
@@ -200,7 +201,7 @@ describe Cache do
     linux_new.conditions[0].has_unknown?.should be_true
     box.inline_macros[1].order.should be < linux_new.order
 
-    Cache::SCHEMA.should eq 10_u32
+    Cache::SCHEMA.should eq 11_u32
     pack = round_trip({"/x/inline.cr" => tree})
     back = pack.payload("/x/inline.cr").not_nil!.tree
     same!(tree, back)

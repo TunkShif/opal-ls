@@ -518,3 +518,22 @@ describe "syntax recovery during typing" do
     end
   end
 end
+
+describe "diagnostics for changed block requirements" do
+  it "rechecks an unchanged caller when only an annotated dependency body gains or loses yield" do
+    plain = "class Visitor; def visit : Nil; nil; end; end"
+    files = {"src/app.cr" => %Q(require "./visitor"\nVisitor.new.visit\n), "src/visitor.cr" => plain}
+    with_client(files, PRELUDE_FILES, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      uri = c.open("src/visitor.cr")
+      c.open("src/app.cr")
+      c.wait_diagnostics
+      (c.diagnostics("src/app.cr") || [] of JSON::Any).should be_empty
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 2}, contentChanges: [{text: plain.sub("nil", "yield")}]})
+      c.wait_diagnostics
+      c.diagnostics("src/app.cr").not_nil!.map(&.["code"].as_s).should eq ["call.arity"]
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 3}, contentChanges: [{text: plain}]})
+      c.wait_diagnostics
+      c.diagnostics("src/app.cr").not_nil!.should be_empty
+    end
+  end
+end

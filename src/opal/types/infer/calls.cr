@@ -848,7 +848,7 @@ module Opal::Types
     end
 
     def self.redefines_signature?(a : Items::Signature, b : Items::Signature) : Bool
-      return false unless a.params.any?(&.kind.block?) == b.params.any?(&.kind.block?)
+      return false unless a.requires_block? == b.requires_block?
 
       sa = a.params.index(&.kind.splat?)
       sb = b.params.index(&.kind.splat?)
@@ -924,6 +924,7 @@ module Opal::Types
         in .block?        then key << "&"
         end
       end
+      key << "&" if sig.implicit_yield
       key
     end
 
