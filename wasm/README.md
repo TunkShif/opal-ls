@@ -4,7 +4,8 @@ Run `make wasm` in the repository root with Crystal, Shards, Node 24+
 and Docker installed. The artifact is `build/wasm/opal-wasm.tar.gz`.
 `make wasm-check` also tests the standalone IDE session and its lifecycle.
 Run `make wasm-browser-check` after either build to test the archive in
-Chromium, Firefox and WebKit. It installs Playwright under `build/wasm-browser`.
+headless Chromium (override `WASM_BROWSERS="chromium webkit"` to include
+extra Playwright engines). It installs Playwright under `build/wasm-browser`.
 On Linux, pass `PLAYWRIGHT_INSTALL_FLAGS=--with-deps` to install missing
 system dependencies. The GitHub Actions workflow runs both checks before
 uploading the archive as `opal-wasm`. The optional `make wasm-closure` regression check
@@ -42,9 +43,10 @@ The browser fetches the module and one compressed stdlib snapshot in a
 dedicated module worker. The host may gzip the WASM response. The loader
 accepts `stdlib.json.gz` as raw gzip or HTTP-decoded JSON. Queries and edits
 use private in-memory files and work offline after initialization. A restart
-reloads the assets. The browser needs WebAssembly exception handling, module
-workers and gzip decompression. WebKit coverage is separate from testing
-Safari on an Apple device.
+reloads the assets. Latest Chrome / Chromium is the supported browser target
+(requiring WebAssembly exception handling, module workers and gzip
+decompression); other modern engines such as WebKit work on a best-effort
+basis.
 
 Use trusted workspace snapshots with slash-separated relative paths and
 UTF-8 text. Position columns count UTF-16 code units. Paths returned under

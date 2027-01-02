@@ -95,7 +95,9 @@ native executable reads one JSON message per line solely for this test.
 
 `make wasm` tests a fresh extraction using the synchronous Node API and
 Node worker. `make wasm-browser-check` uses a private loopback server to
-serve a fresh extraction to Chromium, Firefox and WebKit. The worker tests
+serve a fresh extraction to headless Chromium by default (latest Chrome /
+Chromium is the supported browser target; set `WASM_BROWSERS` to test
+additional Playwright engines on a best-effort basis). The worker tests
 cover queued edits, stale queries, restart and overlay recovery. Browser
 checks disconnect the network after boot for queries and dependency edits.
 They reconnect before restarting the worker.

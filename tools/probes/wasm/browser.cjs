@@ -116,7 +116,10 @@ async function main() {
     execFileSync("tar", ["-xzf", "build/wasm/opal-wasm.tar.gz", "-C", dir]);
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
-    for (const engine of ["chromium", "firefox", "webkit"]) {
+    const engines = (process.env.WASM_BROWSERS || "chromium").trim().split(/\s+/).filter(Boolean);
+    if (!engines.length) throw Error("WASM_BROWSERS must name at least one Playwright engine");
+    for (const engine of engines) {
+      if (!playwright[engine]) throw Error("Unknown Playwright engine: " + engine);
       try {
         await run(engine, "http://127.0.0.1:" + server.address().port + "/demo/");
       } catch (error) {

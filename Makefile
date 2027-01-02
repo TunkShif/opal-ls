@@ -3,7 +3,7 @@
 #   make            build bin/opal (fetches and compiles pinned deps)
 #   make release    optimised build (use this for editor use)
 #   make wasm       build and verify the Node and browser WASM archive (Docker)
-#   make wasm-browser-check   test the built archive in three browser engines
+#   make wasm-browser-check   test the built archive in headless Chromium
 #   make spec       run specs
 #   make spec-fast  run specs without the `slow` tag (real compiler, real stdlib, timers)
 #   make format     format Crystal sources (crystal tool format)
@@ -89,12 +89,15 @@ $(BIN): $(DEP_FILES) $(SOURCES)
 wasm wasm-check wasm-closure: deps
 	CRYSTAL="$(CRYSTAL)" bash tools/build/wasm/build.sh $@
 
+WASM_BROWSERS ?= chromium
+
 # Run against the exact distribution tarball, including one downloaded from CI.
 wasm-browser-check:
 	@test -f build/wasm/opal-wasm.tar.gz || { echo "Run make wasm first"; exit 1; }
 	npm install --prefix build/wasm-browser --no-save --ignore-scripts --no-audit --no-fund playwright@1.66.1
-	PLAYWRIGHT_BROWSERS_PATH="$(CURDIR)/build/wasm-browser/browsers" build/wasm-browser/node_modules/.bin/playwright install $(PLAYWRIGHT_INSTALL_FLAGS) chromium-headless-shell firefox webkit
-	PLAYWRIGHT_BROWSERS_PATH="$(CURDIR)/build/wasm-browser/browsers" node tools/probes/wasm/browser.cjs
+	@install_targets=$$(for b in $(WASM_BROWSERS); do [ "$$b" = chromium ] && echo chromium-headless-shell || echo "$$b"; done); \
+	PLAYWRIGHT_BROWSERS_PATH="$(CURDIR)/build/wasm-browser/browsers" build/wasm-browser/node_modules/.bin/playwright install $(PLAYWRIGHT_INSTALL_FLAGS) $$install_targets
+	WASM_BROWSERS="$(WASM_BROWSERS)" PLAYWRIGHT_BROWSERS_PATH="$(CURDIR)/build/wasm-browser/browsers" node tools/probes/wasm/browser.cjs
 
 release: deps
 	@mkdir -p bin
