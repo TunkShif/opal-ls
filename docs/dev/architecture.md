@@ -13,6 +13,7 @@ compile time by `make boundary-check`:
 
 - `src/opal/core.cr` — protocol-free, compiler-free, disk-cache-free semantic core.
 - `src/opal/ide.cr` — protocol-free IDE queries and stateful `Opal::IDE::Session` over `core.cr`.
+- `src/wasm.cr` / `src/opal/wasm/bridge.cr` — synchronous length-delimited JSON/C-ABI worker bridge over `ide.cr` (never imported by `lsp.cr`; paired with shipped JS/TS adapters in `wasm/`).
 - `src/opal/lsp.cr` / `src/opal.cr` — full native library (`ide.cr` + `cache/` +
   `compiler/` + `lsp/`).
 
@@ -32,13 +33,15 @@ Dependencies point downward (a layer only uses the ones above it in this table):
 | workspace (core) | `workspace/vfs.cr`, `project.cr`, `require_resolver.cr`, `cache_adapter.cr`, `index.cr` | `VFS` / `FileState` / `Snapshot` (`FileId` interning, overlays, bounded disk-state & line-index LRUs); subprocess-free injectable `Project`; `CrystalPath`-compatible requires; parallel indexing via `Platform::Parallel`; session `ExpansionCache`; incremental early cutoff; one DefMap per program view (`Index::View`); optional `on_def_map_built` and `CacheAdapter` extension hooks |
 | types | `types/ty.cr`, `type_expr.cr`, `infer/`, `prepared_body.cr`, `call_resolver.cr`, `summaries.cr`, `constructors.cr`, `bodies.cr`, `macro_host.cr`, `engine.cr` | interned `Ty`, restriction parser, capture-free `Subst`, dataflow `Infer`, overload resolution, per-call-shape return summaries, `Bodies` / `BodyCache`, `MacroHost` / `MacroTypeRef`, and core solver driver `Types::Engine` (aliased as `IDE::Typing`) |
 | ide | `ide/session.cr`, `ide/syntax_features.cr`, `ide/*.cr` | protocol-free `Opal::IDE::Session` (multi-root/single-root lifecycle, `VFS`/`BodyCache`/`Typing` ownership, unified byte-offset/TextRange query chains), DefMap-free `SyntaxFeatures`, analysis, locals, completion, type info, range-pruned tokens, signature help, navigation, references/rename |
+| wasm (worker) | `src/wasm.cr`, `wasm/bridge.cr` (JS/TS adapters in `wasm/`) | synchronous JSON/C-ABI worker dispatcher over `Opal::IDE::Session` for `wasm32-unknown-emscripten` (`opal_boot`, `opal_request`, `opal_response_size`) |
 | cache (native) | `cache.cr`, `cache/pack.cr`, `store.cr`, `local.cr`, `index_adapter.cr` | binary packs (`SCHEMA = 11`: string table, checksum, atomic write); global stdlib/shard item packs, `PackKind::Expansions` sibling packs, project-local packs, and `Cache::IndexAdapter` attaching `Index#store` / `#local` |
 | Toolchain (native) | `compiler.cr`, `compiler/job.cr`, `toolchain.cr`, `project_detect.cr` | project discovery and explicit formatting |
 | lsp (native) | `lsp.cr`, `lsp/transport.cr`, `json_rpc.cr`, `server.cr`, `features.cr`, `settings.cr`, `diagnostics.cr`, `formatting.cr`, `expand.cr`, `code_actions.cr`, `job.cr`, `warmup.cr`, `memory_stats.cr`, `perf_stats.cr` | thin JSON-RPC / LSP protocol shell over `Opal::IDE::Session` (transport, UTF-8/16/32 encoding, `Job` fibers/cancellation, progress, settings, warmup, native cache/compiler/formatting commands, LSP serialization) |
 
 `cache/`, `compiler/`, and `lsp/` are loaded only
-by `src/opal/lsp.cr` / `src/opal.cr` — never by `src/opal/core.cr` or
-`src/opal/ide.cr`.
+by `src/opal/lsp.cr` / `src/opal.cr` — never by `src/opal/core.cr`,
+`src/opal/ide.cr`, or `src/opal/wasm/bridge.cr`. `wasm/` is never loaded by
+`src/opal/lsp.cr`.
 
 CLI (`src/main.cr`): `lsp [--no-cache]`, `dump-cst [--ranges] FILE`,
 `dump-items FILE`, `dump-hir FILE LINE`, `dump-cfg FILE LINE`,
