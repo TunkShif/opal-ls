@@ -1252,12 +1252,14 @@ describe "diagnostics with the installed standard library" do
         a + b
       end
       add(1, 2)
+      def read_size(value); value.size; end
+      read_size(1)
       def example : String
         42
       end
       x : String = 42
       CR
-    good = bad.gsub("42", %("ok")).sub("add(1, 2)", %(add("a", "b")))
+    good = bad.gsub("42", %("ok")).sub("add(1, 2)", %(add("a", "b"))).sub("read_size(1)", %(read_size("ok")))
     %w(loose virtual target isolated).each do |mode|
       root = File.tempname("opal-stdlib")
       Dir.mkdir(root)
@@ -1288,7 +1290,7 @@ describe "diagnostics with the installed standard library" do
           audit.incomplete_by_rule["type.generic_arity"].should eq 0
           result.diagnostics.map(&.code).should eq ["call.no_overload"]
         else
-          result.diagnostics.map(&.code).sort.should eq %w(call.no_overload type.assign_mismatch type.return_mismatch)
+          result.diagnostics.map(&.code).sort.should eq %w(call.no_overload call.undefined_method type.assign_mismatch type.return_mismatch)
         end
         session.diagnostics(session.change(uri, good).state.not_nil!).diagnostics.should be_empty
         File.read(path).should eq good
@@ -1324,6 +1326,7 @@ describe "resuming diagnostic checks" do
   it "retains completed bodies and discards partial diagnostics and audit evidence" do
     src = String.build do |io|
       io << "require \"./missing\"\n"
+      io << "def visit(x); x.absent; end\nvisit(1)\nvisit(2)\n"
       60.times { |i| io << "def m#{i}; 1.wrong; 1.also_wrong; end\n" }
       io << "def last : String; 1; end\n"
     end
@@ -1343,7 +1346,7 @@ describe "resuming diagnostic checks" do
       resumed = scan.run
       fresh = s.diagnostics(state)
       resumed.diagnostics.should eq fresh.diagnostics
-      resumed.diagnostics.count(&.code.==("call.undefined_method")).should eq 120
+      resumed.diagnostics.count(&.code.==("call.undefined_method")).should eq 121
       resumed.audit.by_rule.should eq fresh.audit.by_rule
       resumed.audit.accepted.should eq fresh.audit.accepted
       resumed.audit.incomplete_reasons.should eq fresh.audit.incomplete_reasons
@@ -1417,6 +1420,55 @@ describe "block requirements" do
       ds = diag_for(s, root, "src/app.cr").diagnostics
       ds.map(&.message).should eq %w(visit conditional nested scoped interpolated).map { |name| "'#{name}' is expected to be invoked with a block, but no block was given" }
       ds.all?(&.code.==("call.arity")).should be_true
+    end
+  end
+end
+
+describe "diagnostics for observed argument types" do
+  it "binds named and positional arguments and reports one site for several failing shapes" do
+    src = <<-CR
+      def inspect_value(label, value)
+        value.nonexistent
+      end
+      inspect_value(1, "s")
+      inspect_value(1, "s")
+      inspect_value(value: 1, label: "s")
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      result = diag_for(s, root, "src/app.cr")
+      result.diagnostics.map(&.code).should eq ["call.undefined_method"]
+      result.diagnostics.first.message.should contain("for String")
+      result.audit.by_rule["call.undefined_method"].should eq 2
+    end
+  end
+
+  it "checks only witnessed calls and keeps declaration contradictions visible" do
+    src = <<-CR
+      def dormant(x); x.absent; end
+      def wrapper; dormant(1); end
+      def guarded(x); x.absent if false; end
+      guarded(1)
+      def wrong : Int32; "bad"; end
+      class Box
+        def check(x); x.absent; end
+      end
+      Box.new.check(1)
+      CR
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      result = diag_for(s, root, "src/app.cr")
+      result.diagnostics.map(&.code).should eq %w(type.return_mismatch call.undefined_method)
+      result.diagnostics.last.message.should contain("for Int32")
+    end
+  end
+
+  it "abstains on further shapes when the bounded scan is exhausted" do
+    src = String.build do |io|
+      17.times { |i| io << "def visit#{i}(x); x.absent; end\nvisit#{i}(1)\n" }
+    end
+    with_diag_project({"src/app.cr" => src}, PRELUDE_FILES) do |s, root|
+      result = diag_for(s, root, "src/app.cr")
+      result.diagnostics.size.should eq 16
+      result.audit.incomplete_reasons["calls.specialization_budget"].should eq 1
     end
   end
 end

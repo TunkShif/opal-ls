@@ -393,7 +393,18 @@ module Opal::Types
       PhaseTimer.measure_infer { run_uncached(state, body) }
     end
 
-    private def run_uncached(state : FileState, body : HIR::Body) : Types::Infer
+    # A call-specific environment must never enter the body-only result LRU.
+    # Share summary reads and completion tracking with the requesting scan.
+    def infer_specialization(state : FileState, body : HIR::Body, args : Array(TyId), *, collect_reads : Set(Summaries::Read)? = nil) : InferResult
+      inf, reads, status = @summaries.open_scope do
+        PhaseTimer.measure_infer { run_uncached(state, body, args) }
+      end
+      collect_reads.try &.concat(reads)
+      inf.completion_status = inf.completion_status.merge(status)
+      inf.to_result
+    end
+
+    private def run_uncached(state : FileState, body : HIR::Body, args : Array(TyId)? = nil) : Types::Infer
       # A file body spans every namespace of the file; its own namespace
       # is the program (code inside `class Foo ... end` gets Foo through
       # `type_body_ns`). `namespace_at(0)` would pick a type declared at
@@ -448,6 +459,7 @@ module Opal::Types
         inf.type_body_ns = ->(offset : UInt32) { @def_map.namespace_at(file, offset) }
       end
       inf.file = state.id
+      inf.param_args = args if args
       inf.with_tree(state.tree).run
     end
 

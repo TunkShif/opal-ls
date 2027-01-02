@@ -537,3 +537,45 @@ describe "diagnostics for changed block requirements" do
     end
   end
 end
+
+describe "live diagnostics for observed argument types" do
+  it "publishes the current failing specialization and clears when the call disappears" do
+    source = "def g(x); x.size; end\n"
+    with_client({"src/app.cr" => source}, real_stdlib: true, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      uri = c.open("src/app.cr")
+      c.wait_diagnostics
+      (c.diagnostics("src/app.cr") || [] of JSON::Any).should be_empty
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 2}, contentChanges: [{text: source + "g(1)"}]})
+      c.wait_diagnostics
+      c.diagnostics("src/app.cr").not_nil!.map(&.["code"].as_s).should eq ["call.undefined_method"]
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 3}, contentChanges: [{text: source + %(g("ok"))}]})
+      c.wait_diagnostics
+      c.diagnostics("src/app.cr").not_nil!.should be_empty
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 4}, contentChanges: [{text: source + "g(1)"}]})
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 5}, contentChanges: [{text: source}]})
+      c.wait_diagnostics
+      c.diagnostics("src/app.cr").not_nil!.should be_empty
+    end
+  end
+end
+
+describe "invalidation of observed argument types" do
+  it "refreshes an untouched call when an unsaved dependency changes its inferred return" do
+    files = {
+      "src/app.cr"   => %Q(require "./input"\ndef measure(x); x.size; end\nmeasure(input_value)\n),
+      "src/input.cr" => %(def input_value; "ok"; end),
+    }
+    with_client(files, real_stdlib: true, diagnostics: {enabled: true, debounceMs: 0}) do |c|
+      uri = c.open("src/input.cr")
+      c.open("src/app.cr")
+      c.wait_diagnostics
+      (c.diagnostics("src/app.cr") || [] of JSON::Any).should be_empty
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 2}, contentChanges: [{text: "def input_value; 1; end"}]})
+      c.wait_diagnostics
+      c.diagnostics("src/app.cr").not_nil!.map(&.["code"].as_s).should eq ["call.undefined_method"]
+      c.notify("textDocument/didChange", {textDocument: {uri: uri, version: 3}, contentChanges: [{text: files["src/input.cr"]}]})
+      c.wait_diagnostics
+      c.diagnostics("src/app.cr").not_nil!.should be_empty
+    end
+  end
+end

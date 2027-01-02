@@ -59,6 +59,86 @@ module Opal::IDE
           want_prot: want_prot,
         )
       end
+      @observed_calls.each do |call|
+        check do |diags, audit|
+          check_body_calls(call.body, typing, map, table, diags, audit,
+            skip_ranges: nil, is_file_body: false, has_object: has_object,
+            want_undef: true, want_arity: false, want_unknown_named: false,
+            want_missing_named: false, want_no_overload: false, want_union: false,
+            want_priv: false, want_prot: false, args: call.args)
+        end
+      end
+    end
+
+    private record ObservedCall, body : HIR::Body, args : Array(Types::TyId)
+    @observed_calls = [] of ObservedCall
+    private MAX_OBSERVED_CALLS = 16
+
+    # Only direct file statements witness instantiation. A call inside a
+    # dormant method, conditional or block cannot justify a diagnostic.
+    private def observed_calls(body, res, typing, skip_ranges, audit) : Array(ObservedCall)
+      calls = [] of ObservedCall
+      return calls if @state.tree.has_error? || @index.isolated_project_file?(@state.id)
+      table = typing.table
+      map = typing.def_map
+      nodes = nil
+      body.expr(body.root).children.each do |id|
+        Cooperative.checkpoint
+        e = body.expr(id)
+        next unless e.kind.call? && !e.block && !res.builtin_typed?(id)
+        next if skip_ranges.try(&.any? { |r| r.covers?(e.range) })
+        dispatch = res.resolutions[id]? || next
+        next unless dispatch.complete? && dispatch.kind.unique? && dispatch.candidates.size == 1
+        c = dispatch.candidates.first
+        site = c.match.site
+        next unless site.file == @state.id && site.item.kind.def? && site.item.origin.source? && !site.item.expansion
+        sig = c.signature || next
+        next unless sig.params.any? { |p| p.kind.positional? && !p.restriction }
+        next unless c.structural.compatible? && c.compat.compatible? && !sig.is_abstract && sig.free_vars.empty?
+        next unless sig.params.all? { |p| p.kind.positional? && p.name.try { |name| !name.starts_with?('@') } }
+        next unless c.omitted_params.empty? && c.arg_types.size == sig.params.size
+        owner = c.match.owner
+        unless owner == Semantics::DefMap::PROGRAM
+          self_t = table[c.self_type]
+          self_t = table[self_t.args.first] if self_t.kind.metaclass?
+          next unless self_t.def_id == owner && !self_t.virtual && map[owner].type_params.empty?
+          next if map[owner].kind.module? || map.abstract?(owner)
+        end
+        args = Array.new(sig.params.size, table.unknown)
+        (c.arg_params + c.named_params).each_with_index do |pi, i|
+          args[pi] = c.effective_arg_type(i) || table.unknown if pi
+        end
+        next unless args.all? { |t| !table[t].kind.union? && concrete_call_receiver?(t, map, table, allow_virtual: false) }
+        # A transient audit and the index may use different trees. Only
+        # borrow nodes belonging to the checked revision.
+        nodes ||= @method_nodes.not_nil!.to_h { |n| {n.range, n} }
+        node = nodes[site.item.range]? || next
+        callee = resolve_bodies.of_def(node)
+        next if calls.any? { |call| call.body == callee && call.args == args }
+        next if parameter_calls(callee).empty?
+        if calls.size >= MAX_OBSERVED_CALLS
+          audit.record(RuleEvidence::Incomplete, RULE_CALL_UNDEFINED_METHOD, "calls.specialization_budget")
+          break
+        end
+        calls << ObservedCall.new(callee, args)
+      end
+      calls
+    end
+
+    # Only direct reads of an untyped, unreassigned parameter can supply
+    # new evidence. A nested receiver could depend on an unmodelled guard.
+    private def parameter_calls(body : HIR::Body) : Array(HIR::Expr)
+      root = body.expr(body.root)
+      return [] of HIR::Expr unless root.kind.seq?
+      params = body.bindings.select do |b|
+        b.kind.param? && !b.restriction && b.references.none?(&.kind.write?)
+      end.map(&.id)
+      root.children.compact_map do |id|
+        e = body.expr(id)
+        next unless e.kind.call?
+        recv = e.receiver.try { |rid| body.expr(rid) } || next
+        e if recv.kind.local_ref? && params.includes?(recv.binding)
+      end
     end
 
     private def collect_diagnostic_method_defs(root : Syntax::Node) : Array(Syntax::Node)
@@ -123,15 +203,26 @@ module Opal::IDE
       want_union : Bool,
       want_priv : Bool,
       want_prot : Bool,
+      args : Array(Types::TyId)? = nil,
     ) : Nil
-      res = infer_for_diagnostics(typing, body)
+      res = if args
+              typing.infer_specialization(@state, body, args, collect_reads: @reads)
+            else
+              infer_for_diagnostics(typing, body)
+            end
       unless res.complete?
+        @complete_reads = false
         audit.record(RuleEvidence::Incomplete, RULE_CALL_UNDEFINED_METHOD, "calls.incomplete_body")
         return
       end
 
-      body.exprs.each do |e|
+      # Commit the work list only with the file check. Every specialization
+      # then has its own retry boundary and the ordinary body stays generic.
+      observations = observed_calls(body, res, typing, skip_ranges, audit) if is_file_body && want_undef && has_object
+      expressions = args ? parameter_calls(body) : body.exprs
+      expressions.each do |e|
         next unless e.kind.call?
+        next if args && !res.resolutions[e.id]?.try(&.kind.unresolved?)
         caller_ns = is_file_body ? map.namespace_at(@state.id, e.range.start) : res.ctx.ns
         name = e.name || next
         nr = e.name_range || next
@@ -215,13 +306,14 @@ module Opal::IDE
           if suggestion = suggest_method_name(recv_t, name, map, table, caller_ns, explicit_non_self: explicit_non_self)
             msg = "#{msg}\nDid you mean '#{suggestion}'?"
           end
+          audit.record(RuleEvidence::Rejected, RULE_CALL_UNDEFINED_METHOD)
+          next if args && diags.any? { |d| d.range == nr && d.code == RULE_CALL_UNDEFINED_METHOD }
           diags << Diagnostic.new(
             range: nr,
             severity: DiagnosticSeverity::Error,
             code: RULE_CALL_UNDEFINED_METHOD,
             message: msg,
           )
-          audit.record(RuleEvidence::Rejected, RULE_CALL_UNDEFINED_METHOD)
           next
         end
 
@@ -310,6 +402,7 @@ module Opal::IDE
 
         audit.record(RuleEvidence::Accepted, RULE_CALL_UNDEFINED_METHOD)
       end
+      @observed_calls = observations if observations
     end
 
     # Crystal can retry lookup in Program after a failed instance or
