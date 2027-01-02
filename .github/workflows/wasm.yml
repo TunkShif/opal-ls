@@ -51,7 +51,7 @@ jobs:
             build/wasm/lifecycle.txt
             tools/probes/wasm/verify.cjs
             tools/probes/wasm/bridge.cjs
-            build/wasm/bridge.js
+            build/wasm/bridge.mjs
             build/wasm/bridge.wasm
             build/wasm/bridge.json
       - name: Verify optimized closure calls

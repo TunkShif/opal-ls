@@ -21,7 +21,7 @@ done
 cp tools/build/wasm/README.md tools/build/wasm/{opal,worker}.{cjs,d.cts} docs/dev/design/wasm-bridge.md "$stage/"
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$stage/opal-wasm.tar.gz" \
   -C "$stage" licenses README.md opal.cjs opal.d.cts worker.cjs worker.d.cts wasm-bridge.md \
-  -C "$d" bridge.js bridge.wasm stdlib compiler.txt native-version.txt
+  -C "$d" bridge.mjs bridge.wasm stdlib compiler.txt native-version.txt
 tar -xzf "$stage/opal-wasm.tar.gz" -C "$stage/check"
 node tools/probes/wasm/package.cjs "$stage/check"
 mv "$stage/opal-wasm.tar.gz" "$d/opal-wasm.tar.gz"

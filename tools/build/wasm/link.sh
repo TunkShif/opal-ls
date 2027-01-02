@@ -4,6 +4,8 @@ set -euo pipefail
 d=${1:?expected absolute scratch path}
 mode=${2:-session}
 p=$PWD/tools/probes/wasm
+scripts=$PWD/tools/build/wasm
+glue=$mode.js
 ts=$PWD/vendor/tree-sitter/lib
 g=$PWD/vendor/tree-sitter-crystal/src
 cd "$d"
@@ -24,17 +26,18 @@ case "$mode" in
     )
     args=(-O2 ts.o parser.o scanner.o libyaml.a wasm-deps/nothreads/*.a)
     if [[ $mode == bridge ]]; then
+      glue=bridge.mjs
       exports=_opal_boot,_opal_request,_opal_response_size,_malloc,_free
     fi
     ;;
   closure) args=(-O0 wasm-deps/nothreads/libgc.a) ;;
   *) exit 2 ;;
 esac
-em++ --js-library "$p/traps.js" -sASSERTIONS=0 --profiling-funcs \
+em++ --js-library "$scripts/traps.js" -sASSERTIONS=0 --profiling-funcs \
   -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 -sMODULARIZE=1 -sINVOKE_RUN=0 \
   -sNO_EXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 \
   -sSTACK_SIZE=16777216 -Wl,--gc-sections -sFILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS \
-  -sEXPORTED_FUNCTIONS="$exports" --no-entry "$mode.o" "${args[@]}" -o "$mode.js"
+  -sEXPORTED_FUNCTIONS="$exports" --no-entry "$mode.o" "${args[@]}" -o "$glue"
 /emsdk/upstream/bin/wasm-opt --all-features --metrics "$mode.wasm" -o /dev/null
 if [[ $mode == session ]]; then
   node "$p/verify.cjs" "$mode" native.txt

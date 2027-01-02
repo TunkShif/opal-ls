@@ -68,7 +68,7 @@ This test alone cannot establish full session release compatibility.
 ## Worker boundary replay
 
 The [v1 contract](../../../docs/dev/design/wasm-bridge.md) is exercised by
-a separate module. From the repository root, after building the session
+the distribution entrypoint in `src/wasm.cr`. From the repository root, after building the session
 probe, use the same scratch directory and compiler environment. The native
 runner expects the staged stdlib at `$D/stdlib`.
 
@@ -157,7 +157,7 @@ for mode in debug release; do
     --mattr=+mutable-globals,+bulk-memory,+sign-ext,+nontrapping-fptoint \
     -Dweb -Dwithout_mt -Dwithout_main -Dno_crash_handler -Dcrystal_tree_sitter_no_init \
     -o "$D/$mode"
-  em++ --js-library "$P/traps.js" -O0 -sASSERTIONS=0 --profiling-funcs \
+  em++ --js-library "$PWD/tools/build/wasm/traps.js" -O0 -sASSERTIONS=0 --profiling-funcs \
     -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 -sMODULARIZE=1 -sINVOKE_RUN=0 \
     -sNO_EXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 \
     -sSTACK_SIZE=16777216 -Wl,--gc-sections -sFILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS \

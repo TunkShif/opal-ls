@@ -22,7 +22,7 @@ function mountStdlib(mem, root) {
         mem.symlink(link, dest);
       } else if (stat.isDirectory()) {
         visit(source, dest);
-      } else if (name.endsWith(".cr")) {
+      } else if (name === "VERSION" || name.endsWith(".cr")) {
         mem.writeFile(dest, fs.readFileSync(source));
         files++;
         bytes += stat.size;
@@ -38,7 +38,9 @@ async function loadModule(prefix, stdlib, output) {
   let memory;
   const bytes = fs.readFileSync(prefix + ".wasm");
   const module = new WebAssembly.Module(bytes);
-  const create = require(path.resolve(prefix + ".js"));
+  const create = path.basename(prefix) === "bridge"
+    ? (await import(require("node:url").pathToFileURL(prefix + ".mjs"))).default
+    : require(path.resolve(prefix + ".js"));
   const instance = await create({
     print(line) {
       if (line.startsWith("METRIC ")) console.log(line, "linear_bytes=" + memory.buffer.byteLength);

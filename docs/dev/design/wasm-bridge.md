@@ -1,9 +1,9 @@
 # WASM worker contract v1
 
-This is a proposed interface for #90. The executable contract lives in
-[the bridge probe](../../../tools/probes/wasm/bridge.cr) and its
-[Node replay](../../../tools/probes/wasm/bridge.cjs). It is experimental.
-Keep it separate from native Opal and the browser distribution.
+The distribution exports the ABI from `src/wasm.cr`. Its dispatcher in
+`src/opal/wasm/bridge.cr` also runs natively for the contract replay in
+`tools/probes/wasm/bridge.cjs`. The native language server has no dependency
+on the worker entrypoint.
 
 ## Lifetime and ownership
 

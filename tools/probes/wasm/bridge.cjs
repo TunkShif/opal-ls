@@ -42,6 +42,15 @@ for (let i = 0; i < 10; i++) {
   add("change", {text});
   add("query", {kind: "diagnostics"}, null, ds => assert.deepEqual(ds, []));
 }
+const bare = 'def double(x : Int32); x * 2; end\ndouble("bad")\nvalue : String = 42\n';
+add("change", {text: bare});
+add("query", {kind: "diagnostics"}, null, ds =>
+  assert.deepEqual(ds.map(d => d.code), ["call.no_overload", "type.assign_mismatch"]));
+add("change", {text: 'def g(x); x.no_such_method; end\ng(1)\nclass V; def f; yield; end; end\nV.new.f\n'});
+add("query", {kind: "diagnostics"}, null, ds =>
+  assert.deepEqual(ds.map(d => d.code), ["call.undefined_method", "call.arity"]));
+add("change", {text});
+add("query", {kind: "diagnostics"}, null, ds => assert.deepEqual(ds, []));
 add("open", {path: "support.cr", text: files["support.cr"]});
 add("query", {kind: "diagnostics", revision: revision - 1}, "stale_revision");
 add("close", {path: "support.cr"});

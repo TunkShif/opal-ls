@@ -5,7 +5,8 @@ const path = require("node:path");
 module.exports = async function createOpal(files = {}) {
   const wasm = await WebAssembly.compile(fs.readFileSync(path.join(__dirname, "bridge.wasm")));
   let memory;
-  const api = await require("./bridge.js")({
+  const {default: create} = await import("./bridge.mjs");
+  const api = await create({
     instantiateWasm(imports, ready) {
       imports.asyncify = {};
       for (const { module, name } of WebAssembly.Module.imports(wasm)) {
@@ -27,7 +28,7 @@ module.exports = async function createOpal(files = {}) {
       const target = dest + "/" + entry.name;
       if (entry.isSymbolicLink()) mem.symlink(fs.readlinkSync(src), target);
       else if (entry.isDirectory()) mount(src, target);
-      else if (entry.name.endsWith(".cr")) mem.writeFile(target, fs.readFileSync(src));
+      else if (entry.name === "VERSION" || entry.name.endsWith(".cr")) mem.writeFile(target, fs.readFileSync(src));
     }
   }
   mount(path.join(__dirname, "stdlib"), "/stdlib");
