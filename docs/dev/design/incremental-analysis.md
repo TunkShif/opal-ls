@@ -134,17 +134,10 @@ a fresh session. Repeat the Marten sweep and measure peak memory, post-GC
 memory, rebuilds and revisit p95. Keep view eviction independent of F1 until
 retaining search records across eviction is demonstrably safe.
 
-**Decision on the companion sharing proposal.** Stop if bounded residency
-meets memory and revisit goals. Otherwise measure common ordered declaration
-prefixes, outstanding hooks and macro state, and simulate which owners a
-child must copy. Pilot one sealed prelude per compatible workspace only if
-the trace shows meaningful savings. Fork before finished hooks, finalize
-each program independently, isolate mutable lookup caches and verify that
-siblings cannot mutate the base. Fall back to a full build on unsupported
-inputs. Compare against independent builds across project, spec and loose
-views, including macro source locations and negative lookups. Defer
-cross-revision identity, persistent snapshots and concurrent readers until
-the pilot demonstrates a net benefit and native lifetimes are verified.
+**Decision on the companion sharing proposal.** Keep bounded residency.
+The [declaration sharing measurements](declaration-sharing.md) found five
+prelude failures in every measured program. Revisit a checkpoint only
+after establishing safe replay and cheaper input validation.
 
 ### P1 — Reduce repeated edit and workspace symbol work
 
