@@ -8,9 +8,8 @@ Linux analysis triple and compare answers to a native reference.
 The mounted run checks project and stdlib definitions, completion, references
 and 50 open/edit/fix/close cycles. Each edit replaces a numeric argument
 after an emoji using UTF-16 positions. The class method call must produce
-`call.no_overload` and clear on correction. A top-level version of this test
-abstained on Crystal 1.22.3 because `regex/engine.cr` uses the unsupported
-macro input `env("USE_PCRE1")` (#35).
+`call.no_overload` and clear on correction. The bridge replay separately checks a receiverless call, a typed
+assignment, an instantiated untyped method and an implicit block requirement.
 
 The runner reports module load, source mounting, index construction and
 ten-cycle batch times separately. After each batch it collects garbage and
@@ -21,7 +20,7 @@ latency and total resident memory require separate measurements.
 
 ## Local build
 
-Run `make wasm` from the repository root. It produces the experimental
+Run `make wasm` from the repository root. It produces the
 `build/wasm/opal-wasm.tar.gz` after the native and WASM bridge replies match.
 Use `make wasm-check` for the same build plus both session tests.
 `make wasm-closure` runs the separate optimized compiler regression.
@@ -40,8 +39,8 @@ archives and links with the pinned Emscripten image.
 
 ## GitHub Actions
 
-[WASM readiness](../../../.github/workflows/wasm.yml) runs manually or via
-`workflow_call` on Ubuntu 24.04 x86_64. It calls `make wasm-check` and uploads
+[Opal WASM distribution](../../../.github/workflows/wasm.yml) runs manually or via
+`workflow_call` on Ubuntu 24.04 x86_64. It calls `make wasm-check` and `make wasm-browser-check` and uploads
 the verified archive as `opal-wasm` separately from the test evidence. The workflow has read-only repository
 access and publishes no releases.
 

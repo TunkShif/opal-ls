@@ -86,17 +86,27 @@ already_initialized, stale_revision, invalid_path, already_open, not_open,
 invalid_position, unsupported_operation and unsupported_query. A failure
 inside the session can leave state uncertain and requires a fresh worker.
 
-## Acceptance and remaining work
+## Distribution and verification
 
 The GitHub Actions probe runs the same messages natively and through the
 WASM exports. It checks errors, subsequent queries, edits across two files,
 a stale close after reopening, diagnostics and Unicode positions. The
 native executable reads one JSON message per line solely for this test.
 
-The Node worker adapter in the extracted archive exercises queued edits,
-stale query rejection and replay of unsaved buffers after termination.
-Repeat those checks in browser workers before publishing a browser target.
-Verify the compiler release regression, bound request sizes and decide which
-completion details and diagnostic metadata the editor needs. The current
-probe uses full-text changes. The separate lifecycle probe exercises
-incremental UTF-16 edits directly against the session.
+`make wasm` tests a fresh extraction using the synchronous Node API and
+Node worker. `make wasm-browser-check` uses a private loopback server to
+serve a fresh extraction to Chromium, Firefox and WebKit. The worker tests
+cover queued edits, stale queries, restart and overlay recovery. Browser
+checks disconnect the network after boot for queries and dependency edits.
+They reconnect before restarting the worker.
+
+The archive contains one gzip-compressed JSON snapshot of the host Crystal
+stdlib. `sources` holds path and UTF-8 text pairs for Crystal files and
+`VERSION`. `links` holds relative symlink paths and targets. Both hosts
+mount this data in MEMFS before boot. Source files support navigation
+without network reads and avoid coupling the worker to disk cache schemas.
+
+The bridge accepts full-text changes. The lifecycle probe also exercises
+incremental UTF-16 edits directly against the session. Crystal release
+optimization, request size limits and richer completion metadata remain
+separate work.

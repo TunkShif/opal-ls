@@ -1,10 +1,13 @@
-# Building the experimental Opal WASM module
+# Opal WASM for Node and browsers
 
 Run `make wasm` in the repository root with Crystal, Shards, Node 24+
 and Docker installed. The artifact is `build/wasm/opal-wasm.tar.gz`.
 `make wasm-check` also tests the standalone IDE session and its lifecycle.
-The GitHub Actions workflow runs this extended recipe and uploads the same
-archive as `opal-wasm`. The optional `make wasm-closure` regression check
+Run `make wasm-browser-check` after either build to test the archive in
+Chromium, Firefox and WebKit. It installs Playwright under `build/wasm-browser`.
+On Linux, pass `PLAYWRIGHT_INSTALL_FLAGS=--with-deps` to install missing
+system dependencies. The GitHub Actions workflow runs both checks before
+uploading the archive as `opal-wasm`. The optional `make wasm-closure` regression check
 remains separate because the pinned compiler produces invalid optimized
 closure calls.
 
@@ -13,8 +16,39 @@ checksum-verified Linux x86_64 Crystal fork, LLVM 24 runtime, C libraries
 and stdlib. Apple Silicon runs the compiler with ARM64 QEMU user mode.
 The host compiler and Homebrew installation stay unchanged. Emscripten
 links at -O2 in a pinned container. The default Crystal optimization avoids
-the known release failure. See the [probe notes](../../probes/wasm/README.md)
+the known release failure. See the [probe notes](../tools/probes/wasm/README.md)
 for Linux prerequisites, checksums and the native compiler override.
+
+## Use in a browser
+
+Extract the archive to a directory served over HTTP or HTTPS. Keep the
+filenames together and serve `.mjs` as JavaScript and `.wasm` as
+`application/wasm`. Use a same-origin module script in the page.
+
+```js
+import createWorker from "./opal/browser.mjs";
+
+const client = await createWorker({"shard.yml": "name: demo\n", "demo.cr": ""});
+try {
+  await client.setText("demo.cr", "value = 42\nvalue.to_s\n");
+  console.log(await client.query("demo.cr", "hover", {line: 1, column: 1}));
+  console.log(await client.query("demo.cr", "diagnostics"));
+} finally {
+  await client.dispose();
+}
+```
+
+The browser fetches the module and one compressed stdlib snapshot in a
+dedicated module worker. The host may gzip the WASM response. The loader
+accepts `stdlib.json.gz` as raw gzip or HTTP-decoded JSON. Queries and edits
+use private in-memory files and work offline after initialization. A restart
+reloads the assets. The browser needs WebAssembly exception handling, module
+workers and gzip decompression. WebKit coverage is separate from testing
+Safari on an Apple device.
+
+Use trusted workspace snapshots with slash-separated relative paths and
+UTF-8 text. Position columns count UTF-16 code units. Paths returned under
+`/stdlib/` refer to read-only sources. See `wasm-bridge.md` for protocol details.
 
 ## Use with Node
 
@@ -62,8 +96,7 @@ the worker, rejects pending requests and reopens the latest submitted text
 of every open document over the original file snapshot. Await restart before
 resuming work. Calling `dispose()` permanently stops the client.
 
-The package contains a Node CommonJS loader, TypeScript declarations, the
-Emscripten module and glue, source stdlib, compiler versions, license files
-and the experimental [worker contract](../../../docs/dev/design/wasm-bridge.md).
-Each factory call creates an isolated synchronous session for trusted files.
-A browser worker adapter and browser compatibility checks remain open.
+Both adapters share the same request queue, overlay recovery and runtime.
+The package includes TypeScript declarations, the Emscripten module and
+glue, the source stdlib, compiler versions, license files and the worker
+contract. Each factory call creates an isolated session.

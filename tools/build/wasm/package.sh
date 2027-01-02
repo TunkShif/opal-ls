@@ -18,10 +18,14 @@ for root in "$stdlib/.." "$stdlib/../../.."; do
     break
   fi
 done
-cp tools/build/wasm/README.md tools/build/wasm/{opal,worker}.{cjs,d.cts} docs/dev/design/wasm-bridge.md "$stage/"
+node tools/build/wasm/stdlib.cjs "$d/stdlib" "$stage/stdlib.json.gz"
+cp wasm/README.md wasm/{opal,worker}.{cjs,d.cts} \
+  wasm/{runtime,client,browser,thread}.mjs wasm/browser.d.mts \
+  docs/dev/design/wasm-bridge.md "$stage/"
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$stage/opal-wasm.tar.gz" \
   -C "$stage" licenses README.md opal.cjs opal.d.cts worker.cjs worker.d.cts wasm-bridge.md \
-  -C "$d" bridge.mjs bridge.wasm stdlib compiler.txt native-version.txt
+  runtime.mjs client.mjs browser.mjs browser.d.mts thread.mjs stdlib.json.gz \
+  -C "$d" bridge.mjs bridge.wasm compiler.txt native-version.txt
 tar -xzf "$stage/opal-wasm.tar.gz" -C "$stage/check"
 node tools/probes/wasm/package.cjs "$stage/check"
 mv "$stage/opal-wasm.tar.gz" "$d/opal-wasm.tar.gz"

@@ -1,4 +1,4 @@
-name: WASM readiness
+name: Opal WASM distribution
 
 on:
   workflow_dispatch:
@@ -29,10 +29,15 @@ jobs:
           os: linux
           arch: x86_64
           min-crystal: "1.22.3"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - name: Install cross-compiler dependencies
         run: sudo apt-get install -y --no-install-recommends libz3-4 libedit2 libxml2 libpcre2-8-0 zstd
       - name: Build and verify the WASM module
         run: make wasm-check
+      - name: Verify the extracted distribution in Chromium, Firefox and WebKit
+        run: make wasm-browser-check PLAYWRIGHT_INSTALL_FLAGS=--with-deps
       - uses: actions/upload-artifact@v7
         with:
           name: opal-wasm

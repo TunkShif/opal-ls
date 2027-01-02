@@ -1,11 +1,8 @@
-// Node host for the experimental synchronous worker ABI.
-const fs = require("node:fs");
-const path = require("node:path");
+import create from "./bridge.mjs";
 
-module.exports = async function createOpal(files = {}) {
-  const wasm = await WebAssembly.compile(fs.readFileSync(path.join(__dirname, "bridge.wasm")));
+// Own exactly one instance and return a synchronous JSON request function.
+export default async function instantiate(wasm, stdlib, files) {
   let memory;
-  const {default: create} = await import("./bridge.mjs");
   const api = await create({
     instantiateWasm(imports, ready) {
       imports.asyncify = {};
@@ -21,25 +18,25 @@ module.exports = async function createOpal(files = {}) {
     },
   });
   const mem = api.FS;
-  function mount(dir, dest) {
-    mem.mkdir(dest);
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const src = path.join(dir, entry.name);
-      const target = dest + "/" + entry.name;
-      if (entry.isSymbolicLink()) mem.symlink(fs.readlinkSync(src), target);
-      else if (entry.isDirectory()) mount(src, target);
-      else if (entry.name === "VERSION" || entry.name.endsWith(".cr")) mem.writeFile(target, fs.readFileSync(src));
-    }
+  mem.mkdir("/stdlib");
+  for (const [name, text] of stdlib.sources) {
+    const file = "/stdlib/" + name;
+    mem.mkdirTree(file.slice(0, file.lastIndexOf("/")));
+    mem.writeFile(file, text);
   }
-  mount(path.join(__dirname, "stdlib"), "/stdlib");
+  for (const [name, target] of stdlib.links) {
+    const file = "/stdlib/" + name;
+    mem.mkdirTree(file.slice(0, file.lastIndexOf("/")));
+    mem.symlink(target, file);
+  }
   mem.mkdir("/workspace");
   for (const [name, text] of Object.entries(files)) {
     const parts = name.split("/");
-    if (parts.some(part => !part || part === "." || part === ".." || /[\\\0]/.test(part))) {
+    if (typeof text !== "string" || parts.some(part => !part || part === "." || part === ".." || /[\\\0]/.test(part))) {
       throw Error("Invalid workspace path");
     }
     const file = "/workspace/" + name;
-    mem.mkdirTree(path.posix.dirname(file));
+    mem.mkdirTree(file.slice(0, file.lastIndexOf("/")));
     mem.writeFile(file, text);
   }
   api._opal_boot();
@@ -59,4 +56,4 @@ module.exports = async function createOpal(files = {}) {
       api._free(ptr);
     }
   };
-};
+}
